@@ -12,7 +12,8 @@ pub fn translate_event(ev: Event) -> Option<ClientMessage> {
         Event::Mouse(me) => translate_mouse(me).map(ClientMessage::Mouse),
         Event::Resize(cols, rows) => Some(ClientMessage::Resize(Size { cols, rows })),
         Event::Paste(text) => Some(ClientMessage::Paste(text)),
-        _ => None,
+        Event::FocusGained => Some(ClientMessage::FocusChanged(true)),
+        Event::FocusLost => Some(ClientMessage::FocusChanged(false)),
     }
 }
 

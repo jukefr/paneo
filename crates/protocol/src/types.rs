@@ -154,6 +154,7 @@ pub enum PassthroughEvent {
     },
     Bell,
     Title(String),
+    Cwd(String),
     Raw(Vec<u8>),
 }
 
@@ -345,6 +346,7 @@ pub enum ClientMessage {
     Key(KeyEvent),
     Mouse(MouseEvent),
     Paste(String),
+    FocusChanged(bool),
     Action(Action),
     Detach,
     Ping,

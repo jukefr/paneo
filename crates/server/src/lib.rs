@@ -201,6 +201,9 @@ pub async fn run_server(socket_path: PathBuf, restore_path: Option<PathBuf>) -> 
     let mut render_interval = tokio::time::interval(Duration::from_millis(16));
     render_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    let mut cwd_sync_interval = tokio::time::interval(Duration::from_millis(300));
+    cwd_sync_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
     // Watch the installed paneo binary for updates so upgrades hot-reload automatically.
     let watched_exe = resolve_reload_binary(None).ok();
     let startup_stamp = watched_exe.as_deref().and_then(stat_executable_elf);
@@ -287,11 +290,27 @@ pub async fn run_server(socket_path: PathBuf, restore_path: Option<PathBuf>) -> 
                         }
                     }
                     ServerEvent::ClientMsg { client_id, msg } => {
-                        let effects = match msg {
+                        let mut effects = Vec::new();
+                        let refresh_cwd_before = match &msg {
+                            ClientMessage::Key(k) => k.modifiers.alt || k.modifiers.ctrl,
+                            ClientMessage::Action(_) | ClientMessage::FocusChanged(true) => true,
+                            _ => false,
+                        };
+                        if refresh_cwd_before {
+                            effects.extend(sync_live_pane_cwds(&mut state, &ptys));
+                        }
+                        let msg_effects = match msg {
                             ClientMessage::Resize(size) => state.resize_client(client_id, size),
                             ClientMessage::Key(key) => state.handle_key(client_id, key),
-                            ClientMessage::Mouse(m) => state.handle_mouse(client_id, m),
+                            ClientMessage::Mouse(m) => {
+                                let mut me = state.handle_mouse(client_id, m);
+                                me.extend(state.sync_client_cwds());
+                                me
+                            }
                             ClientMessage::Paste(text) => state.handle_paste(client_id, text),
+                            ClientMessage::FocusChanged(focused) => {
+                                state.handle_focus_changed(client_id, focused)
+                            }
                             ClientMessage::Action(act) => state.execute_action(client_id, act),
                             ClientMessage::Detach => state.execute_action(client_id, Action::Detach),
                             ClientMessage::Ping => {
@@ -302,6 +321,7 @@ pub async fn run_server(socket_path: PathBuf, restore_path: Option<PathBuf>) -> 
                             }
                             ClientMessage::Attach { .. } => Vec::new(),
                         };
+                        effects.extend(msg_effects);
                         control = apply_effects(
                             effects,
                             &mut state,
@@ -485,6 +505,22 @@ pub async fn run_server(socket_path: PathBuf, restore_path: Option<PathBuf>) -> 
                 pending_adoptions.retain(|_, p| p.created_at.elapsed() <= Duration::from_secs(120));
                 if state.take_dirty() {
                     flush_renders(&mut state, &client_senders);
+                }
+            }
+            _ = cwd_sync_interval.tick() => {
+                let cwd_eff = sync_live_pane_cwds(&mut state, &ptys);
+                if !cwd_eff.is_empty() {
+                    let _ = apply_effects(
+                        cwd_eff,
+                        &mut state,
+                        &mut ptys,
+                        &mut client_senders,
+                        &socket_path,
+                        &event_tx,
+                        &mut watcher,
+                        &mut last_self_save,
+                        &mut update_rt,
+                    );
                 }
             }
             _ = binary_check_interval.tick() => {
@@ -923,6 +959,21 @@ fn spawn_update_install(
     });
 }
 
+fn sync_live_pane_cwds(
+    state: &mut PaneoState,
+    ptys: &HashMap<PaneId, PtyHandle>,
+) -> Vec<CoreEffect> {
+    let mut effects = Vec::new();
+    for pane_id in state.active_pane_ids() {
+        if let Some(pty) = ptys.get(&pane_id)
+            && let Some(dir) = pty.current_cwd()
+        {
+            effects.extend(state.set_pane_cwd(pane_id, dir));
+        }
+    }
+    effects
+}
+
 fn flush_renders(
     state: &mut PaneoState,
     client_senders: &HashMap<ClientId, mpsc::Sender<ServerMessage>>,
@@ -992,16 +1043,18 @@ fn handle_json_rpc(
             )
         }
         "session.new" => {
+            let mut cwd_effects = sync_live_pane_cwds(state, ptys);
             let name = req
                 .params
                 .get("name")
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
-            let cwd = req
+            let requested_cwd = req
                 .params
                 .get("cwd")
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
+            let cwd = state.resolve_new_session_cwd(requested_cwd);
             let cols = req
                 .params
                 .get("cols")
@@ -1017,10 +1070,11 @@ fn handle_json_rpc(
             {
                 return (
                     JsonRpcResponse::err(id, -32001, format!("session '{n}' already exists")),
-                    Vec::new(),
+                    cwd_effects,
                 );
             }
-            let (sid, effects) = state.create_session(name, Size { cols, rows }, cwd);
+            let (sid, mut effects) = state.create_session(name, Size { cols, rows }, cwd);
+            cwd_effects.append(&mut effects);
             let created_name = state
                 .sessions
                 .get(&sid)
@@ -1028,7 +1082,7 @@ fn handle_json_rpc(
                 .unwrap_or_default();
             (
                 JsonRpcResponse::ok(id, serde_json::json!({ "id": sid, "name": created_name })),
-                effects,
+                cwd_effects,
             )
         }
         "session.kill" => {
@@ -1047,6 +1101,7 @@ fn handle_json_rpc(
             }
         }
         "pane.split" => {
+            let mut cwd_effects = sync_live_pane_cwds(state, ptys);
             let session = req.params.get("session").and_then(|v| v.as_str());
             let axis = req
                 .params
@@ -1058,8 +1113,11 @@ fn handle_json_rpc(
                 _ => Action::SplitRight,
             };
             match state.execute_ctl_action(session, action) {
-                Ok(eff) => (JsonRpcResponse::ok(id, serde_json::json!({ "ok": true })), eff),
-                Err(msg) => (JsonRpcResponse::err(id, -32000, msg), Vec::new()),
+                Ok(mut eff) => {
+                    cwd_effects.append(&mut eff);
+                    (JsonRpcResponse::ok(id, serde_json::json!({ "ok": true })), cwd_effects)
+                }
+                Err(msg) => (JsonRpcResponse::err(id, -32000, msg), cwd_effects),
             }
         }
         "pane.send_keys" => {
@@ -1076,10 +1134,14 @@ fn handle_json_rpc(
             }
         }
         "tab.new" => {
+            let mut cwd_effects = sync_live_pane_cwds(state, ptys);
             let session = req.params.get("session").and_then(|v| v.as_str());
             match state.execute_ctl_action(session, Action::NewTab) {
-                Ok(eff) => (JsonRpcResponse::ok(id, serde_json::json!({ "ok": true })), eff),
-                Err(msg) => (JsonRpcResponse::err(id, -32000, msg), Vec::new()),
+                Ok(mut eff) => {
+                    cwd_effects.append(&mut eff);
+                    (JsonRpcResponse::ok(id, serde_json::json!({ "ok": true })), cwd_effects)
+                }
+                Err(msg) => (JsonRpcResponse::err(id, -32000, msg), cwd_effects),
             }
         }
         "tab.rename" => {

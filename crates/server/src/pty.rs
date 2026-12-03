@@ -131,6 +131,7 @@ impl PtyHandle {
         cmd.env("PANEO", "1");
         cmd.env("PANEO_PANE", pane_id.to_string());
         cmd.env("PANEO_SOCKET", socket_path.to_string_lossy().as_ref());
+        cmd.env_remove("PANEO_LAUNCH_CWD");
 
         let child = pair
             .slave
@@ -336,6 +337,23 @@ impl PtyHandle {
         }
     }
 
+    /// Query the live working directory of the foreground process (or shell) on this PTY.
+    pub fn current_cwd(&self) -> Option<String> {
+        let (master_fd, shell_pid) = match &self.inner {
+            PtyInner::Spawned { master, pid, .. } => (master.as_raw_fd(), *pid),
+            PtyInner::Adopted { file, pid } => (Some(file.as_raw_fd()), *pid),
+        };
+        if let Some(fd) = master_fd {
+            let fg_pgrp = unsafe { libc::tcgetpgrp(fd) };
+            if fg_pgrp > 0
+                && let Some(dir) = read_proc_cwd(fg_pgrp as u32)
+            {
+                return Some(dir);
+            }
+        }
+        shell_pid.and_then(read_proc_cwd)
+    }
+
     pub fn kill(self) {
         match self.inner {
             PtyInner::Spawned {
@@ -362,5 +380,45 @@ impl PtyHandle {
                 }
             }
         }
+    }
+}
+
+fn read_proc_cwd(pid: u32) -> Option<String> {
+    let path = std::fs::read_link(format!("/proc/{pid}/cwd")).ok()?;
+    if path.is_dir() {
+        Some(path.to_string_lossy().into_owned())
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pty_current_cwd_tracks_cd_via_proc() {
+        let (tx, _rx) = mpsc::channel(64);
+        let mut handle = PtyHandle::spawn(
+            1,
+            Size { cols: 80, rows: 24 },
+            "/bin/sh",
+            Some("/"),
+            Path::new("/tmp/paneo-cwd-test.sock"),
+            tx,
+        )
+        .expect("spawn sh");
+
+        handle.write_all(b"cd /tmp\n");
+        let mut saw_tmp = false;
+        for _ in 0..40 {
+            if handle.current_cwd().as_deref() == Some("/tmp") {
+                saw_tmp = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        handle.kill();
+        assert!(saw_tmp, "expected PtyHandle::current_cwd() to observe /tmp");
     }
 }

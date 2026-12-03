@@ -208,6 +208,14 @@ pub struct ClientView {
     last_click: Option<ClickTracker>,
     last_tab_click: Option<(usize, Instant)>,
     last_session_click: Option<Instant>,
+    /// Original outer-shell working directory the client process was launched from.
+    launch_cwd: Option<String>,
+    /// Last active-pane CWD pushed to this client via `PassthroughEvent::Cwd`.
+    last_reported_cwd: Option<String>,
+    /// Whether this client's outer terminal window currently has WM focus.
+    focused: bool,
+    /// Timestamp when this client last received `FocusLost`.
+    last_focus_lost: Option<Instant>,
 }
 
 pub struct PaneoState {
@@ -951,6 +959,7 @@ impl PaneoState {
         size: Size,
         cwd: Option<String>,
     ) -> Result<(ClientId, SessionId, String, Vec<CoreEffect>), String> {
+        let launch_cwd = cwd.clone();
         let mut effects = Vec::new();
         let session_id = match requested_session {
             Some(name) => {
@@ -991,6 +1000,13 @@ impl PaneoState {
             .map(|s| s.name.clone())
             .unwrap_or_default();
 
+        for other in self.clients.values_mut() {
+            if other.focused {
+                other.focused = false;
+                other.last_focus_lost = Some(Instant::now());
+            }
+        }
+
         self.clients.insert(
             client_id,
             ClientView {
@@ -1012,11 +1028,16 @@ impl PaneoState {
                 last_click: None,
                 last_tab_click: None,
                 last_session_click: None,
+                launch_cwd,
+                last_reported_cwd: None,
+                focused: true,
+                last_focus_lost: None,
             },
         );
 
         self.last_active_client = Some(client_id);
         effects.extend(self.sync_layout_sizes(session_id, active_tab, size));
+        effects.extend(self.sync_client_cwds());
         self.dirty = true;
         Ok((client_id, session_id, session_name, effects))
     }
@@ -1059,11 +1080,17 @@ impl PaneoState {
         };
         let events = pane.backend.feed(bytes);
         let mut effects = Vec::new();
+        let mut cwd_changed = false;
 
         for ev in events {
             match ev {
                 VtEvent::TitleChanged(t) => pane.title = t,
-                VtEvent::CwdChanged(cwd) => pane.cwd = Some(cwd),
+                VtEvent::CwdChanged(cwd) => {
+                    if pane.cwd.as_deref() != Some(cwd.as_str()) {
+                        pane.cwd = Some(cwd);
+                        cwd_changed = true;
+                    }
+                }
                 VtEvent::Bell => {
                     pane.has_bell = true;
                     // Only forward BEL to the active client of the session owning this pane;
@@ -1097,8 +1124,159 @@ impl PaneoState {
                 VtEvent::CommandFinished { .. } => {}
             }
         }
+        if cwd_changed {
+            effects.extend(self.sync_client_cwds());
+        }
         self.dirty = true;
         effects
+    }
+
+    /// Update a pane's working directory (e.g. polled from Linux `/proc/<pid>/cwd`) and notify
+    /// any attached clients focused on that pane.
+    pub fn set_pane_cwd(&mut self, pane_id: PaneId, cwd: String) -> Vec<CoreEffect> {
+        let changed = match self.panes.get_mut(&pane_id) {
+            Some(pane) if pane.cwd.as_deref() != Some(cwd.as_str()) => {
+                pane.cwd = Some(cwd);
+                true
+            }
+            _ => false,
+        };
+        if changed {
+            self.dirty = true;
+            return self.sync_client_cwds();
+        }
+        Vec::new()
+    }
+
+    /// Return all pane IDs currently focused by at least one attached client (plus the active
+    /// pane of the first session if no client is attached).
+    pub fn active_pane_ids(&self) -> Vec<PaneId> {
+        let mut ids = Vec::new();
+        for &cid in self.clients.keys() {
+            if let Some(pid) = self.focused_pane_for_client(cid)
+                && !ids.contains(&pid)
+            {
+                ids.push(pid);
+            }
+        }
+        if ids.is_empty()
+            && let Some(&sid) = self.session_order.first()
+            && let Some(s) = self.sessions.get(&sid)
+            && let Some(t) = s.tabs.get(s.active_tab)
+        {
+            ids.push(t.focused_pane());
+        }
+        ids
+    }
+
+    fn mark_client_focused(&mut self, client_id: ClientId) {
+        self.last_active_client = Some(client_id);
+        let already_focused = self.clients.get(&client_id).is_some_and(|c| c.focused);
+        if !already_focused {
+            let now = Instant::now();
+            for (&cid, c) in self.clients.iter_mut() {
+                if cid == client_id {
+                    c.focused = true;
+                    c.last_focus_lost = None;
+                } else if c.focused {
+                    c.focused = false;
+                    c.last_focus_lost = Some(now);
+                }
+            }
+        }
+    }
+
+    /// Record outer-terminal window focus gain/loss (from DECSET 1004 focus events).
+    pub fn handle_focus_changed(&mut self, client_id: ClientId, focused: bool) -> Vec<CoreEffect> {
+        if !self.clients.contains_key(&client_id) {
+            return Vec::new();
+        }
+        if focused {
+            let now = Instant::now();
+            for (&cid, c) in self.clients.iter_mut() {
+                if cid == client_id {
+                    c.focused = true;
+                    c.last_focus_lost = None;
+                } else if c.focused {
+                    c.focused = false;
+                    c.last_focus_lost = Some(now);
+                }
+            }
+            self.last_active_client = Some(client_id);
+            return self.sync_client_cwds();
+        } else if let Some(c) = self.clients.get_mut(&client_id) {
+            c.focused = false;
+            c.last_focus_lost = Some(Instant::now());
+        }
+        Vec::new()
+    }
+
+    /// Push `PassthroughEvent::Cwd` to any attached client whose focused pane CWD changed.
+    pub fn sync_client_cwds(&mut self) -> Vec<CoreEffect> {
+        let client_ids: Vec<ClientId> = self.clients.keys().copied().collect();
+        let mut effects = Vec::new();
+        for cid in client_ids {
+            let live_cwd = self
+                .focused_pane_for_client(cid)
+                .and_then(|pid| self.panes.get(&pid))
+                .and_then(|p| p.cwd.clone());
+            if let Some(dir) = live_cwd
+                && let Some(c) = self.clients.get_mut(&cid)
+                && c.last_reported_cwd.as_deref() != Some(dir.as_str())
+            {
+                c.last_reported_cwd = Some(dir.clone());
+                effects.push(CoreEffect::Passthrough {
+                    client_id: cid,
+                    event: PassthroughEvent::Cwd(dir),
+                });
+            }
+        }
+        effects
+    }
+
+    /// Resolve the starting directory for a newly created session (`paneo new`).
+    ///
+    /// On tiling WMs like Hyprland/Omarchy, launching a new terminal while a `paneo` window is
+    /// focused reads the frozen outer shell's CWD (`launch_cwd`) instead of the active inner
+    /// pane's live CWD. When a `paneo` client was focused right before the new terminal opened
+    /// (still focused, or lost focus within 1.5s as the new window mapped) and `requested_cwd`
+    /// matches that client's stale `launch_cwd`, inherit that window's live active-pane CWD.
+    pub fn resolve_new_session_cwd(&self, requested_cwd: Option<String>) -> Option<String> {
+        let focus_grace = Duration::from_millis(800);
+        let candidate_id = self
+            .clients
+            .values()
+            .find(|c| c.focused)
+            .map(|c| c.id)
+            .or_else(|| {
+                self.clients
+                    .values()
+                    .filter_map(|c| {
+                        let lost = c.last_focus_lost?;
+                        (lost.elapsed() <= focus_grace).then_some((lost, c.id))
+                    })
+                    .max_by_key(|(lost, _)| *lost)
+                    .map(|(_, cid)| cid)
+            });
+
+        if let Some(cid) = candidate_id
+            && let Some(client) = self.clients.get(&cid)
+            && let Some(live_cwd) = self
+                .focused_pane_for_client(cid)
+                .and_then(|pid| self.panes.get(&pid))
+                .and_then(|p| p.cwd.clone())
+        {
+            let matches_stale_launch = match (&requested_cwd, &client.launch_cwd) {
+                (None, _) => true,
+                (Some(req), Some(launch)) => req == launch,
+                (Some(_), None) => false,
+            };
+            if matches_stale_launch {
+                return Some(live_cwd);
+            }
+        }
+
+        requested_cwd
     }
 
     pub fn handle_pane_exited(&mut self, pane_id: PaneId) -> Vec<CoreEffect> {
@@ -1171,7 +1349,7 @@ impl PaneoState {
         let Some(mode) = self.clients.get(&client_id).map(|c| c.mode.clone()) else {
             return Vec::new();
         };
-        self.last_active_client = Some(client_id);
+        self.mark_client_focused(client_id);
         if let Some(c) = self.clients.get_mut(&client_id) {
             c.toast = None;
             if key.code == KeyCode::Esc && c.drag.take().is_some() {
@@ -1249,7 +1427,9 @@ impl PaneoState {
         if !self.config.general.mouse {
             return Vec::new();
         }
-        self.last_active_client = Some(client_id);
+        if !matches!(ev.kind, MouseEventKind::Moved) {
+            self.mark_client_focused(client_id);
+        }
         let Some((session_id, tab_idx, screen_size, mode, hitboxes, session_hitbox)) =
             self.clients.get(&client_id).map(|c| {
                 (
@@ -2244,6 +2424,7 @@ impl PaneoState {
             Action::Noop => {}
         }
 
+        effects.extend(self.sync_client_cwds());
         effects
     }
 
@@ -5261,5 +5442,73 @@ mod tests {
         assert!(rendered.contains("Changelog"));
         assert!(rendered.contains("+ 2 more changes on GitHub"));
         assert!(!rendered.contains("Extra bullet five"));
+    }
+
+    #[test]
+    fn cwd_tracking_propagates_to_splits_client_osc7_and_new_windows() {
+        let mut state = PaneoState::new(Config::default());
+        let size = Size { cols: 100, rows: 30 };
+
+        // Window A launches from /home/user.
+        let (c1, s1, _, attach_eff) = state
+            .attach_client(Some("win1".into()), true, size, Some("/home/user".into()))
+            .unwrap();
+        assert!(attach_eff.iter().any(|e| matches!(
+            e,
+            CoreEffect::Passthrough {
+                client_id,
+                event: PassthroughEvent::Cwd(d),
+            } if *client_id == c1 && d == "/home/user"
+        )));
+
+        // Shell inside Window A cds to /home/user/Projects/paneo (detected via /proc).
+        let p1 = state.sessions[&s1].tabs[0].active_pane;
+        let cwd_eff = state.set_pane_cwd(p1, "/home/user/Projects/paneo".into());
+        assert!(cwd_eff.iter().any(|e| matches!(
+            e,
+            CoreEffect::Passthrough {
+                client_id,
+                event: PassthroughEvent::Cwd(d),
+            } if *client_id == c1 && d == "/home/user/Projects/paneo"
+        )));
+
+        // Splitting inside Window A inherits the live CWD.
+        let split_eff = state.execute_action(c1, Action::SplitRight);
+        assert!(split_eff.iter().any(|e| matches!(
+            e,
+            CoreEffect::SpawnPane { cwd: Some(d), .. } if d == "/home/user/Projects/paneo"
+        )));
+
+        // Pressing Super+Return on Hyprland while Window A is focused launches a new terminal
+        // from Window A's stale outer bash CWD (/home/user), briefly sending FocusLost to Window A.
+        let _ = state.handle_focus_changed(c1, false);
+        assert_eq!(
+            state.resolve_new_session_cwd(Some("/home/user".into())),
+            Some("/home/user/Projects/paneo".into())
+        );
+
+        // Launching from a different explicit directory (e.g. Files/Folio) keeps that directory.
+        assert_eq!(
+            state.resolve_new_session_cwd(Some("/tmp/downloads".into())),
+            Some("/tmp/downloads".into())
+        );
+
+        // Attach Window B in /etc, then switch focus back to Window A via WM focus event (no keys).
+        let (c2, s2, _, _) = state
+            .attach_client(Some("win2".into()), true, size, Some("/home/user".into()))
+            .unwrap();
+        let p2 = state.sessions[&s2].tabs[0].active_pane;
+        let _ = state.set_pane_cwd(p2, "/etc".into());
+        assert_eq!(
+            state.resolve_new_session_cwd(Some("/home/user".into())),
+            Some("/etc".into())
+        );
+
+        let _ = state.handle_focus_changed(c2, false);
+        let _ = state.handle_focus_changed(c1, true);
+        assert_eq!(
+            state.resolve_new_session_cwd(Some("/home/user".into())),
+            Some("/home/user/Projects/paneo".into())
+        );
     }
 }

@@ -7,6 +7,7 @@ pub struct AnsiRenderer {
     rows: u16,
     prev_cells: Vec<Cell>,
     last_title: Option<String>,
+    last_cwd: Option<String>,
     last_cursor: Option<CursorState>,
     buf: Vec<u8>,
 }
@@ -24,6 +25,7 @@ impl AnsiRenderer {
             rows: 0,
             prev_cells: Vec::new(),
             last_title: None,
+            last_cwd: None,
             last_cursor: None,
             buf: Vec::with_capacity(64 * 1024),
         }
@@ -182,6 +184,15 @@ impl AnsiRenderer {
             PassthroughEvent::Title(t) => {
                 write!(out, "\x1b]0;{t}\x07")?;
             }
+            PassthroughEvent::Cwd(dir) => {
+                if self.last_cwd.as_deref() != Some(dir.as_str()) {
+                    let _ = std::env::set_current_dir(dir);
+                    let host = local_hostname();
+                    let encoded = percent_encode_path(dir);
+                    write!(out, "\x1b]7;file://{host}{encoded}\x07")?;
+                    self.last_cwd = Some(dir.clone());
+                }
+            }
             PassthroughEvent::Raw(bytes) => {
                 out.write_all(bytes)?;
             }
@@ -231,6 +242,27 @@ fn copy_to_local_clipboard(bytes: Vec<u8>) {
             }
         }
     });
+}
+
+fn local_hostname() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "localhost".to_string())
+}
+
+fn percent_encode_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for &b in path.as_bytes() {
+        let safe = b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~');
+        if safe {
+            out.push(b as char);
+        } else {
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 fn base64_decode(input: &str) -> Option<Vec<u8>> {
@@ -378,5 +410,22 @@ mod tests {
         assert!(s.ends_with("\x1b[?2026l"));
         assert!(s.contains("38;2;255;0;128"));
         assert!(s.contains('A'));
+    }
+
+    #[test]
+    fn cwd_passthrough_emits_percent_encoded_osc7_once() {
+        let mut r = AnsiRenderer::new();
+        let mut out = Vec::new();
+        r.emit_passthrough(&mut out, &PassthroughEvent::Cwd("/tmp/my folder".into()))
+            .unwrap();
+        let first = String::from_utf8(out).unwrap();
+        assert!(first.starts_with("\x1b]7;file://"));
+        assert!(first.ends_with("/tmp/my%20folder\x07"));
+
+        // Duplicate CWD is skipped.
+        let mut out2 = Vec::new();
+        r.emit_passthrough(&mut out2, &PassthroughEvent::Cwd("/tmp/my folder".into()))
+            .unwrap();
+        assert!(out2.is_empty());
     }
 }

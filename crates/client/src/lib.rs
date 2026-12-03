@@ -9,8 +9,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use crossterm::event::{
-    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+    EnableFocusChange, EnableMouseCapture, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -41,6 +42,7 @@ impl TerminalGuard {
             stdout,
             EnterAlternateScreen,
             EnableBracketedPaste,
+            EnableFocusChange,
             EnableMouseCapture
         )
         .context("failed to initialize alternate screen")?;
@@ -86,7 +88,12 @@ impl Drop for TerminalGuard {
         if self.mouse_enabled {
             let _ = execute!(stdout, DisableMouseCapture);
         }
-        let _ = execute!(stdout, DisableBracketedPaste, LeaveAlternateScreen);
+        let _ = execute!(
+            stdout,
+            DisableFocusChange,
+            DisableBracketedPaste,
+            LeaveAlternateScreen
+        );
         let _ = stdout.flush();
         let _ = disable_raw_mode();
     }
@@ -110,9 +117,14 @@ pub async fn run_attach(
         .with_context(|| format!("failed to connect to paneo daemon at {}", socket_path.display()))?;
 
     let (cols, rows) = crossterm::terminal::size().unwrap_or((120, 40));
-    let cwd = std::env::current_dir()
+    let cwd = std::env::var("PANEO_LAUNCH_CWD")
         .ok()
-        .map(|p| p.to_string_lossy().into_owned());
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::current_dir()
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned())
+        });
 
     stream.write_all(CLIENT_MAGIC).await?;
     let (mut reader, mut writer) = stream.into_split();

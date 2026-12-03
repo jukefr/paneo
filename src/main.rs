@@ -654,6 +654,14 @@ async fn attach_and_handle_reexec(
     session: Option<String>,
     create_if_missing: bool,
 ) -> Result<()> {
+    let launch_cwd = std::env::var("PANEO_LAUNCH_CWD")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::current_dir()
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned())
+        });
     match run_attach(socket, session, create_if_missing).await? {
         AttachOutcome::Detached(Some(reason)) => {
             eprintln!("[paneo] {reason}");
@@ -667,12 +675,15 @@ async fn attach_and_handle_reexec(
             // Wait briefly for the newly exec'd daemon to answer ping, then exec into the updated binary.
             tokio::time::sleep(Duration::from_millis(60)).await;
             wait_for_daemon_ping(socket, Duration::from_secs(5)).await?;
-            let err = Command::new(&binary_path)
-                .arg("--socket")
+            let mut cmd = Command::new(&binary_path);
+            cmd.arg("--socket")
                 .arg(socket)
                 .arg("attach")
-                .arg(&session_name)
-                .exec();
+                .arg(&session_name);
+            if let Some(dir) = &launch_cwd {
+                cmd.env("PANEO_LAUNCH_CWD", dir);
+            }
+            let err = cmd.exec();
             Err(anyhow::Error::new(err)
                 .context(format!("failed to re-exec client binary '{binary_path}'")))
         }
