@@ -37,7 +37,7 @@ paneo completions bash --install
 
 - Command palette (`Ctrl+Space`) and a first-launch setup card (`Alt+Shift+,` anytime) with live preview and built-in themes (`adaptive`, `dracula`, `catppuccin-mocha`, `tokyo-night`, `gruvbox-dark`, `rose-pine`).
 - Hyprland-style drag and drop: hold `Ctrl` and drag any split pane onto another pane to swap or dock it, or open a per-tab floating terminal (`Alt+Shift+F`) and Ctrl-drag it anywhere on screen.
-- Mouse-first workflow: click to focus panes or switch tabs, double-click a tab to rename it, drag split dividers to resize, and drag-select inside a single pane with automatic copy on release (`OSC 52` + `wl-copy` / `xclip` / `xsel`).
+- Mouse-first workflow: click to focus panes or switch tabs, double-click a tab or session name in the status bar to rename it, drag split dividers to resize, and drag-select inside a single pane with automatic copy on release (`OSC 52` + `wl-copy` / `xclip` / `xsel`).
 - Grab running processes (`paneo grab <pid>`) started outside `paneo` and move them into a session without restarting them.
 - In-app GitHub release checks (toggleable in config, asks with a confirmation popup) and automatic `execv` hot-reloading so updates never kill running shells.
 

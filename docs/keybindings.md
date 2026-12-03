@@ -25,7 +25,7 @@ Press `F12` to lock passthrough when working inside nested SSH sessions or remot
 | Detach from session | `Alt+Shift+D` |
 | Open session switcher | `Alt+Shift+S` |
 | Create new session | `Alt+Shift+N` |
-| Rename current session | `Alt+Shift+E` |
+| Rename current session | `Alt+Shift+E` (or double-click session title in status bar) |
 | Enter copy / scrollback mode | `Alt+Shift+C` |
 | Yank last command output (OSC 133) | `Alt+Shift+Y` |
 | Open config panel | `Alt+Shift+,` |
@@ -36,7 +36,7 @@ Press `F12` to lock passthrough when working inside nested SSH sessions or remot
 ## Mouse controls
 
 - Click a pane to focus it, or click a tab in the status bar to switch tabs.
-- Double-click any tab in the status bar to rename it.
+- Double-click any tab or the session title in the status bar to rename it.
 - Drag a split divider border to resize adjacent panes.
 - Hold `Ctrl` and drag a tiled pane onto another pane's center to swap them, or onto its left, right, top, or bottom edge to dock it there (with a live drop preview).
 - Hold `Ctrl` and drag a floating pop-up pane to move it anywhere on screen.

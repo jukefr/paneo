@@ -111,6 +111,7 @@ pub struct ComposedFrame {
     pub title: Option<String>,
     pub mouse_tracking: bool,
     pub tab_hitboxes: Vec<TabHitbox>,
+    pub session_hitbox: Option<Rect>,
     pub config_hitboxes: ConfigPanelHitboxes,
     pub modal_hitboxes: ModalListHitboxes,
 }
@@ -360,6 +361,7 @@ pub fn compose_frame(ctx: ComposeContext<'_>) -> ComposedFrame {
 
     // 4. Draw status bar.
     let mut tab_hitboxes = Vec::new();
+    let mut session_hitbox = None;
     if let Some(bar_y) = status_bar_row(ctx.screen_size, ctx.config.general.status_bar) {
         draw_status_bar(
             &mut canvas,
@@ -374,6 +376,7 @@ pub fn compose_frame(ctx: ComposeContext<'_>) -> ComposedFrame {
             &ctx.config.keys.leader_label,
             ctx.config.keys.leader_opens_palette,
             &mut tab_hitboxes,
+            &mut session_hitbox,
         );
     }
 
@@ -468,6 +471,7 @@ pub fn compose_frame(ctx: ComposeContext<'_>) -> ComposedFrame {
         title: ctx.active_title,
         mouse_tracking: ctx.mouse_tracking,
         tab_hitboxes,
+        session_hitbox,
         config_hitboxes,
         modal_hitboxes,
     }
@@ -905,6 +909,7 @@ fn draw_status_bar(
     leader_label: &str,
     leader_opens_palette: bool,
     tab_hitboxes: &mut Vec<TabHitbox>,
+    session_hitbox: &mut Option<Rect>,
 ) {
     canvas.fill_rect(
         Rect {
@@ -943,9 +948,10 @@ fn draw_status_bar(
         cell_flags::BOLD,
     );
 
-    // Session badge.
+    // Session badge (double-click to rename).
     let sess = format!(" ◆ {session_name} ");
-    x += canvas.draw_text(
+    let sess_start = x;
+    let sess_w = canvas.draw_text(
         x,
         y,
         cols.saturating_sub(x),
@@ -954,6 +960,15 @@ fn draw_status_bar(
         theme.status_bg,
         cell_flags::BOLD,
     );
+    if sess_w > 0 {
+        *session_hitbox = Some(Rect {
+            x: sess_start,
+            y,
+            cols: sess_w,
+            rows: 1,
+        });
+    }
+    x += sess_w;
 
     // Subtle separator.
     x += canvas.draw_text(
@@ -1951,27 +1966,37 @@ fn draw_update_prompt(
         return;
     }
 
-    let card_cols = (work.cols * 68 / 100).clamp(44, 66).min(work.cols);
+    let card_cols = (work.cols * 64 / 100).clamp(44, 66).min(work.cols);
     let inner_cols = card_cols.saturating_sub(2);
 
-    let max_notes = match &prompt.phase {
+    // Keep the changelog short and digestible so the popup never dominates the terminal.
+    let shown_notes = match &prompt.phase {
         UpdatePromptPhase::Confirm { .. } => {
-            if work.rows >= 18 {
-                prompt.info.notes.len().min(4)
-            } else if work.rows >= 14 {
-                prompt.info.notes.len().min(2)
+            let cap = if work.rows >= 20 {
+                4
+            } else if work.rows >= 15 {
+                3
+            } else if work.rows >= 12 {
+                2
             } else {
                 0
-            }
+            };
+            prompt.info.notes.len().min(cap)
         }
         _ => 0,
     };
+    let extra_notes = prompt.info.notes.len().saturating_sub(shown_notes);
+    let show_more_line = shown_notes > 0 && extra_notes > 0 && work.rows >= 15;
 
     let desired_inner_rows: u16 = match &prompt.phase {
         UpdatePromptPhase::Confirm { .. } => {
-            // Summary + version row + optional notes + preserve hint + blank + divider + buttons + footer
-            let notes_block = if max_notes > 0 { 2 + max_notes as u16 } else { 0 };
-            7 + notes_block
+            // Version row + optional changelog block + preserve hint + divider + buttons + footer
+            let notes_block = if shown_notes > 0 {
+                2 + shown_notes as u16 + u16::from(show_more_line) + 1
+            } else {
+                1
+            };
+            5 + notes_block
         }
         UpdatePromptPhase::Installing => 7,
         UpdatePromptPhase::Error { .. } => 8,
@@ -2020,75 +2045,63 @@ fn draw_update_prompt(
 
     match &prompt.phase {
         UpdatePromptPhase::Confirm { selected_button } => {
-            canvas.draw_text(
-                pad_x,
+            let mut vx = pad_x;
+            vx += canvas.draw_text(
+                vx,
                 row,
-                content_w,
-                "A new paneo release is available on GitHub.",
+                content_w.saturating_sub(vx - pad_x),
+                "paneo ",
+                theme.status_muted,
+                theme.overlay_bg,
+                0,
+            );
+            vx += canvas.draw_text(
+                vx,
+                row,
+                content_w.saturating_sub(vx - pad_x),
+                &format!("v{}", prompt.info.current_version),
                 theme.overlay_fg,
+                theme.overlay_bg,
+                cell_flags::BOLD,
+            );
+            vx += canvas.draw_text(
+                vx,
+                row,
+                content_w.saturating_sub(vx - pad_x),
+                "  →  ",
+                theme.status_muted,
+                theme.overlay_bg,
+                0,
+            );
+            canvas.draw_text(
+                vx,
+                row,
+                content_w.saturating_sub(vx - pad_x),
+                &format!("v{}", prompt.info.latest_version),
+                theme.mode_copy,
                 theme.overlay_bg,
                 cell_flags::BOLD,
             );
             row += 1;
 
-            if row < div_y {
-                let mut vx = pad_x;
-                vx += canvas.draw_text(
-                    vx,
-                    row,
-                    content_w.saturating_sub(vx - pad_x),
-                    "Current: ",
-                    theme.status_muted,
-                    theme.overlay_bg,
-                    0,
-                );
-                vx += canvas.draw_text(
-                    vx,
-                    row,
-                    content_w.saturating_sub(vx - pad_x),
-                    &format!("v{}", prompt.info.current_version),
-                    theme.overlay_fg,
-                    theme.overlay_bg,
-                    0,
-                );
-                vx += canvas.draw_text(
-                    vx,
-                    row,
-                    content_w.saturating_sub(vx - pad_x),
-                    "  →  Latest: ",
-                    theme.status_muted,
-                    theme.overlay_bg,
-                    0,
-                );
-                canvas.draw_text(
-                    vx,
-                    row,
-                    content_w.saturating_sub(vx - pad_x),
-                    &format!("v{}", prompt.info.latest_version),
-                    theme.mode_copy,
-                    theme.overlay_bg,
-                    cell_flags::BOLD,
-                );
-                row += 1;
-            }
-
-            if max_notes > 0 && row + 2 < div_y {
+            if shown_notes > 0 && row + 2 < div_y {
                 row += 1; // blank spacer
                 canvas.draw_text(
                     pad_x,
                     row,
                     content_w,
-                    "What's new:",
+                    "Changelog",
                     theme.status_muted,
                     theme.overlay_bg,
                     cell_flags::BOLD,
                 );
                 row += 1;
-                for note in prompt.info.notes.iter().take(max_notes) {
+                let max_item_chars = content_w.saturating_sub(2) as usize;
+                for note in prompt.info.notes.iter().take(shown_notes) {
                     if row >= div_y.saturating_sub(1) {
                         break;
                     }
-                    let line = format!("• {}", truncate_str(note, content_w.saturating_sub(2) as usize));
+                    let line = format!("• {}", condense_changelog_item(note, max_item_chars));
                     canvas.draw_text(
                         pad_x,
                         row,
@@ -2097,6 +2110,20 @@ fn draw_update_prompt(
                         theme.overlay_fg,
                         theme.overlay_bg,
                         0,
+                    );
+                    row += 1;
+                }
+                if show_more_line && row < div_y.saturating_sub(1) {
+                    let noun = if extra_notes == 1 { "change" } else { "changes" };
+                    let more = format!("  + {extra_notes} more {noun} on GitHub");
+                    canvas.draw_text(
+                        pad_x,
+                        row,
+                        content_w,
+                        &more,
+                        theme.status_muted,
+                        theme.overlay_bg,
+                        cell_flags::ITALIC,
                     );
                     row += 1;
                 }
@@ -2308,6 +2335,38 @@ fn draw_modal_buttons(
             x_end: start + drawn,
         });
         bx += drawn + 2;
+    }
+}
+
+fn condense_changelog_item(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    if max_chars <= 3 {
+        return truncate_str(s, max_chars);
+    }
+    // If a release bullet has a "Headline: long explanation" shape and only a tiny stub of the
+    // explanation would fit, show the clean headline without a dangling fragment.
+    if let Some((head, _rest)) = s.split_once(": ") {
+        let head_len = head.chars().count();
+        if head_len >= 12 && head_len <= max_chars && max_chars.saturating_sub(head_len + 2) < 14 {
+            return head.to_string();
+        }
+    }
+    // Prefer truncating on a clean word boundary rather than slicing mid-word.
+    let limit = max_chars - 1;
+    let prefix: String = s.chars().take(limit).collect();
+    let trimmed = match prefix.rfind(' ') {
+        Some(idx) if idx >= limit / 2 => &prefix[..idx],
+        _ => prefix.as_str(),
+    };
+    let clean = trimmed.trim_end_matches(|c: char| {
+        c.is_whitespace() || matches!(c, ',' | ':' | ';' | '-' | '(' | '/')
+    });
+    if clean.is_empty() {
+        truncate_str(s, max_chars)
+    } else {
+        format!("{clean}…")
     }
 }
 

@@ -154,61 +154,93 @@ pub fn select_newer_release(
         serde_json::from_str(releases_json).context("failed to parse GitHub releases JSON")?;
 
     let asset_suffix = format!("{target_triple}.tar.gz");
-    let mut best: Option<(SemVer, UpdateInfo)> = None;
+    let mut newer_releases: Vec<(SemVer, GitHubRelease)> = releases
+        .into_iter()
+        .filter_map(|rel| {
+            if rel.draft {
+                return None;
+            }
+            let ver = SemVer::parse(&rel.tag_name)?;
+            if ver <= current {
+                return None;
+            }
+            Some((ver, rel))
+        })
+        .collect();
 
-    for rel in releases {
-        if rel.draft {
-            continue;
-        }
-        let Some(ver) = SemVer::parse(&rel.tag_name) else {
-            continue;
-        };
-        if ver <= current {
-            continue;
-        }
-        let Some(asset) = rel
-            .assets
+    // Sort newest-first so we pick the highest release with a matching asset and build a
+    // combined changelog across every version newer than the running one.
+    newer_releases.sort_by(|a, b| b.0.cmp(&a.0));
+
+    let best_idx = newer_releases.iter().position(|(_, rel)| {
+        rel.assets
             .iter()
-            .find(|a| a.name.ends_with(&asset_suffix) && !a.browser_download_url.is_empty())
-        else {
-            continue;
-        };
+            .any(|a| a.name.ends_with(&asset_suffix) && !a.browser_download_url.is_empty())
+    });
+    let Some(idx) = best_idx else {
+        return Ok(None);
+    };
 
-        let sha256_url = rel
-            .assets
-            .iter()
-            .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"))
-            .map(|a| a.browser_download_url.clone());
+    let (best_ver, best_rel) = &newer_releases[idx];
+    let asset = best_rel
+        .assets
+        .iter()
+        .find(|a| a.name.ends_with(&asset_suffix) && !a.browser_download_url.is_empty())
+        .expect("asset checked above");
 
-        let latest_version = rel
-            .tag_name
-            .strip_prefix('v')
-            .or_else(|| rel.tag_name.strip_prefix('V'))
-            .unwrap_or(&rel.tag_name)
-            .to_string();
+    let sha256_url = best_rel
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"))
+        .map(|a| a.browser_download_url.clone());
 
-        let notes = extract_release_notes(rel.body.as_deref().unwrap_or_default());
-        let info = UpdateInfo {
-            current_version: current_version.trim_start_matches(['v', 'V']).to_string(),
-            latest_version,
-            tag: rel.tag_name,
-            asset_url: asset.browser_download_url.clone(),
-            asset_name: asset.name.clone(),
-            sha256_url,
-            release_url: rel.html_url,
-            notes,
-        };
+    let latest_version = best_rel
+        .tag_name
+        .strip_prefix('v')
+        .or_else(|| best_rel.tag_name.strip_prefix('V'))
+        .unwrap_or(&best_rel.tag_name)
+        .to_string();
 
-        if best.as_ref().is_none_or(|(best_ver, _)| ver > *best_ver) {
-            best = Some((ver, info));
+    // Aggregate changelog bullets across all releases in (current, best_ver] (newest first).
+    let included: Vec<&GitHubRelease> = newer_releases
+        .iter()
+        .filter(|(v, _)| v <= best_ver)
+        .map(|(_, r)| r)
+        .collect();
+    let multi_release = included.len() > 1;
+    let mut notes = Vec::new();
+    for rel in included {
+        let mut items = extract_release_notes(rel.body.as_deref().unwrap_or_default());
+        if multi_release {
+            items.truncate(2);
+            let short_tag = rel.tag_name.trim_start_matches(['v', 'V']);
+            for item in items {
+                notes.push(format!("[v{short_tag}] {item}"));
+            }
+        } else {
+            notes.extend(items);
+        }
+        if notes.len() >= 12 {
+            notes.truncate(12);
+            break;
         }
     }
 
-    Ok(best.map(|(_, info)| info))
+    Ok(Some(UpdateInfo {
+        current_version: current_version.trim_start_matches(['v', 'V']).to_string(),
+        latest_version,
+        tag: best_rel.tag_name.clone(),
+        asset_url: asset.browser_download_url.clone(),
+        asset_name: asset.name.clone(),
+        sha256_url,
+        release_url: best_rel.html_url.clone(),
+        notes,
+    }))
 }
 
 fn extract_release_notes(body: &str) -> Vec<String> {
-    let mut out = Vec::new();
+    let mut bullets = Vec::new();
+    let mut fallback = Vec::new();
     let mut in_code_block = false;
     for raw_line in body.lines() {
         let line = raw_line.trim();
@@ -216,32 +248,79 @@ fn extract_release_notes(body: &str) -> Vec<String> {
             in_code_block = !in_code_block;
             continue;
         }
-        if in_code_block || line.is_empty() || line.starts_with('#') || line.starts_with("---") {
+        if in_code_block
+            || line.is_empty()
+            || line.starts_with('#')
+            || line.starts_with("---")
+            || line.starts_with('>')
+            || line.starts_with("curl ")
+        {
             continue;
         }
-        if line.starts_with("> [!") || line.starts_with("curl ") {
-            continue;
-        }
+        let is_bullet =
+            line.starts_with("- ") || line.starts_with("* ") || line.starts_with("• ");
         let stripped = line
             .strip_prefix("- ")
             .or_else(|| line.strip_prefix("* "))
             .or_else(|| line.strip_prefix("• "))
             .unwrap_or(line)
             .trim();
-        let cleaned = stripped
-            .replace("**", "")
-            .replace('`', "")
-            .trim()
-            .to_string();
+        let cleaned = clean_markdown_inline(stripped);
         if cleaned.is_empty() || cleaned.to_ascii_lowercase().starts_with("full changelog:") {
             continue;
         }
-        out.push(cleaned);
-        if out.len() >= 4 {
-            break;
+        let concise = first_sentence_if_long(&cleaned, 110);
+        if is_bullet {
+            bullets.push(concise);
+        } else {
+            fallback.push(concise);
         }
     }
+    let mut out = if !bullets.is_empty() {
+        bullets
+    } else {
+        fallback
+    };
+    out.truncate(12);
     out
+}
+
+fn clean_markdown_inline(input: &str) -> String {
+    // Replace markdown links `[label](url)` with `label`.
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(open_br) = rest.find('[') {
+        out.push_str(&rest[..open_br]);
+        let after_br = &rest[open_br + 1..];
+        if let Some(mid) = after_br.find("](")
+            && let Some(close_par) = after_br[mid + 2..].find(')')
+        {
+            out.push_str(&after_br[..mid]);
+            rest = &after_br[mid + 2 + close_par + 1..];
+            continue;
+        }
+        out.push('[');
+        rest = after_br;
+    }
+    out.push_str(rest);
+    out.replace("**", "")
+        .replace("__", "")
+        .replace('`', "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn first_sentence_if_long(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    if let Some(idx) = s.find(". ")
+        && idx >= 18
+    {
+        return s[..idx].to_string();
+    }
+    s.to_string()
 }
 
 pub async fn check_github_releases(current_version: &str) -> Result<Option<UpdateInfo>> {
@@ -601,6 +680,50 @@ mod tests {
         let missing_arch =
             select_newer_release(json, "0.1.0-alpha.1", "aarch64-unknown-linux-gnu").unwrap();
         assert!(missing_arch.is_none());
+    }
+
+    #[test]
+    fn changelog_skips_blockquotes_strips_links_and_aggregates_multi_release_notes() {
+        let json = r###"[
+          {
+            "tag_name": "v0.1.0-alpha.3",
+            "draft": false,
+            "html_url": "https://github.com/jukefr/paneo/releases/tag/v0.1.0-alpha.3",
+            "body": "> [!NOTE]\n> `paneo` is in **alpha**. Expect bugs.\n\n## What's new\n- **Direct keybinds**: added `Alt+Shift+D` ([docs](https://example.invalid/docs))\n- **Rename tabs**: double-click any tab\n",
+            "assets": [
+              {
+                "name": "paneo-v0.1.0-alpha.3-x86_64-unknown-linux-gnu.tar.gz",
+                "browser_download_url": "https://example.invalid/a3.tar.gz"
+              }
+            ]
+          },
+          {
+            "tag_name": "v0.1.0-alpha.2",
+            "draft": false,
+            "html_url": "https://github.com/jukefr/paneo/releases/tag/v0.1.0-alpha.2",
+            "body": "> Alpha notice line\n- Fix Tab bell stealing focus\n",
+            "assets": [
+              {
+                "name": "paneo-v0.1.0-alpha.2-x86_64-unknown-linux-gnu.tar.gz",
+                "browser_download_url": "https://example.invalid/a2.tar.gz"
+              }
+            ]
+          }
+        ]"###;
+
+        // Jumping from alpha.1 -> alpha.3 aggregates notes from alpha.3 and alpha.2 without blockquotes.
+        let found = select_newer_release(json, "0.1.0-alpha.1", "x86_64-unknown-linux-gnu")
+            .unwrap()
+            .expect("should find v0.1.0-alpha.3");
+        assert_eq!(found.tag, "v0.1.0-alpha.3");
+        assert_eq!(
+            found.notes,
+            vec![
+                "[v0.1.0-alpha.3] Direct keybinds: added Alt+Shift+D (docs)",
+                "[v0.1.0-alpha.3] Rename tabs: double-click any tab",
+                "[v0.1.0-alpha.2] Fix Tab bell stealing focus",
+            ]
+        );
     }
 
     #[tokio::test]

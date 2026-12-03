@@ -200,12 +200,14 @@ pub struct ClientView {
     prev_size: Size,
     prev_cells: Vec<Cell>,
     tab_hitboxes: Vec<TabHitbox>,
+    session_hitbox: Option<Rect>,
     config_hitboxes: ConfigPanelHitboxes,
     modal_hitboxes: ModalListHitboxes,
     drag: Option<DragState>,
     selection: Option<MouseSelection>,
     last_click: Option<ClickTracker>,
     last_tab_click: Option<(usize, Instant)>,
+    last_session_click: Option<Instant>,
 }
 
 pub struct PaneoState {
@@ -1002,12 +1004,14 @@ impl PaneoState {
                 prev_size: Size::default(),
                 prev_cells: Vec::new(),
                 tab_hitboxes: Vec::new(),
+                session_hitbox: None,
                 config_hitboxes: ConfigPanelHitboxes::default(),
                 modal_hitboxes: ModalListHitboxes::default(),
                 drag: None,
                 selection: None,
                 last_click: None,
                 last_tab_click: None,
+                last_session_click: None,
             },
         );
 
@@ -1246,7 +1250,7 @@ impl PaneoState {
             return Vec::new();
         }
         self.last_active_client = Some(client_id);
-        let Some((session_id, tab_idx, screen_size, mode, hitboxes)) =
+        let Some((session_id, tab_idx, screen_size, mode, hitboxes, session_hitbox)) =
             self.clients.get(&client_id).map(|c| {
                 (
                     c.session_id,
@@ -1254,6 +1258,7 @@ impl PaneoState {
                     c.size,
                     c.mode.clone(),
                     c.tab_hitboxes.clone(),
+                    c.session_hitbox,
                 )
             })
         else {
@@ -1460,8 +1465,22 @@ impl PaneoState {
             _ => {}
         }
 
-        // 2. Click on status bar tab switches tab immediately (double-click renames it).
+        // 2. Status bar hits: double-click session title to rename, click/double-click tab.
         if matches!(ev.kind, MouseEventKind::Down(MouseButton::Left)) {
+            if session_hitbox.is_some_and(|r| r.contains(ev.col, ev.row)) {
+                let is_double = self.clients.get_mut(&client_id).is_some_and(|c| {
+                    let now = Instant::now();
+                    let matched = c
+                        .last_session_click
+                        .is_some_and(|at| now.duration_since(at) <= Duration::from_millis(450));
+                    c.last_session_click = if matched { None } else { Some(now) };
+                    matched
+                });
+                if is_double {
+                    return self.execute_action(client_id, Action::RenameSession);
+                }
+                return Vec::new();
+            }
             for hb in &hitboxes {
                 if ev.row == hb.row && ev.col >= hb.x_start && ev.col < hb.x_end {
                     let is_double = self.clients.get_mut(&client_id).is_some_and(|c| {
@@ -2514,6 +2533,7 @@ impl PaneoState {
 
         let client = self.clients.get_mut(&client_id)?;
         client.tab_hitboxes = composed.tab_hitboxes;
+        client.session_hitbox = composed.session_hitbox;
         client.config_hitboxes = composed.config_hitboxes;
         client.modal_hitboxes = composed.modal_hitboxes;
 
@@ -5166,5 +5186,80 @@ mod tests {
             .execute_ctl_action(Some("work"), Action::RenameTab("logs".into()))
             .unwrap();
         assert_eq!(state.sessions[&sid].tabs[0].name, "logs");
+    }
+
+    #[test]
+    fn double_clicking_session_title_opens_rename_session_and_update_changelog_stays_compact() {
+        use paneo_protocol::KeyModifiers;
+
+        let mut state = PaneoState::new(Config::default());
+        let size = Size { cols: 100, rows: 30 };
+        let (cid, _, _, _) = state
+            .attach_client(Some("backend".into()), true, size, None)
+            .unwrap();
+
+        let _ = state.render_client(cid);
+        let sess_hb = state.clients[&cid]
+            .session_hitbox
+            .expect("session title hitbox should be populated");
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            col: sess_hb.x + 2,
+            row: sess_hb.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        // Single click leaves normal mode; double click opens Rename Session modal.
+        let _ = state.handle_mouse(cid, click);
+        assert!(matches!(state.clients[&cid].mode, ClientMode::Normal));
+        let _ = state.handle_mouse(cid, click);
+        assert!(matches!(
+            &state.clients[&cid].mode,
+            ClientMode::RenameSession(r) if r.input == "backend"
+        ));
+        let _ = state.handle_key(
+            cid,
+            KeyEvent {
+                code: KeyCode::Esc,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+
+        // Update popup with many long changelog entries must stay compact and summarize overflow.
+        let info = UpdateInfo {
+            current_version: "0.1.0-alpha.1".into(),
+            latest_version: "0.1.0-alpha.4".into(),
+            tag: "v0.1.0-alpha.4".into(),
+            asset_url: "https://example.invalid/paneo.tar.gz".into(),
+            asset_name: "paneo-v0.1.0-alpha.4-x86_64-unknown-linux-gnu.tar.gz".into(),
+            sha256_url: None,
+            release_url: "https://github.com/jukefr/paneo/releases/tag/v0.1.0-alpha.4".into(),
+            notes: vec![
+                "Double-click session title to rename: click twice on the status bar badge".into(),
+                "Direct keybindings for detach and essential daily actions: Alt+Shift+D, Alt+1..9, Alt+Shift+R".into(),
+                "Interactive tab renaming via keyboard, double-click, or CLI".into(),
+                "Fix Tab bell jumping focus across Hyprland windows".into(),
+                "Extra bullet five that should fold into the + more line".into(),
+                "Extra bullet six that should also fold into the + more line".into(),
+            ],
+        };
+        assert!(state.notify_update_available(info, true, Some(cid)));
+        let frame = state.render_client(cid).expect("frame");
+        let panel_rect = state.clients[&cid]
+            .modal_hitboxes
+            .panel_rect
+            .expect("update panel rect");
+        // Compact card: never consumes the whole 30-row window.
+        assert!(panel_rect.rows <= 16, "popup too tall: {}", panel_rect.rows);
+        assert!(panel_rect.cols <= 66, "popup too wide: {}", panel_rect.cols);
+
+        let rendered: String = frame
+            .dirty_rows
+            .iter()
+            .map(|r| r.cells.iter().map(|c| c.ch).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("Changelog"));
+        assert!(rendered.contains("+ 2 more changes on GitHub"));
+        assert!(!rendered.contains("Extra bullet five"));
     }
 }
