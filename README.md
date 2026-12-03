@@ -11,9 +11,10 @@ A terminal multiplexer written in Rust with persistent sessions, edge-to-edge sp
 
 `paneo` ships as a single binary that runs both the terminal client and an auto-spawned background daemon over a Unix socket. Shells stay alive when you detach or close your terminal window, and reattaching restores every session, tab, and pane.
 
+- Command palette as the default interface: press `Ctrl+Space` to see the most used actions right away with a focused search bar to filter every command by name or keyword, plus mouse click and scroll support.
 - Edge-to-edge tiled splits separated by a single shared 1-cell divider with connected junctions and active-pane edge highlighting, plus optional full pane boxes or borderless mode.
 - Per-tab centered floating scratchpad panes for temporary shells or tools.
-- Built-in fuzzy command palette, session switcher, interactive config panel with live preview, and a floating Which-Key popup when you press the leader key.
+- Interactive in-app config panel and session switcher with live preview.
 - Pane-aware mouse support: click to focus panes or switch tabs, drag split borders to resize, scroll wheel for history, and click-and-drag (or double-click a word, triple-click a line) to select text inside a pane without crossing split dividers.
 - Automatic copy on selection release via OSC 52 (for SSH and supporting terminals) and local `wl-copy` / `xclip` / `xsel` sync, with per-line leading and trailing whitespace trimming enabled by default.
 - Keyboard copy and scrollback mode with vi movement, incremental `/` search, visual selection, and OSC 133 last-command output capture.
@@ -60,32 +61,30 @@ paneo kill-server            # stop the background daemon
 
 ## Default keybindings
 
-The default `paneo` preset separates bindings from desktop, terminal, and editor lanes: window managers keep `Super`, terminal emulators keep `Ctrl+Shift`, and shells or editors keep `Ctrl` and lowercase `Alt`. `paneo` uses `Ctrl+Space` as its leader key, `Alt+Shift` for direct shortcuts, and `F12` to toggle passthrough lock for nested sessions.
+The default `paneo` preset makes `Ctrl+Space` open the searchable command palette directly, showing the most useful commands first with the search input focused so you can type any command without memorizing chords. Direct shortcuts use arrow keys in lanes left free by desktop window managers (`Super`), terminal emulators (`Ctrl+Shift`), and shells or editors (`Ctrl` and lowercase `Alt`). Press `F12` to toggle passthrough lock for nested sessions.
 
-| Action | Leader (`Ctrl+Space`, then ...) | Direct chord / mouse |
-| --- | --- | --- |
-| Open command palette | `p` | `Alt+Shift+P` |
-| Open session switcher | `w` | `Alt+Shift+S` |
-| Open config panel | `,` | `Alt+Shift+,` |
-| Split pane right | `v` or `\|` | `Alt+Shift+Enter` |
-| Split pane down | `s` or `-` | `Alt+Shift+\` |
-| Toggle floating pane | `f` | `Alt+Shift+F` |
-| Focus left / down / up / right | `h` / `j` / `k` / `l` (or arrows) | `Alt+Shift+H/J/K/L`, click pane |
-| Resize active pane | `Shift+H/J/K/L` | Drag split divider |
-| Toggle pane zoom | `z` | `Alt+Shift+Z` |
-| Close active pane | `x` | `Alt+Shift+W` |
-| New / next / previous tab | `t` / `n` / `b` (or `1` to `9`) | `Alt+Shift+T`, `Alt+Shift+]` / `[`, click tab |
-| Select and copy text | `[` (copy mode: `v`, `y`) | Drag, double-click word, triple-click line |
-| Yank last command output (OSC 133) | `y` | |
-| Toggle passthrough lock | `g` | `F12` |
-| Reload configuration | `r` | |
-| Detach from session | `d` | |
+| Action | Shortcut |
+| --- | --- |
+| Open command palette (search all commands) | `Ctrl+Space` (or `Alt+Shift+P`) |
+| Focus pane left / down / up / right | `Alt+Shift+← / ↓ / ↑ / →` (or click pane) |
+| Resize active pane | `Ctrl+Alt+← / ↓ / ↑ / →` (or drag split divider) |
+| Split pane right | `Alt+Shift+Enter` |
+| Split pane down | `Alt+Shift+\` |
+| Toggle floating scratchpad pane | `Alt+Shift+F` |
+| Open config panel | `Alt+Shift+,` |
+| Open session switcher | `Alt+Shift+S` |
+| New tab | `Alt+Shift+T` |
+| Previous / next tab | `Alt+Shift+PgUp / PgDn` (or `Alt+Shift+[ / ]`, or click tab) |
+| Toggle pane zoom | `Alt+Shift+Z` |
+| Close active pane | `Alt+Shift+W` |
+| Select and copy text | Drag, double-click word, triple-click line |
+| Toggle passthrough lock | `F12` |
 
-Pressing the leader key twice sends a literal `Ctrl+Space` to the active pane. Inside apps that capture mouse events (such as Neovim or `btop`), hold `Shift` while dragging to select with your outer terminal, or use `Ctrl+Space [` for keyboard copy mode.
+Inside apps that capture mouse events (such as Neovim or `btop`), hold `Shift` while dragging to select with your outer terminal, or open copy mode from `Ctrl+Space` (then move with arrow keys, select with `Space`, copy with `Enter`, search with `/`, exit with `Esc`). If you prefer a two-key leader menu instead of opening the palette directly, switch `leader_opens_palette = false` or pick the `"leader_only"` or `"tmux"` preset in the config panel.
 
 ## Configuration
 
-Press `Ctrl+Space ,` (or `Alt+Shift+,`, or open "Open config panel" from the command palette) to edit appearance, behavior, and keybinding settings directly inside `paneo` with live preview. Use arrow keys or `hjkl` to change values, `Enter` to edit text fields, `s` to save, `u` to undo, and `Esc` to save and close.
+Press `Alt+Shift+,` (or `Ctrl+Space` and type `config`) to edit appearance, behavior, and keybinding settings directly inside `paneo` with live preview. Use arrow keys to navigate and change values, `Enter` to edit text fields, `s` to save, `u` to undo, and `Esc` to save and close.
 
 You can also generate a commented starter file at `~/.config/paneo/config.toml`:
 
@@ -108,6 +107,7 @@ preset = "adaptive"            # or "catppuccin-mocha", "tokyo-night", "gruvbox-
 [keys]
 preset = "paneo"
 leader = "ctrl+space"
+leader_opens_palette = true
 passthrough_lock = "f12"
 direct_chords = true
 ```

@@ -18,8 +18,8 @@ use paneo_vt::{
 };
 
 use crate::compositor::{
-    ComposeContext, ConfigPanelHitboxes, PaneRenderInput, TabBarItem, TabHitbox, compose_frame,
-    workspace_rect,
+    ComposeContext, ConfigPanelHitboxes, ModalListHitboxes, PaneRenderInput, TabBarItem, TabHitbox,
+    compose_frame, workspace_rect,
 };
 use crate::layout::{DividerHit, LayoutNode, centered_float_rect};
 use crate::overlay::{ClientMode, ConfigPanelState, CopyModeState, PaletteState, SwitcherState};
@@ -150,6 +150,7 @@ pub struct ClientView {
     prev_cells: Vec<Cell>,
     tab_hitboxes: Vec<TabHitbox>,
     config_hitboxes: ConfigPanelHitboxes,
+    modal_hitboxes: ModalListHitboxes,
     drag: Option<DragState>,
     selection: Option<MouseSelection>,
     last_click: Option<ClickTracker>,
@@ -447,6 +448,7 @@ impl PaneoState {
                 prev_cells: Vec::new(),
                 tab_hitboxes: Vec::new(),
                 config_hitboxes: ConfigPanelHitboxes::default(),
+                modal_hitboxes: ModalListHitboxes::default(),
                 drag: None,
                 selection: None,
                 last_click: None,
@@ -621,7 +623,12 @@ impl PaneoState {
             ClientMode::CopyMode(cm) => self.handle_copy_mode_key(client_id, cm, key),
             ClientMode::Normal => {
                 if self.config.keys.is_leader(&key) {
-                    if let Some(c) = self.clients.get_mut(&client_id) {
+                    if self.config.keys.leader_opens_palette {
+                        let palette = PaletteState::new(&self.config.keys);
+                        if let Some(c) = self.clients.get_mut(&client_id) {
+                            c.mode = ClientMode::CommandPalette(palette);
+                        }
+                    } else if let Some(c) = self.clients.get_mut(&client_id) {
                         c.mode = ClientMode::Leader;
                     }
                     self.dirty = true;
@@ -653,23 +660,18 @@ impl PaneoState {
             return Vec::new();
         };
 
-        // Handle mouse inside Config Panel (click row to select/toggle, scroll wheel, click outside to close & save).
-        if let ClientMode::ConfigPanel(panel) = mode {
-            return self.handle_config_panel_mouse(client_id, *panel, ev);
-        }
-
-        // Ignore mouse while other modal overlays are open (click outside closes).
-        if matches!(
-            mode,
-            ClientMode::CommandPalette(_) | ClientMode::SessionSwitcher(_)
-        ) {
-            if matches!(ev.kind, MouseEventKind::Down(_)) {
-                if let Some(c) = self.clients.get_mut(&client_id) {
-                    c.mode = ClientMode::Normal;
-                }
-                self.dirty = true;
+        // Handle mouse inside Config Panel, Command Palette, and Session Switcher.
+        match mode {
+            ClientMode::ConfigPanel(panel) => {
+                return self.handle_config_panel_mouse(client_id, *panel, ev);
             }
-            return Vec::new();
+            ClientMode::CommandPalette(palette) => {
+                return self.handle_palette_mouse(client_id, palette, ev);
+            }
+            ClientMode::SessionSwitcher(switcher) => {
+                return self.handle_switcher_mouse(client_id, switcher, ev);
+            }
+            _ => {}
         }
 
         // 1. Handle active divider border drag or active mouse text selection drag/release.
@@ -1636,6 +1638,7 @@ impl PaneoState {
         let client = self.clients.get_mut(&client_id)?;
         client.tab_hitboxes = composed.tab_hitboxes;
         client.config_hitboxes = composed.config_hitboxes;
+        client.modal_hitboxes = composed.modal_hitboxes;
 
         let new_size = Size {
             cols: composed.cols,
@@ -1738,6 +1741,14 @@ impl PaneoState {
         mut palette: PaletteState,
         key: KeyEvent,
     ) -> Vec<CoreEffect> {
+        // Pressing Ctrl+Space again toggles the palette closed cleanly.
+        if self.config.keys.leader_opens_palette && self.config.keys.is_leader(&key) {
+            if let Some(c) = self.clients.get_mut(&client_id) {
+                c.mode = ClientMode::Normal;
+            }
+            self.dirty = true;
+            return Vec::new();
+        }
         match key.code {
             KeyCode::Esc => {
                 if let Some(c) = self.clients.get_mut(&client_id) {
@@ -1747,7 +1758,14 @@ impl PaneoState {
                 Vec::new()
             }
             KeyCode::Up => {
-                palette.selected = palette.selected.saturating_sub(1);
+                let len = palette.filtered().len();
+                if len > 0 {
+                    palette.selected = if palette.selected == 0 {
+                        len - 1
+                    } else {
+                        palette.selected - 1
+                    };
+                }
                 if let Some(c) = self.clients.get_mut(&client_id) {
                     c.mode = ClientMode::CommandPalette(palette);
                 }
@@ -1757,7 +1775,45 @@ impl PaneoState {
             KeyCode::Down => {
                 let len = palette.filtered().len();
                 if len > 0 {
-                    palette.selected = (palette.selected + 1).min(len - 1);
+                    palette.selected = (palette.selected + 1) % len;
+                }
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.mode = ClientMode::CommandPalette(palette);
+                }
+                self.dirty = true;
+                Vec::new()
+            }
+            KeyCode::PageUp => {
+                palette.selected = palette.selected.saturating_sub(6);
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.mode = ClientMode::CommandPalette(palette);
+                }
+                self.dirty = true;
+                Vec::new()
+            }
+            KeyCode::PageDown => {
+                let len = palette.filtered().len();
+                if len > 0 {
+                    palette.selected = (palette.selected + 6).min(len - 1);
+                }
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.mode = ClientMode::CommandPalette(palette);
+                }
+                self.dirty = true;
+                Vec::new()
+            }
+            KeyCode::Home => {
+                palette.selected = 0;
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.mode = ClientMode::CommandPalette(palette);
+                }
+                self.dirty = true;
+                Vec::new()
+            }
+            KeyCode::End => {
+                let len = palette.filtered().len();
+                if len > 0 {
+                    palette.selected = len - 1;
                 }
                 if let Some(c) = self.clients.get_mut(&client_id) {
                     c.mode = ClientMode::CommandPalette(palette);
@@ -1902,6 +1958,132 @@ impl PaneoState {
             }
             _ => Vec::new(),
         }
+    }
+
+    fn handle_palette_mouse(
+        &mut self,
+        client_id: ClientId,
+        mut palette: PaletteState,
+        ev: MouseEvent,
+    ) -> Vec<CoreEffect> {
+        let hitboxes = self
+            .clients
+            .get(&client_id)
+            .map(|c| c.modal_hitboxes.clone())
+            .unwrap_or_default();
+        match ev.kind {
+            MouseEventKind::ScrollUp => {
+                palette.selected = palette.selected.saturating_sub(1);
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.mode = ClientMode::CommandPalette(palette);
+                }
+                self.dirty = true;
+            }
+            MouseEventKind::ScrollDown => {
+                let len = palette.filtered().len();
+                if len > 0 {
+                    palette.selected = (palette.selected + 1).min(len - 1);
+                }
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.mode = ClientMode::CommandPalette(palette);
+                }
+                self.dirty = true;
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let Some(hit) = hitboxes
+                    .rows
+                    .iter()
+                    .find(|r| ev.row == r.row && ev.col >= r.x_start && ev.col < r.x_end)
+                {
+                    let chosen = palette
+                        .filtered()
+                        .get(hit.item_index)
+                        .map(|i| i.action.clone());
+                    if let Some(c) = self.clients.get_mut(&client_id) {
+                        c.mode = ClientMode::Normal;
+                    }
+                    self.dirty = true;
+                    if let Some(action) = chosen {
+                        return self.execute_action(client_id, action);
+                    }
+                } else if hitboxes
+                    .panel_rect
+                    .is_some_and(|r| !r.contains(ev.col, ev.row))
+                {
+                    if let Some(c) = self.clients.get_mut(&client_id) {
+                        c.mode = ClientMode::Normal;
+                    }
+                    self.dirty = true;
+                }
+            }
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    fn handle_switcher_mouse(
+        &mut self,
+        client_id: ClientId,
+        mut switcher: SwitcherState,
+        ev: MouseEvent,
+    ) -> Vec<CoreEffect> {
+        let hitboxes = self
+            .clients
+            .get(&client_id)
+            .map(|c| c.modal_hitboxes.clone())
+            .unwrap_or_default();
+        match ev.kind {
+            MouseEventKind::ScrollUp => {
+                switcher.selected = switcher.selected.saturating_sub(1);
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.mode = ClientMode::SessionSwitcher(switcher);
+                }
+                self.dirty = true;
+            }
+            MouseEventKind::ScrollDown => {
+                let total = switcher.total_rows();
+                if total > 0 {
+                    switcher.selected = (switcher.selected + 1).min(total - 1);
+                }
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.mode = ClientMode::SessionSwitcher(switcher);
+                }
+                self.dirty = true;
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let Some(hit) = hitboxes
+                    .rows
+                    .iter()
+                    .find(|r| ev.row == r.row && ev.col >= r.x_start && ev.col < r.x_end)
+                {
+                    let matched = switcher.filtered();
+                    let action = if let Some(s) = matched.get(hit.item_index) {
+                        Some(Action::SwitchSession(s.name.clone()))
+                    } else if !switcher.query.trim().is_empty() {
+                        Some(Action::NewSession(Some(switcher.query.trim().to_string())))
+                    } else {
+                        None
+                    };
+                    if let Some(c) = self.clients.get_mut(&client_id) {
+                        c.mode = ClientMode::Normal;
+                    }
+                    self.dirty = true;
+                    if let Some(act) = action {
+                        return self.execute_action(client_id, act);
+                    }
+                } else if hitboxes
+                    .panel_rect
+                    .is_some_and(|r| !r.contains(ev.col, ev.row))
+                {
+                    if let Some(c) = self.clients.get_mut(&client_id) {
+                        c.mode = ClientMode::Normal;
+                    }
+                    self.dirty = true;
+                }
+            }
+            _ => {}
+        }
+        Vec::new()
     }
 
     fn apply_config_draft(&mut self, draft: &ConfigFile) -> Result<Vec<CoreEffect>, String> {
@@ -2662,19 +2844,40 @@ mod tests {
         assert_eq!(name, "dev");
         assert!(effects.iter().any(|e| matches!(e, CoreEffect::SpawnPane { .. })));
 
-        // Split via leader key + 'v'.
+        // Ctrl+Space opens Command Palette directly with Quick Actions (first item = Split right).
         assert!(state.handle_key(cid, parse_key("ctrl+space").unwrap()).is_empty());
-        let split_eff = state.handle_key(cid, parse_key("v").unwrap());
+        match &state.clients[&cid].mode {
+            ClientMode::CommandPalette(p) => {
+                assert_eq!(p.filtered().len(), 10);
+                assert!(p.total_commands() > 20);
+            }
+            other => panic!("expected CommandPalette, got {other:?}"),
+        }
+        // Pressing Enter runs "Split pane right".
+        let split_eff = state.handle_key(cid, parse_key("enter").unwrap());
         assert!(split_eff.iter().any(|e| matches!(e, CoreEffect::SpawnPane { .. })));
         assert_eq!(state.sessions[&sid].tabs[0].layout.pane_count(), 2);
+
+        // Focus left pane with Alt+Shift+Left and resize with Ctrl+Alt+Right.
+        state.handle_key(cid, parse_key("alt+shift+left").unwrap());
+        state.handle_key(cid, parse_key("ctrl+alt+right").unwrap());
 
         // Toggle floating pane via direct chord Alt+Shift+F.
         let float_eff = state.handle_key(cid, parse_key("alt+shift+f").unwrap());
         assert!(float_eff.iter().any(|e| matches!(e, CoreEffect::SpawnPane { .. })));
         assert!(state.sessions[&sid].tabs[0].floating_visible);
 
-        // Open command palette and render frame.
-        state.handle_key(cid, parse_key("alt+shift+p").unwrap());
+        // Open command palette, type "settings" -> finds "Open config panel" via keywords.
+        state.handle_key(cid, parse_key("ctrl+space").unwrap());
+        for ch in "settings".chars() {
+            state.handle_key(cid, parse_key(&ch.to_string()).unwrap());
+        }
+        if let ClientMode::CommandPalette(p) = &state.clients[&cid].mode {
+            assert_eq!(p.filtered().first().map(|i| &i.action), Some(&Action::ToggleConfigPanel));
+        } else {
+            panic!("palette should still be open");
+        }
+
         let frame = state.render_client(cid).unwrap();
         assert_eq!(frame.cols, 100);
         assert_eq!(frame.rows, 30);
@@ -2868,9 +3071,8 @@ mod tests {
             .attach_client(Some("cfg".into()), true, Size { cols: 100, rows: 30 }, None)
             .unwrap();
 
-        // Open via Ctrl+Space then ','.
-        state.handle_key(cid, parse_key("ctrl+space").unwrap());
-        state.handle_key(cid, parse_key(",").unwrap());
+        // Open via Alt+Shift+,.
+        state.handle_key(cid, parse_key("alt+shift+,").unwrap());
         assert!(matches!(state.clients[&cid].mode, ClientMode::ConfigPanel(_)));
 
         // Cycle theme preset (field 0): "adaptive" -> "catppuccin-mocha" live!

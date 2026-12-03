@@ -8,7 +8,9 @@ use paneo_protocol::{Action, Direction, SessionSummary};
 #[derive(Debug, Clone)]
 pub struct PaletteItem {
     pub label: String,
+    pub keywords: &'static str,
     pub key_hint: String,
+    pub featured: bool,
     pub action: Action,
 }
 
@@ -21,53 +23,74 @@ pub struct PaletteState {
 
 impl PaletteState {
     pub fn new(keys: &KeyBindings) -> Self {
-        let catalog = vec![
-            Action::SplitRight,
-            Action::SplitDown,
-            Action::ClosePane,
-            Action::ToggleFloat,
-            Action::ToggleZoom,
-            Action::NewTab,
-            Action::NextTab,
-            Action::PrevTab,
-            Action::CloseTab,
-            Action::ToggleSessionSwitcher,
-            Action::ToggleConfigPanel,
-            Action::EnterCopyMode,
-            Action::YankLastCommandOutput,
-            Action::TogglePassthroughLock,
-            Action::FocusDirection(Direction::Left),
-            Action::FocusDirection(Direction::Down),
-            Action::FocusDirection(Direction::Up),
-            Action::FocusDirection(Direction::Right),
-            Action::ResizePane {
-                direction: Direction::Left,
-                delta: 4,
-            },
-            Action::ResizePane {
-                direction: Direction::Down,
-                delta: 2,
-            },
-            Action::ResizePane {
-                direction: Direction::Up,
-                delta: 2,
-            },
-            Action::ResizePane {
-                direction: Direction::Right,
-                delta: 4,
-            },
-            Action::ReloadConfig,
-            Action::Detach,
-            Action::QuitServer,
+        // (action, featured_in_quick_actions, search_keywords)
+        let catalog: Vec<(Action, bool, &'static str)> = vec![
+            (Action::SplitRight, true, "split right vertical pane side column"),
+            (Action::SplitDown, true, "split down horizontal pane bottom stack"),
+            (Action::ToggleFloat, true, "float floating scratchpad popup overlay terminal"),
+            (Action::NewTab, true, "new tab window create open"),
+            (Action::ToggleSessionSwitcher, true, "session switch project workspace list create"),
+            (Action::ToggleConfigPanel, true, "config settings preferences theme colors border keys"),
+            (Action::ToggleZoom, true, "zoom fullscreen maximize pane"),
+            (Action::EnterCopyMode, true, "copy scrollback history search select yank"),
+            (Action::ClosePane, true, "close kill exit pane"),
+            (Action::Detach, true, "detach disconnect background leave session"),
+            (Action::NextTab, false, "next tab right switch window"),
+            (Action::PrevTab, false, "previous prev tab left switch window"),
+            (Action::CloseTab, false, "close kill tab window"),
+            (Action::FocusDirection(Direction::Left), false, "focus move pane left arrow"),
+            (Action::FocusDirection(Direction::Down), false, "focus move pane down arrow"),
+            (Action::FocusDirection(Direction::Up), false, "focus move pane up arrow"),
+            (Action::FocusDirection(Direction::Right), false, "focus move pane right arrow"),
+            (Action::FocusNextPane, false, "focus next cycle pane"),
+            (Action::FocusPrevPane, false, "focus previous cycle pane"),
+            (
+                Action::ResizePane {
+                    direction: Direction::Left,
+                    delta: 4,
+                },
+                false,
+                "resize shrink grow width pane left arrow",
+            ),
+            (
+                Action::ResizePane {
+                    direction: Direction::Down,
+                    delta: 2,
+                },
+                false,
+                "resize shrink grow height pane down arrow",
+            ),
+            (
+                Action::ResizePane {
+                    direction: Direction::Up,
+                    delta: 2,
+                },
+                false,
+                "resize shrink grow height pane up arrow",
+            ),
+            (
+                Action::ResizePane {
+                    direction: Direction::Right,
+                    delta: 4,
+                },
+                false,
+                "resize shrink grow width pane right arrow",
+            ),
+            (Action::YankLastCommandOutput, false, "yank copy clipboard last command output osc133"),
+            (Action::TogglePassthroughLock, false, "lock unlock passthrough nested ssh keys f12"),
+            (Action::ReloadConfig, false, "reload refresh config toml"),
+            (Action::QuitServer, false, "quit stop kill shutdown server daemon all"),
         ];
 
         let items = catalog
             .into_iter()
-            .map(|action| {
+            .map(|(action, featured, keywords)| {
                 let key_hint = keys.hint_for(&action).unwrap_or_default();
                 PaletteItem {
                     label: action.display_name().to_string(),
+                    keywords,
                     key_hint,
+                    featured,
                     action,
                 }
             })
@@ -80,9 +103,17 @@ impl PaletteState {
         }
     }
 
+    pub fn is_searching(&self) -> bool {
+        !self.query.trim().is_empty()
+    }
+
+    pub fn total_commands(&self) -> usize {
+        self.items.len()
+    }
+
     pub fn filtered(&self) -> Vec<&PaletteItem> {
-        if self.query.trim().is_empty() {
-            return self.items.iter().collect();
+        if !self.is_searching() {
+            return self.items.iter().filter(|i| i.featured).collect();
         }
         let mut matcher = Matcher::new(MatcherConfig::DEFAULT);
         let pattern = Pattern::new(
@@ -96,10 +127,17 @@ impl PaletteState {
             .items
             .iter()
             .filter_map(|item| {
-                let haystack = Utf32Str::new(&item.label, &mut buf);
-                pattern
-                    .score(haystack, &mut matcher)
-                    .map(|score| (score, item))
+                let label_score = pattern.score(Utf32Str::new(&item.label, &mut buf), &mut matcher);
+                let kw_score = pattern
+                    .score(Utf32Str::new(item.keywords, &mut buf), &mut matcher)
+                    .map(|s| s / 2);
+                let best = match (label_score, kw_score) {
+                    (Some(a), Some(b)) => Some(a.saturating_add(100).max(b)),
+                    (Some(a), None) => Some(a.saturating_add(100)),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+                best.map(|score| (score, item))
             })
             .collect();
         scored.sort_by_key(|a| std::cmp::Reverse(a.0));
@@ -234,13 +272,14 @@ pub enum ConfigField {
     Shell,
     KeyPreset,
     LeaderKey,
+    LeaderOpensPalette,
     PassthroughLock,
     DirectChords,
     WhichKeyPopup,
 }
 
 impl ConfigField {
-    pub const ALL: [ConfigField; 15] = [
+    pub const ALL: [ConfigField; 16] = [
         ConfigField::ThemePreset,
         ConfigField::PaneFrames,
         ConfigField::BorderStyle,
@@ -253,6 +292,7 @@ impl ConfigField {
         ConfigField::Shell,
         ConfigField::KeyPreset,
         ConfigField::LeaderKey,
+        ConfigField::LeaderOpensPalette,
         ConfigField::PassthroughLock,
         ConfigField::DirectChords,
         ConfigField::WhichKeyPopup,
@@ -272,6 +312,7 @@ impl ConfigField {
             | ConfigField::Shell => ConfigSection::Behavior,
             ConfigField::KeyPreset
             | ConfigField::LeaderKey
+            | ConfigField::LeaderOpensPalette
             | ConfigField::PassthroughLock
             | ConfigField::DirectChords
             | ConfigField::WhichKeyPopup => ConfigSection::Keybindings,
@@ -291,9 +332,10 @@ impl ConfigField {
             ConfigField::ScrollbackLines => "Scrollback lines",
             ConfigField::Shell => "Default shell",
             ConfigField::KeyPreset => "Keybinding preset",
-            ConfigField::LeaderKey => "Leader key",
+            ConfigField::LeaderKey => "Palette / leader key",
+            ConfigField::LeaderOpensPalette => "Leader opens palette",
             ConfigField::PassthroughLock => "Passthrough lock key",
-            ConfigField::DirectChords => "Direct Alt+Shift chords",
+            ConfigField::DirectChords => "Direct arrow shortcuts",
             ConfigField::WhichKeyPopup => "Which-Key popup",
         }
     }
@@ -310,6 +352,7 @@ impl ConfigField {
             self,
             ConfigField::Mouse
                 | ConfigField::TrimCopiedWhitespace
+                | ConfigField::LeaderOpensPalette
                 | ConfigField::DirectChords
                 | ConfigField::WhichKeyPopup
         )
@@ -364,6 +407,7 @@ impl ConfigPanelState {
         let current = match self.current_field() {
             ConfigField::Shell => self.draft.general.shell.clone(),
             ConfigField::LeaderKey => self.draft.keys.leader.clone(),
+            ConfigField::LeaderOpensPalette => bool_badge(self.draft.keys.leader_opens_palette),
             ConfigField::PassthroughLock => self.draft.keys.passthrough_lock.clone(),
             _ => return,
         };
@@ -485,20 +529,26 @@ impl ConfigPanelState {
                 match all[next] {
                     KeyPreset::Paneo => {
                         self.draft.keys.direct_chords = true;
+                        self.draft.keys.leader_opens_palette = true;
                         if self.draft.keys.leader == "ctrl+b" {
                             self.draft.keys.leader = "ctrl+space".to_string();
                         }
                     }
                     KeyPreset::LeaderOnly => {
                         self.draft.keys.direct_chords = false;
+                        self.draft.keys.leader_opens_palette = false;
                     }
                     KeyPreset::Tmux => {
                         self.draft.keys.direct_chords = false;
+                        self.draft.keys.leader_opens_palette = false;
                         if self.draft.keys.leader == "ctrl+space" {
                             self.draft.keys.leader = "ctrl+b".to_string();
                         }
                     }
                 }
+            }
+            ConfigField::LeaderOpensPalette => {
+                self.draft.keys.leader_opens_palette = !self.draft.keys.leader_opens_palette;
             }
             ConfigField::DirectChords => {
                 self.draft.keys.direct_chords = !self.draft.keys.direct_chords;
@@ -554,6 +604,7 @@ impl ConfigPanelState {
                 KeyPreset::Tmux => "tmux".to_string(),
             },
             ConfigField::LeaderKey => self.draft.keys.leader.clone(),
+            ConfigField::LeaderOpensPalette => bool_badge(self.draft.keys.leader_opens_palette),
             ConfigField::PassthroughLock => self.draft.keys.passthrough_lock.clone(),
             ConfigField::DirectChords => bool_badge(self.draft.keys.direct_chords),
             ConfigField::WhichKeyPopup => bool_badge(self.draft.keys.which_key_popup),

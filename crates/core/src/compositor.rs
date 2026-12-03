@@ -58,6 +58,20 @@ pub struct ConfigPanelHitboxes {
     pub rows: Vec<ConfigRowHitbox>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct ModalRowHitbox {
+    pub item_index: usize,
+    pub row: u16,
+    pub x_start: u16,
+    pub x_end: u16,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ModalListHitboxes {
+    pub panel_rect: Option<Rect>,
+    pub rows: Vec<ModalRowHitbox>,
+}
+
 pub struct ComposeContext<'a> {
     pub screen_size: Size,
     pub config: &'a Config,
@@ -82,6 +96,7 @@ pub struct ComposedFrame {
     pub mouse_tracking: bool,
     pub tab_hitboxes: Vec<TabHitbox>,
     pub config_hitboxes: ConfigPanelHitboxes,
+    pub modal_hitboxes: ModalListHitboxes,
 }
 
 pub fn workspace_rect(screen: Size, status_bar: StatusBarPosition) -> Rect {
@@ -329,6 +344,7 @@ pub fn compose_frame(ctx: ComposeContext<'_>) -> ComposedFrame {
             ctx.toast,
             ctx.active_pane_label.as_deref(),
             &ctx.config.keys.leader_label,
+            ctx.config.keys.leader_opens_palette,
             &mut tab_hitboxes,
         );
     }
@@ -336,15 +352,32 @@ pub fn compose_frame(ctx: ComposeContext<'_>) -> ComposedFrame {
     // 5. Draw mode overlays (Which-Key, Command Palette, Session Switcher, Config Panel).
     let work = workspace_rect(ctx.screen_size, ctx.config.general.status_bar);
     let mut config_hitboxes = ConfigPanelHitboxes::default();
+    let mut modal_hitboxes = ModalListHitboxes::default();
     match ctx.mode {
         ClientMode::Leader if ctx.config.keys.which_key_popup => {
             draw_which_key(&mut canvas, work, ctx.config, border_chars);
         }
         ClientMode::CommandPalette(palette) => {
-            draw_command_palette(&mut canvas, work, palette, theme, border_chars, &mut cursor);
+            draw_command_palette(
+                &mut canvas,
+                work,
+                palette,
+                theme,
+                border_chars,
+                &mut cursor,
+                &mut modal_hitboxes,
+            );
         }
         ClientMode::SessionSwitcher(switcher) => {
-            draw_session_switcher(&mut canvas, work, switcher, theme, border_chars, &mut cursor);
+            draw_session_switcher(
+                &mut canvas,
+                work,
+                switcher,
+                theme,
+                border_chars,
+                &mut cursor,
+                &mut modal_hitboxes,
+            );
         }
         ClientMode::ConfigPanel(panel) => {
             draw_config_panel(
@@ -369,6 +402,7 @@ pub fn compose_frame(ctx: ComposeContext<'_>) -> ComposedFrame {
         mouse_tracking: ctx.mouse_tracking,
         tab_hitboxes,
         config_hitboxes,
+        modal_hitboxes,
     }
 }
 
@@ -739,6 +773,7 @@ fn draw_status_bar(
     toast: Option<&str>,
     active_pane_label: Option<&str>,
     leader_label: &str,
+    leader_opens_palette: bool,
     tab_hitboxes: &mut Vec<TabHitbox>,
 ) {
     canvas.fill_rect(
@@ -805,13 +840,18 @@ fn draw_status_bar(
         match mode {
             ClientMode::PassthroughLocked => " LOCKED · F12 to unlock ".to_string(),
             ClientMode::CopyMode(_) => {
-                " hjkl move · v select · y yank · / search · q exit ".to_string()
+                " ↑↓←→ move · Space select · Enter copy · / search · Esc exit ".to_string()
             }
             _ => {
-                if let Some(label) = active_pane_label {
-                    format!(" {} · {leader_label} menu ", truncate_str(label, 28))
+                let cmd_word = if leader_opens_palette {
+                    "commands"
                 } else {
-                    format!(" {leader_label} menu · Alt+Shift+P palette ")
+                    "menu"
+                };
+                if let Some(label) = active_pane_label {
+                    format!(" {} · {leader_label} {cmd_word} ", truncate_str(label, 28))
+                } else {
+                    format!(" {leader_label} {cmd_word} ")
                 }
             }
         }
@@ -953,12 +993,13 @@ fn draw_command_palette(
     theme: &ResolvedTheme,
     border_chars: BorderChars,
     cursor_out: &mut CursorState,
+    hitboxes: &mut ModalListHitboxes,
 ) {
-    if work.cols < 20 || work.rows < 7 {
+    if work.cols < 24 || work.rows < 8 {
         return;
     }
-    let card_cols = (work.cols * 7 / 10).clamp(36, 72).min(work.cols);
-    let card_rows = (work.rows * 7 / 10).clamp(9, 18).min(work.rows);
+    let card_cols = (work.cols * 7 / 10).clamp(42, 74).min(work.cols);
+    let card_rows = (work.rows * 75 / 100).clamp(11, 19).min(work.rows);
     let x = work.x + work.cols.saturating_sub(card_cols) / 2;
     let y = work.y + work.rows.saturating_sub(card_rows) / 2;
     let rect = Rect {
@@ -967,6 +1008,7 @@ fn draw_command_palette(
         cols: card_cols,
         rows: card_rows,
     };
+    hitboxes.panel_rect = Some(rect);
 
     canvas.fill_rect(rect, theme.overlay_fg, theme.overlay_bg);
     canvas.draw_box(
@@ -980,10 +1022,11 @@ fn draw_command_palette(
     );
 
     let inner = rect.inner(1);
-    if inner.rows < 3 || inner.cols < 8 {
+    if inner.rows < 5 || inner.cols < 12 {
         return;
     }
 
+    // Focused search input bar with muted placeholder when empty.
     let prompt_w = canvas.draw_text(
         inner.x,
         inner.y,
@@ -993,16 +1036,31 @@ fn draw_command_palette(
         theme.overlay_bg,
         cell_flags::BOLD,
     );
-    let query_w = canvas.draw_text(
-        inner.x + prompt_w,
-        inner.y,
-        inner.cols.saturating_sub(prompt_w),
-        &palette.query,
-        theme.overlay_fg,
-        theme.overlay_bg,
-        0,
-    );
+    let query_w = if palette.query.is_empty() {
+        let placeholder = format!("Type to search all {} commands...", palette.total_commands());
+        canvas.draw_text(
+            inner.x + prompt_w,
+            inner.y,
+            inner.cols.saturating_sub(prompt_w),
+            &placeholder,
+            theme.status_muted,
+            theme.overlay_bg,
+            cell_flags::ITALIC,
+        );
+        0
+    } else {
+        canvas.draw_text(
+            inner.x + prompt_w,
+            inner.y,
+            inner.cols.saturating_sub(prompt_w),
+            &palette.query,
+            theme.overlay_fg,
+            theme.overlay_bg,
+            0,
+        )
+    };
 
+    // Divider under search bar.
     for dx in 0..inner.cols {
         canvas.set(
             inner.x + dx,
@@ -1017,9 +1075,46 @@ fn draw_command_palette(
         );
     }
 
+    // Section header (Quick Actions vs Search Matches).
     let items = palette.filtered();
-    let list_rows = inner.rows.saturating_sub(2) as usize;
-    let scroll_start = if palette.selected >= list_rows {
+    let header_y = inner.y + 2;
+    let (hdr_left, hdr_right) = if palette.is_searching() {
+        (
+            "COMMANDS".to_string(),
+            format!("{} match(es)", items.len()),
+        )
+    } else {
+        (
+            "QUICK ACTIONS".to_string(),
+            format!("{} of {} · type to search all", items.len(), palette.total_commands()),
+        )
+    };
+    canvas.draw_text(
+        inner.x + 1,
+        header_y,
+        inner.cols.saturating_sub(2),
+        &hdr_left,
+        theme.status_muted,
+        theme.overlay_bg,
+        cell_flags::BOLD,
+    );
+    let hr_w = hdr_right.chars().count() as u16;
+    if inner.cols > hr_w + hdr_left.len() as u16 + 3 {
+        canvas.draw_text(
+            inner.x + inner.cols - hr_w - 1,
+            header_y,
+            hr_w,
+            &hdr_right,
+            theme.status_muted,
+            theme.overlay_bg,
+            0,
+        );
+    }
+
+    // Reserve top 3 rows (search, divider, header) and bottom 2 rows (divider, footer).
+    let list_y = inner.y + 3;
+    let list_rows = inner.rows.saturating_sub(5) as usize;
+    let scroll_start = if palette.selected >= list_rows && list_rows > 0 {
         palette.selected + 1 - list_rows
     } else {
         0
@@ -1032,7 +1127,7 @@ fn draw_command_palette(
         .enumerate()
     {
         let idx = scroll_start + row_offset;
-        let ry = inner.y + 2 + row_offset as u16;
+        let ry = list_y + row_offset as u16;
         let selected = idx == palette.selected;
         let (fg, bg, flags) = if selected {
             (theme.overlay_fg, theme.overlay_select_bg, cell_flags::BOLD)
@@ -1058,12 +1153,18 @@ fn draw_command_palette(
             let hx = inner.x + inner.cols - hint_len - 1;
             canvas.draw_text(hx, ry, hint_len, &item.key_hint, theme.status_muted, bg, 0);
         }
+        hitboxes.rows.push(ModalRowHitbox {
+            item_index: idx,
+            row: ry,
+            x_start: inner.x,
+            x_end: inner.x + inner.cols,
+        });
     }
 
-    if items.is_empty() {
+    if items.is_empty() && list_rows > 0 {
         canvas.draw_text(
             inner.x + 2,
-            inner.y + 2,
+            list_y,
             inner.cols.saturating_sub(2),
             "No matching commands",
             theme.status_muted,
@@ -1071,6 +1172,31 @@ fn draw_command_palette(
             cell_flags::ITALIC,
         );
     }
+
+    // Bottom divider + arrow-first footer hints.
+    let div_y = inner.y + inner.rows - 2;
+    for dx in 0..inner.cols {
+        canvas.set(
+            inner.x + dx,
+            div_y,
+            Cell {
+                ch: '─',
+                fg: theme.border_inactive,
+                bg: theme.overlay_bg,
+                underline_color: None,
+                flags: 0,
+            },
+        );
+    }
+    canvas.draw_text(
+        inner.x + 1,
+        inner.y + inner.rows - 1,
+        inner.cols.saturating_sub(2),
+        "↑↓ select · Enter run · Click item · Esc close",
+        theme.status_muted,
+        theme.overlay_bg,
+        0,
+    );
 
     *cursor_out = CursorState {
         x: (inner.x + prompt_w + query_w).min(inner.x + inner.cols - 1),
@@ -1087,6 +1213,7 @@ fn draw_session_switcher(
     theme: &ResolvedTheme,
     border_chars: BorderChars,
     cursor_out: &mut CursorState,
+    hitboxes: &mut ModalListHitboxes,
 ) {
     if work.cols < 20 || work.rows < 7 {
         return;
@@ -1101,6 +1228,7 @@ fn draw_session_switcher(
         cols: card_cols,
         rows: card_rows,
     };
+    hitboxes.panel_rect = Some(rect);
 
     canvas.fill_rect(rect, theme.overlay_fg, theme.overlay_bg);
     canvas.draw_box(
@@ -1219,6 +1347,12 @@ fn draw_session_switcher(
             let mx = inner.x + inner.cols - meta_w - 1;
             canvas.draw_text(mx, ry, meta_w, meta, theme.status_muted, bg, 0);
         }
+        hitboxes.rows.push(ModalRowHitbox {
+            item_index: idx,
+            row: ry,
+            x_start: inner.x,
+            x_end: inner.x + inner.cols,
+        });
     }
 
     *cursor_out = CursorState {

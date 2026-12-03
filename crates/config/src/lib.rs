@@ -83,6 +83,9 @@ impl Default for GeneralConfig {
 pub struct KeysConfig {
     pub preset: KeyPreset,
     pub leader: String,
+    /// When true (default in "paneo" preset), pressing the leader key opens the
+    /// searchable Command Palette directly instead of waiting for a single-letter chord.
+    pub leader_opens_palette: bool,
     pub passthrough_lock: String,
     pub direct_chords: bool,
     pub which_key_popup: bool,
@@ -95,6 +98,7 @@ impl Default for KeysConfig {
         Self {
             preset: KeyPreset::Paneo,
             leader: "ctrl+space".to_string(),
+            leader_opens_palette: true,
             passthrough_lock: "f12".to_string(),
             direct_chords: true,
             which_key_popup: true,
@@ -244,25 +248,30 @@ preset = "adaptive"
 
 [keys]
 # Presets:
-#   "paneo"       - Ctrl+Space leader + Alt+Shift direct chords (collision-safe)
-#   "leader_only" - Ctrl+Space leader only, no direct shortcuts
+#   "paneo"       - Ctrl+Space opens Command Palette + Alt+Shift arrow shortcuts
+#   "leader_only" - Ctrl+Space two-key leader menu, no direct shortcuts
 #   "tmux"        - Ctrl+b leader with classic tmux bindings
 preset = "paneo"
 leader = "ctrl+space"
+leader_opens_palette = true
 passthrough_lock = "f12"
 direct_chords = true
 which_key_popup = true
 
 # Override or add direct shortcuts (set value to "noop" to unbind):
 [keys.direct]
-# "alt+shift+h" = "focus_left"
-# "alt+shift+j" = "focus_down"
-# "alt+shift+k" = "focus_up"
-# "alt+shift+l" = "focus_right"
+# "alt+shift+left" = "focus_left"
+# "alt+shift+down" = "focus_down"
+# "alt+shift+up" = "focus_up"
+# "alt+shift+right" = "focus_right"
+# "ctrl+alt+left" = "resize_left"
+# "ctrl+alt+down" = "resize_down"
+# "ctrl+alt+up" = "resize_up"
+# "ctrl+alt+right" = "resize_right"
 # "alt+shift+enter" = "split_right"
 # "alt+shift+backslash" = "split_down"
 # "alt+shift+f" = "toggle_float"
-# "alt+shift+p" = "command_palette"
+# "alt+shift+," = "config_panel"
 # "alt+shift+t" = "new_tab"
 
 # Override or add leader bindings (pressed after leader key):
@@ -296,7 +305,7 @@ leader = "alt+space"
 direct_chords = true
 
 [keys.direct]
-"alt+shift+h" = "noop"
+"alt+shift+left" = "noop"
 "alt+shift+n" = "new_tab"
 
 [keys.leader_map]
@@ -305,7 +314,7 @@ direct_chords = true
         let cfg = Config::from_toml_str(raw).unwrap();
         assert_eq!(cfg.keys.leader, parse_key("alt+space").unwrap());
         assert_eq!(
-            cfg.keys.lookup_direct(&parse_key("alt+shift+h").unwrap()),
+            cfg.keys.lookup_direct(&parse_key("alt+shift+left").unwrap()),
             None
         );
         assert_eq!(

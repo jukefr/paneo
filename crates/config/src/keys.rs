@@ -24,6 +24,7 @@ pub struct KeyMapEntry {
 pub struct KeyBindings {
     pub leader: KeyEvent,
     pub leader_label: String,
+    pub leader_opens_palette: bool,
     pub passthrough_lock: KeyEvent,
     pub passthrough_lock_label: String,
     pub direct_chords_enabled: bool,
@@ -39,17 +40,20 @@ impl KeyBindings {
     pub fn from_config(cfg: &KeysConfig) -> Result<Self, ConfigError> {
         let mut leader_str = cfg.leader.as_str();
         let mut direct_enabled = cfg.direct_chords;
+        let mut leader_opens_palette = cfg.leader_opens_palette;
 
         match cfg.preset {
             KeyPreset::Paneo => {}
             KeyPreset::LeaderOnly => {
                 direct_enabled = false;
+                leader_opens_palette = false;
             }
             KeyPreset::Tmux => {
                 if cfg.leader == "ctrl+space" {
                     leader_str = "ctrl+b";
                 }
                 direct_enabled = false;
+                leader_opens_palette = false;
             }
         }
 
@@ -59,17 +63,45 @@ impl KeyBindings {
         let mut direct: HashMap<KeyEvent, Action> = HashMap::new();
         let mut leader_map: HashMap<KeyEvent, Action> = HashMap::new();
 
-        // Populate preset defaults.
+        // Populate arrow-first direct shortcuts (with optional letter aliases where helpful).
         if direct_enabled {
             let defaults = [
-                ("alt+shift+h", Action::FocusDirection(Direction::Left)),
-                ("alt+shift+j", Action::FocusDirection(Direction::Down)),
-                ("alt+shift+k", Action::FocusDirection(Direction::Up)),
-                ("alt+shift+l", Action::FocusDirection(Direction::Right)),
                 ("alt+shift+left", Action::FocusDirection(Direction::Left)),
                 ("alt+shift+down", Action::FocusDirection(Direction::Down)),
                 ("alt+shift+up", Action::FocusDirection(Direction::Up)),
                 ("alt+shift+right", Action::FocusDirection(Direction::Right)),
+                (
+                    "ctrl+alt+left",
+                    Action::ResizePane {
+                        direction: Direction::Left,
+                        delta: 4,
+                    },
+                ),
+                (
+                    "ctrl+alt+down",
+                    Action::ResizePane {
+                        direction: Direction::Down,
+                        delta: 2,
+                    },
+                ),
+                (
+                    "ctrl+alt+up",
+                    Action::ResizePane {
+                        direction: Direction::Up,
+                        delta: 2,
+                    },
+                ),
+                (
+                    "ctrl+alt+right",
+                    Action::ResizePane {
+                        direction: Direction::Right,
+                        delta: 4,
+                    },
+                ),
+                ("alt+shift+pageup", Action::PrevTab),
+                ("alt+shift+pagedown", Action::NextTab),
+                ("alt+shift+[", Action::PrevTab),
+                ("alt+shift+]", Action::NextTab),
                 ("alt+shift+enter", Action::SplitRight),
                 ("alt+shift+\\", Action::SplitDown),
                 ("alt+shift+f", Action::ToggleFloat),
@@ -79,8 +111,6 @@ impl KeyBindings {
                 ("alt+shift+t", Action::NewTab),
                 ("alt+shift+w", Action::ClosePane),
                 ("alt+shift+z", Action::ToggleZoom),
-                ("alt+shift+[", Action::PrevTab),
-                ("alt+shift+]", Action::NextTab),
             ];
             for (k, act) in defaults {
                 direct.insert(parse_key(k)?, act);
@@ -137,6 +167,34 @@ impl KeyBindings {
                 ("down", Action::FocusDirection(Direction::Down)),
                 ("up", Action::FocusDirection(Direction::Up)),
                 ("right", Action::FocusDirection(Direction::Right)),
+                (
+                    "shift+left",
+                    Action::ResizePane {
+                        direction: Direction::Left,
+                        delta: 4,
+                    },
+                ),
+                (
+                    "shift+down",
+                    Action::ResizePane {
+                        direction: Direction::Down,
+                        delta: 2,
+                    },
+                ),
+                (
+                    "shift+up",
+                    Action::ResizePane {
+                        direction: Direction::Up,
+                        delta: 2,
+                    },
+                ),
+                (
+                    "shift+right",
+                    Action::ResizePane {
+                        direction: Direction::Right,
+                        delta: 4,
+                    },
+                ),
                 (
                     "shift+h",
                     Action::ResizePane {
@@ -236,6 +294,7 @@ impl KeyBindings {
         Ok(Self {
             leader_label: format_key(&leader),
             leader,
+            leader_opens_palette,
             passthrough_lock_label: format_key(&passthrough_lock),
             passthrough_lock,
             direct_chords_enabled: direct_enabled,
@@ -268,16 +327,42 @@ impl KeyBindings {
         normalize_key(key) == self.passthrough_lock
     }
 
-    /// Returns the shortest human-readable keybinding hint for a given action.
+    /// Returns the cleanest human-readable keybinding hint for a given action,
+    /// preferring arrow keys over letter aliases and showing `Ctrl+Space` for the palette.
     pub fn hint_for(&self, action: &Action) -> Option<String> {
-        if let Some(e) = self.direct_entries.iter().find(|e| &e.action == action) {
+        if *action == Action::ToggleCommandPalette && self.leader_opens_palette {
+            return Some(self.leader_label.clone());
+        }
+        if *action == Action::TogglePassthroughLock {
+            return Some(self.passthrough_lock_label.clone());
+        }
+        if let Some(e) = pick_preferred_entry(&self.direct_entries, action) {
             return Some(e.key_label.clone());
         }
-        if let Some(e) = self.leader_entries.iter().find(|e| &e.action == action) {
+        if !self.leader_opens_palette
+            && let Some(e) = pick_preferred_entry(&self.leader_entries, action)
+        {
             return Some(format!("{} {}", self.leader_label, e.key_label));
         }
         None
     }
+}
+
+fn pick_preferred_entry<'a>(entries: &'a [KeyMapEntry], action: &Action) -> Option<&'a KeyMapEntry> {
+    let mut matches = entries.iter().filter(|e| &e.action == action);
+    let first = matches.next()?;
+    let is_arrow_like = |label: &str| {
+        label.contains('←')
+            || label.contains('→')
+            || label.contains('↑')
+            || label.contains('↓')
+            || label.contains("PgUp")
+            || label.contains("PgDn")
+    };
+    if is_arrow_like(&first.key_label) {
+        return Some(first);
+    }
+    matches.find(|e| is_arrow_like(&e.key_label)).or(Some(first))
 }
 
 /// Normalize terminal key variations (legacy xterm vs Kitty CSI u) into a canonical form.
@@ -428,10 +513,10 @@ pub fn format_key(key: &KeyEvent) -> String {
         KeyCode::BackTab => "BackTab".to_string(),
         KeyCode::Backspace => "BS".to_string(),
         KeyCode::Esc => "Esc".to_string(),
-        KeyCode::Left => "Left".to_string(),
-        KeyCode::Right => "Right".to_string(),
-        KeyCode::Up => "Up".to_string(),
-        KeyCode::Down => "Down".to_string(),
+        KeyCode::Left => "←".to_string(),
+        KeyCode::Right => "→".to_string(),
+        KeyCode::Up => "↑".to_string(),
+        KeyCode::Down => "↓".to_string(),
         KeyCode::Home => "Home".to_string(),
         KeyCode::End => "End".to_string(),
         KeyCode::PageUp => "PgUp".to_string(),
