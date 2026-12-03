@@ -274,6 +274,7 @@ pub enum ConfigField {
     FloatWidth,
     FloatHeight,
     Mouse,
+    OpenLinks,
     TrimCopiedWhitespace,
     CheckForUpdates,
     AutoReloadBinary,
@@ -288,7 +289,7 @@ pub enum ConfigField {
 }
 
 impl ConfigField {
-    pub const ALL: [ConfigField; 18] = [
+    pub const ALL: [ConfigField; 19] = [
         ConfigField::ThemePreset,
         ConfigField::PaneFrames,
         ConfigField::BorderStyle,
@@ -296,6 +297,7 @@ impl ConfigField {
         ConfigField::FloatWidth,
         ConfigField::FloatHeight,
         ConfigField::Mouse,
+        ConfigField::OpenLinks,
         ConfigField::TrimCopiedWhitespace,
         ConfigField::CheckForUpdates,
         ConfigField::AutoReloadBinary,
@@ -318,6 +320,7 @@ impl ConfigField {
             | ConfigField::FloatWidth
             | ConfigField::FloatHeight => ConfigSection::Appearance,
             ConfigField::Mouse
+            | ConfigField::OpenLinks
             | ConfigField::TrimCopiedWhitespace
             | ConfigField::CheckForUpdates
             | ConfigField::AutoReloadBinary
@@ -341,6 +344,7 @@ impl ConfigField {
             ConfigField::FloatWidth => "Float width",
             ConfigField::FloatHeight => "Float height",
             ConfigField::Mouse => "Mouse support",
+            ConfigField::OpenLinks => "Clickable links (Ctrl+Click)",
             ConfigField::TrimCopiedWhitespace => "Trim copied whitespace",
             ConfigField::CheckForUpdates => "Check for updates",
             ConfigField::AutoReloadBinary => "Auto-reload on update",
@@ -366,6 +370,7 @@ impl ConfigField {
         matches!(
             self,
             ConfigField::Mouse
+                | ConfigField::OpenLinks
                 | ConfigField::TrimCopiedWhitespace
                 | ConfigField::CheckForUpdates
                 | ConfigField::AutoReloadBinary
@@ -533,6 +538,9 @@ impl ConfigPanelState {
             ConfigField::Mouse => {
                 self.draft.general.mouse = !self.draft.general.mouse;
             }
+            ConfigField::OpenLinks => {
+                self.draft.general.open_links = !self.draft.general.open_links;
+            }
             ConfigField::TrimCopiedWhitespace => {
                 self.draft.general.trim_copied_whitespace =
                     !self.draft.general.trim_copied_whitespace;
@@ -621,6 +629,7 @@ impl ConfigPanelState {
             ConfigField::FloatWidth => format!("{}%", self.draft.general.float_width_percent),
             ConfigField::FloatHeight => format!("{}%", self.draft.general.float_height_percent),
             ConfigField::Mouse => bool_badge(self.draft.general.mouse),
+            ConfigField::OpenLinks => bool_badge(self.draft.general.open_links),
             ConfigField::TrimCopiedWhitespace => {
                 bool_badge(self.draft.general.trim_copied_whitespace)
             }

@@ -193,6 +193,13 @@ pub struct Session {
     pub active_tab: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HoveredLink {
+    pane_id: PaneId,
+    url: String,
+    spans: Vec<(u16, u16, u16)>,
+}
+
 #[derive(Debug, Clone)]
 enum DragState {
     ResizeDivider {
@@ -204,11 +211,22 @@ enum DragState {
         grab_col: u16,
         grab_row: u16,
         start_offset: (i16, i16),
+        moved: bool,
+        pending_link: Option<String>,
     },
     MovePane {
         source_pane: PaneId,
+        start_col: u16,
+        start_row: u16,
         cursor_col: u16,
         cursor_row: u16,
+        moved: bool,
+        pending_link: Option<String>,
+    },
+    ClickLink {
+        start_col: u16,
+        start_row: u16,
+        url: String,
     },
 }
 
@@ -243,11 +261,13 @@ pub struct ClientView {
     pub toast: Option<String>,
     prev_size: Size,
     prev_cells: Vec<Cell>,
+    prev_hyperlinks: Vec<String>,
     tab_hitboxes: Vec<TabHitbox>,
     session_hitbox: Option<Rect>,
     config_hitboxes: ConfigPanelHitboxes,
     modal_hitboxes: ModalListHitboxes,
     drag: Option<DragState>,
+    hovered_link: Option<HoveredLink>,
     selection: Option<MouseSelection>,
     last_click: Option<ClickTracker>,
     last_tab_click: Option<(usize, Instant)>,
@@ -1118,11 +1138,13 @@ impl PaneoState {
                 toast: None,
                 prev_size: Size::default(),
                 prev_cells: Vec::new(),
+                prev_hyperlinks: Vec::new(),
                 tab_hitboxes: Vec::new(),
                 session_hitbox: None,
                 config_hitboxes: ConfigPanelHitboxes::default(),
                 modal_hitboxes: ModalListHitboxes::default(),
                 drag: None,
+                hovered_link: None,
                 selection: None,
                 last_click: None,
                 last_tab_click: None,
@@ -1756,6 +1778,9 @@ impl PaneoState {
             if c.selection.take().is_some() {
                 self.dirty = true;
             }
+            if c.hovered_link.take().is_some() {
+                self.dirty = true;
+            }
         }
 
         // Passthrough lock toggle works even while locked.
@@ -1846,21 +1871,27 @@ impl PaneoState {
         // Handle mouse inside Config Panel, Command Palette, and Session Switcher.
         match mode {
             ClientMode::ConfigPanel(panel) => {
+                self.clear_hovered_link(client_id);
                 return self.handle_config_panel_mouse(client_id, *panel, ev);
             }
             ClientMode::UpdatePrompt(prompt) => {
+                self.clear_hovered_link(client_id);
                 return self.handle_update_prompt_mouse(client_id, *prompt, ev);
             }
             ClientMode::CommandPalette(palette) => {
+                self.clear_hovered_link(client_id);
                 return self.handle_palette_mouse(client_id, palette, ev);
             }
             ClientMode::SessionSwitcher(switcher) => {
+                self.clear_hovered_link(client_id);
                 return self.handle_switcher_mouse(client_id, switcher, ev);
             }
             ClientMode::SetCwd(prompt) => {
+                self.clear_hovered_link(client_id);
                 return self.handle_set_cwd_mouse(client_id, prompt, ev);
             }
             ClientMode::RenameSession(_) | ClientMode::RenameTab(_) => {
+                self.clear_hovered_link(client_id);
                 if matches!(ev.kind, MouseEventKind::Down(MouseButton::Left))
                     && self
                         .clients
@@ -1879,6 +1910,27 @@ impl PaneoState {
         }
 
         let work = workspace_rect(screen_size, self.config.general.status_bar);
+
+        // 0. Update Ctrl+Hover link underline preview on mouse motion (never blocks inner app motion).
+        if matches!(ev.kind, MouseEventKind::Moved)
+            && self.clients.get(&client_id).is_some_and(|c| c.drag.is_none())
+        {
+            let next_hover = if self.config.general.open_links
+                && ev.modifiers.ctrl
+                && !ev.modifiers.shift
+                && !ev.modifiers.alt
+            {
+                self.link_at_screen_pos(session_id, tab_idx, work, ev.col, ev.row)
+            } else {
+                None
+            };
+            if let Some(c) = self.clients.get_mut(&client_id)
+                && c.hovered_link != next_hover
+            {
+                c.hovered_link = next_hover;
+                self.dirty = true;
+            }
+        }
 
         // 1. Handle active drag (divider resize, floating pane move, tiled pane reorder, or text selection).
         match ev.kind {
@@ -1912,7 +1964,12 @@ impl PaneoState {
                             grab_col,
                             grab_row,
                             start_offset,
+                            moved,
+                            ..
                         } => {
+                            if !moved && ev.col == grab_col && ev.row == grab_row {
+                                return Vec::new();
+                            }
                             let dx = ev.col as i16 - grab_col as i16;
                             let dy = ev.row as i16 - grab_row as i16;
                             let raw_offset = (
@@ -1939,18 +1996,45 @@ impl PaneoState {
                             {
                                 tab.float_offset = effective_offset;
                             }
-                            self.dirty = true;
-                            return Vec::new();
-                        }
-                        DragState::MovePane { source_pane, .. } => {
                             if let Some(c) = self.clients.get_mut(&client_id) {
-                                c.drag = Some(DragState::MovePane {
-                                    source_pane,
-                                    cursor_col: ev.col,
-                                    cursor_row: ev.row,
+                                c.hovered_link = None;
+                                c.drag = Some(DragState::MoveFloat {
+                                    grab_col,
+                                    grab_row,
+                                    start_offset,
+                                    moved: true,
+                                    pending_link: None,
                                 });
                             }
                             self.dirty = true;
+                            return Vec::new();
+                        }
+                        DragState::MovePane {
+                            source_pane,
+                            start_col,
+                            start_row,
+                            moved,
+                            ..
+                        } => {
+                            if !moved && ev.col == start_col && ev.row == start_row {
+                                return Vec::new();
+                            }
+                            if let Some(c) = self.clients.get_mut(&client_id) {
+                                c.hovered_link = None;
+                                c.drag = Some(DragState::MovePane {
+                                    source_pane,
+                                    start_col,
+                                    start_row,
+                                    cursor_col: ev.col,
+                                    cursor_row: ev.row,
+                                    moved: true,
+                                    pending_link: None,
+                                });
+                            }
+                            self.dirty = true;
+                            return Vec::new();
+                        }
+                        DragState::ClickLink { .. } => {
                             return Vec::new();
                         }
                     }
@@ -1970,11 +2054,36 @@ impl PaneoState {
             MouseEventKind::Up(MouseButton::Left) => {
                 if let Some(drag) = self.clients.get_mut(&client_id).and_then(|c| c.drag.take()) {
                     match drag {
-                        DragState::ResizeDivider { .. } | DragState::MoveFloat { .. } => {
+                        DragState::ResizeDivider { .. } => {
                             self.dirty = true;
                             return Vec::new();
                         }
-                        DragState::MovePane { source_pane, .. } => {
+                        DragState::MoveFloat {
+                            moved,
+                            pending_link,
+                            ..
+                        } => {
+                            if !moved
+                                && let Some(url) = pending_link
+                            {
+                                return self.open_link_for_client(client_id, url);
+                            }
+                            self.dirty = true;
+                            return Vec::new();
+                        }
+                        DragState::MovePane {
+                            source_pane,
+                            moved,
+                            pending_link,
+                            ..
+                        } => {
+                            if !moved {
+                                if let Some(url) = pending_link {
+                                    return self.open_link_for_client(client_id, url);
+                                }
+                                self.dirty = true;
+                                return Vec::new();
+                            }
                             let gap = self.tiled_gap();
                             let preview = self
                                 .sessions
@@ -2028,6 +2137,17 @@ impl PaneoState {
                                 }
                                 self.dirty = true;
                                 return self.sync_layout_sizes(session_id, tab_idx, screen_size);
+                            }
+                            self.dirty = true;
+                            return Vec::new();
+                        }
+                        DragState::ClickLink {
+                            start_col,
+                            start_row,
+                            url,
+                        } => {
+                            if ev.col.abs_diff(start_col) <= 1 && ev.row.abs_diff(start_row) <= 1 {
+                                return self.open_link_for_client(client_id, url);
                             }
                             self.dirty = true;
                             return Vec::new();
@@ -2114,18 +2234,32 @@ impl PaneoState {
 
         if let Some((fp_id, frect, float_offset)) = float_rect_and_id {
             if frect.contains(ev.col, ev.row) {
+                let inner = frect.inner(1);
                 if matches!(ev.kind, MouseEventKind::Down(MouseButton::Left)) && ev.modifiers.ctrl {
+                    let pending_link = if self.config.general.open_links
+                        && !ev.modifiers.shift
+                        && !ev.modifiers.alt
+                        && inner.contains(ev.col, ev.row)
+                    {
+                        self.panes
+                            .get(&fp_id)
+                            .and_then(|p| p.backend.link_at(ev.col - inner.x, ev.row - inner.y))
+                            .map(|m| m.url)
+                    } else {
+                        None
+                    };
                     if let Some(c) = self.clients.get_mut(&client_id) {
                         c.drag = Some(DragState::MoveFloat {
                             grab_col: ev.col,
                             grab_row: ev.row,
                             start_offset: float_offset,
+                            moved: false,
+                            pending_link,
                         });
                     }
-                    self.dirty = true;
                     return Vec::new();
                 }
-                return self.dispatch_mouse_to_pane(client_id, fp_id, frect.inner(1), ev);
+                return self.dispatch_mouse_to_pane(client_id, fp_id, inner, ev);
             } else if matches!(ev.kind, MouseEventKind::Down(MouseButton::Left)) {
                 // Clicking outside the floating pane dismisses it.
                 if let Some(s) = self.sessions.get_mut(&session_id)
@@ -2168,26 +2302,136 @@ impl PaneoState {
                     }
                     self.dirty = true;
                 }
-                if matches!(ev.kind, MouseEventKind::Down(MouseButton::Left))
-                    && ev.modifiers.ctrl
-                    && can_reorder
-                {
-                    if let Some(c) = self.clients.get_mut(&client_id) {
-                        c.drag = Some(DragState::MovePane {
-                            source_pane: pid,
-                            cursor_col: ev.col,
-                            cursor_row: ev.row,
-                        });
-                    }
-                    self.dirty = true;
-                    return Vec::new();
-                }
                 let inner = self.tiled_inner_rect(rect);
+                if matches!(ev.kind, MouseEventKind::Down(MouseButton::Left)) && ev.modifiers.ctrl {
+                    let pending_link = if self.config.general.open_links
+                        && !ev.modifiers.shift
+                        && !ev.modifiers.alt
+                        && inner.contains(ev.col, ev.row)
+                    {
+                        self.panes
+                            .get(&pid)
+                            .and_then(|p| p.backend.link_at(ev.col - inner.x, ev.row - inner.y))
+                            .map(|m| m.url)
+                    } else {
+                        None
+                    };
+                    if can_reorder {
+                        if let Some(c) = self.clients.get_mut(&client_id) {
+                            c.drag = Some(DragState::MovePane {
+                                source_pane: pid,
+                                start_col: ev.col,
+                                start_row: ev.row,
+                                cursor_col: ev.col,
+                                cursor_row: ev.row,
+                                moved: false,
+                                pending_link,
+                            });
+                        }
+                        return Vec::new();
+                    } else if let Some(url) = pending_link {
+                        if let Some(c) = self.clients.get_mut(&client_id) {
+                            c.drag = Some(DragState::ClickLink {
+                                start_col: ev.col,
+                                start_row: ev.row,
+                                url,
+                            });
+                        }
+                        return Vec::new();
+                    }
+                }
                 return self.dispatch_mouse_to_pane(client_id, pid, inner, ev);
             }
         }
 
         Vec::new()
+    }
+
+    fn clear_hovered_link(&mut self, client_id: ClientId) {
+        if let Some(c) = self.clients.get_mut(&client_id)
+            && c.hovered_link.take().is_some()
+        {
+            self.dirty = true;
+        }
+    }
+
+    fn link_at_screen_pos(
+        &self,
+        session_id: SessionId,
+        tab_idx: usize,
+        work: Rect,
+        col: u16,
+        row: u16,
+    ) -> Option<HoveredLink> {
+        if let Some(tab) = self
+            .sessions
+            .get(&session_id)
+            .and_then(|s| s.tabs.get(tab_idx))
+            && tab.floating_visible
+            && let Some(fp_id) = tab.floating_pane
+        {
+            let frect = positioned_float_rect(
+                work,
+                self.config.general.float_width_percent,
+                self.config.general.float_height_percent,
+                tab.float_offset,
+            );
+            if frect.contains(col, row) {
+                let inner = frect.inner(1);
+                if inner.contains(col, row) {
+                    let m = self
+                        .panes
+                        .get(&fp_id)?
+                        .backend
+                        .link_at(col - inner.x, row - inner.y)?;
+                    return Some(HoveredLink {
+                        pane_id: fp_id,
+                        url: m.url,
+                        spans: m.spans,
+                    });
+                }
+                return None;
+            }
+        }
+
+        for (pid, rect) in self.visible_tiled_rects(session_id, tab_idx, work) {
+            if rect.contains(col, row) {
+                let inner = self.tiled_inner_rect(rect);
+                if inner.contains(col, row) {
+                    let m = self
+                        .panes
+                        .get(&pid)?
+                        .backend
+                        .link_at(col - inner.x, row - inner.y)?;
+                    return Some(HoveredLink {
+                        pane_id: pid,
+                        url: m.url,
+                        spans: m.spans,
+                    });
+                }
+                return None;
+            }
+        }
+        None
+    }
+
+    fn open_link_for_client(&mut self, client_id: ClientId, url: String) -> Vec<CoreEffect> {
+        let preview = if url.chars().count() > 48 {
+            let mut s: String = url.chars().take(47).collect();
+            s.push('…');
+            s
+        } else {
+            url.clone()
+        };
+        if let Some(c) = self.clients.get_mut(&client_id) {
+            c.hovered_link = None;
+            c.toast = Some(format!("Opening {preview}"));
+        }
+        self.dirty = true;
+        vec![CoreEffect::Passthrough {
+            client_id,
+            event: PassthroughEvent::OpenUrl(url),
+        }]
     }
 
     fn dispatch_mouse_to_pane(
@@ -3015,6 +3259,7 @@ impl PaneoState {
             }
         });
 
+        let hovered_link = client.hovered_link.as_ref();
         let focused_id = tab.focused_pane();
         let mut tiled_panes = Vec::with_capacity(tiled_rects.len());
         for (pid, rect) in tiled_rects {
@@ -3023,6 +3268,9 @@ impl PaneoState {
                 let mouse_selection = active_mouse_sel
                     .filter(|(sel_pid, _)| *sel_pid == pid)
                     .map(|(_, range)| range);
+                let hovered_link_spans = hovered_link
+                    .filter(|hl| hl.pane_id == pid)
+                    .map(|hl| hl.spans.as_slice());
                 tiled_panes.push(PaneRenderInput {
                     id: pid,
                     rect,
@@ -3035,6 +3283,7 @@ impl PaneoState {
                     snapshot: pane.backend.snapshot(),
                     copy_state: if is_active { copy_state } else { None },
                     mouse_selection,
+                    hovered_link_spans,
                 });
             }
         }
@@ -3052,6 +3301,9 @@ impl PaneoState {
             let mouse_selection = active_mouse_sel
                 .filter(|(sel_pid, _)| *sel_pid == fp_id)
                 .map(|(_, range)| range);
+            let hovered_link_spans = hovered_link
+                .filter(|hl| hl.pane_id == fp_id)
+                .map(|hl| hl.spans.as_slice());
             Some(PaneRenderInput {
                 id: fp_id,
                 rect,
@@ -3064,17 +3316,20 @@ impl PaneoState {
                 snapshot: pane.backend.snapshot(),
                 copy_state,
                 mouse_selection,
+                hovered_link_spans,
             })
         } else {
             None
         };
 
-        let dragging_float = matches!(client.drag, Some(DragState::MoveFloat { .. }));
+        let dragging_float = matches!(client.drag, Some(DragState::MoveFloat { moved: true, .. }));
         let (pane_drop_preview, drag_hint) = match client.drag {
             Some(DragState::MovePane {
                 source_pane,
                 cursor_col,
                 cursor_row,
+                moved: true,
+                ..
             }) if tab.zoomed_pane.is_none() => {
                 let preview = compute_pane_drop_preview(
                     work,
@@ -3091,13 +3346,14 @@ impl PaneoState {
                 };
                 (preview, hint)
             }
-            Some(DragState::MoveFloat { .. }) => (
+            Some(DragState::MoveFloat { moved: true, .. }) => (
                 None,
                 Some("Moving floating pane · release to place · Esc cancel".to_string()),
             ),
             _ => (None, None),
         };
         let effective_toast = drag_hint.or(toast);
+        let hovered_url = hovered_link.map(|h| h.url.clone());
 
         let tab_items: Vec<TabBarItem> = session
             .tabs
@@ -3137,6 +3393,7 @@ impl PaneoState {
             pane_drop_preview,
             mode: &mode,
             toast: effective_toast.as_deref(),
+            hovered_url: hovered_url.as_deref(),
             active_title,
             active_pane_label,
             mouse_tracking,
@@ -3160,6 +3417,7 @@ impl PaneoState {
         let rows = composed.rows as usize;
         let mut dirty_rows = Vec::new();
 
+        let hyperlinks_changed = client.prev_hyperlinks != composed.hyperlinks;
         if full {
             for y in 0..rows {
                 let start = y * cols;
@@ -3172,10 +3430,15 @@ impl PaneoState {
             for y in 0..rows {
                 let start = y * cols;
                 let end = start + cols;
-                if composed.cells[start..end] != client.prev_cells[start..end] {
+                let row_cells = &composed.cells[start..end];
+                let prev_row = &client.prev_cells[start..end];
+                let row_links_affected = hyperlinks_changed
+                    && (row_cells.iter().any(|c| c.hyperlink != 0)
+                        || prev_row.iter().any(|c| c.hyperlink != 0));
+                if row_cells != prev_row || row_links_affected {
                     dirty_rows.push(DirtyRow {
                         y: y as u16,
-                        cells: composed.cells[start..end].to_vec(),
+                        cells: row_cells.to_vec(),
                     });
                 }
             }
@@ -3183,12 +3446,14 @@ impl PaneoState {
 
         client.prev_size = new_size;
         client.prev_cells = composed.cells;
+        client.prev_hyperlinks = composed.hyperlinks.clone();
 
         Some(RenderFrame {
             cols: composed.cols,
             rows: composed.rows,
             full,
             dirty_rows,
+            hyperlinks: composed.hyperlinks,
             cursor: composed.cursor,
             title: composed.title,
             mouse_tracking: composed.mouse_tracking,
@@ -4599,6 +4864,20 @@ impl PaneoState {
                         .history_lines()
                         .saturating_sub(pane.backend.display_offset());
                     cm.anchor = Some((top_abs + cm.cursor_row as usize, cm.cursor_col));
+                }
+            }
+            KeyCode::Char('o') => {
+                let found = pane
+                    .backend
+                    .link_at(cm.cursor_col, cm.cursor_row)
+                    .or_else(|| pane.backend.first_link_on_row(cm.cursor_row));
+                if let Some(link) = found {
+                    if let Some(c) = self.clients.get_mut(&client_id) {
+                        c.mode = ClientMode::CopyMode(cm);
+                    }
+                    return self.open_link_for_client(client_id, link.url);
+                } else if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.toast = Some("No link on current line".to_string());
                 }
             }
             KeyCode::Char('y') | KeyCode::Enter => {
@@ -6605,5 +6884,220 @@ mod tests {
         assert_eq!(diag.panes.len(), 1);
         assert!(diag.panes[0].modes.alt_screen);
         assert_eq!(diag.panes[0].screen_lines[0], "hello world");
+    }
+
+    #[test]
+    fn ctrl_click_opens_links_without_breaking_ctrl_drag_and_supports_hover_and_copy_mode() {
+        use paneo_protocol::KeyModifiers;
+
+        let mut state = PaneoState::new(Config::default());
+        let size = Size { cols: 80, rows: 20 };
+        let (cid, sid, _, _) = state
+            .attach_client(Some("links".into()), true, size, Some("/tmp".into()))
+            .unwrap();
+        let p1 = state.sessions[&sid].tabs[0].active_pane;
+        let _ = state.feed_pty_output(
+            p1,
+            b"Open \x1b]8;;https://paneo.dev/docs\x07Docs\x1b]8;;\x07 or https://example.org/test\r\n",
+        );
+
+        // Status bar is at row 0 (top), so pane row 0 is screen row 1.
+        let frame0 = state.render_client(cid).expect("initial frame");
+        assert!(
+            frame0.hyperlinks.contains(&"https://paneo.dev/docs".to_string()),
+            "OSC 8 hyperlink should pass through in RenderFrame: {:?}",
+            frame0.hyperlinks
+        );
+
+        // Ctrl+Hover underlines the hovered link and shows URL preview on status bar.
+        let ctrl = KeyModifiers {
+            ctrl: true,
+            ..KeyModifiers::NONE
+        };
+        let _ = state.handle_mouse(
+            cid,
+            MouseEvent {
+                kind: MouseEventKind::Moved,
+                col: 6,
+                row: 1,
+                modifiers: ctrl,
+            },
+        );
+        let frame_hover = state.render_client(cid).expect("hover frame");
+        let bar: String = frame_hover.dirty_rows[0].cells.iter().map(|c| c.ch).collect();
+        assert!(bar.contains("https://paneo.dev/docs"), "expected hover preview: {bar}");
+        let row1 = frame_hover
+            .dirty_rows
+            .iter()
+            .find(|r| r.y == 1)
+            .expect("row 1 dirty");
+        assert_ne!(
+            row1.cells[6].flags & paneo_protocol::cell_flags::UNDERLINE,
+            0,
+            "hovered link cell should be underlined"
+        );
+
+        // Single-pane Ctrl+Click opens the link on mouse release.
+        let down_eff = state.handle_mouse(
+            cid,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                col: 6,
+                row: 1,
+                modifiers: ctrl,
+            },
+        );
+        assert!(down_eff.is_empty());
+        let up_eff = state.handle_mouse(
+            cid,
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                col: 6,
+                row: 1,
+                modifiers: ctrl,
+            },
+        );
+        assert!(up_eff.iter().any(|e| matches!(
+            e,
+            CoreEffect::Passthrough {
+                event: PassthroughEvent::OpenUrl(u),
+                ..
+            } if u == "https://paneo.dev/docs"
+        )));
+
+        // Split into 2 panes: stationary Ctrl+Click opens link; Ctrl+Drag swaps panes without opening link.
+        let _ = state.execute_action(cid, Action::SplitRight);
+        let _ = state.render_client(cid);
+        let _ = state.handle_mouse(
+            cid,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                col: 6,
+                row: 1,
+                modifiers: ctrl,
+            },
+        );
+        let split_click_eff = state.handle_mouse(
+            cid,
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                col: 6,
+                row: 1,
+                modifiers: ctrl,
+            },
+        );
+        assert!(split_click_eff.iter().any(|e| matches!(
+            e,
+            CoreEffect::Passthrough {
+                event: PassthroughEvent::OpenUrl(u),
+                ..
+            } if u == "https://paneo.dev/docs"
+        )));
+
+        // Now Ctrl+Drag starting on the exact same link over to the right pane: swaps panes, does NOT open link.
+        let _ = state.handle_mouse(
+            cid,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                col: 6,
+                row: 1,
+                modifiers: ctrl,
+            },
+        );
+        let _ = state.handle_mouse(
+            cid,
+            MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                col: 60,
+                row: 10,
+                modifiers: ctrl,
+            },
+        );
+        let drag_up_eff = state.handle_mouse(
+            cid,
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                col: 60,
+                row: 10,
+                modifiers: ctrl,
+            },
+        );
+        assert!(
+            !drag_up_eff.iter().any(|e| matches!(
+                e,
+                CoreEffect::Passthrough {
+                    event: PassthroughEvent::OpenUrl(_),
+                    ..
+                }
+            )),
+            "Ctrl+Drag must reorder panes instead of opening a link"
+        );
+        assert_eq!(
+            state.clients[&cid].toast.as_deref(),
+            Some("Swapped panes")
+        );
+
+        // Copy Mode `o` opens link on current cursor row.
+        let _ = state.execute_action(cid, Action::EnterCopyMode);
+        if let ClientMode::CopyMode(ref mut cm) = state.clients.get_mut(&cid).unwrap().mode {
+            cm.cursor_row = 0;
+            cm.cursor_col = 0;
+        }
+        let copy_eff = state.handle_key(
+            cid,
+            KeyEvent {
+                code: KeyCode::Char('o'),
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert!(copy_eff.iter().any(|e| matches!(
+            e,
+            CoreEffect::Passthrough {
+                event: PassthroughEvent::OpenUrl(u),
+                ..
+            } if u == "https://paneo.dev/docs"
+        )));
+
+        // Disabling open_links turns off Ctrl+Click opening while keeping OSC 8 passthrough intact.
+        let _ = state.handle_key(
+            cid,
+            KeyEvent {
+                code: KeyCode::Esc,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        state.config.general.open_links = false;
+        let _ = state.handle_mouse(
+            cid,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                col: 6,
+                row: 1,
+                modifiers: ctrl,
+            },
+        );
+        let disabled_eff = state.handle_mouse(
+            cid,
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                col: 6,
+                row: 1,
+                modifiers: ctrl,
+            },
+        );
+        assert!(!disabled_eff.iter().any(|e| matches!(
+            e,
+            CoreEffect::Passthrough {
+                event: PassthroughEvent::OpenUrl(_),
+                ..
+            }
+        )));
+        let frame_disabled = state.render_client(cid).expect("frame with open_links=false");
+        assert!(
+            frame_disabled
+                .hyperlinks
+                .contains(&"https://paneo.dev/docs".to_string()),
+            "OSC 8 passthrough should remain enabled even when open_links = false"
+        );
     }
 }

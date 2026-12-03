@@ -30,6 +30,8 @@ paneo config path        # print the active config path
 shell = ""
 scrollback_lines = 10000
 mouse = true
+# Open OSC 8 hyperlinks and URLs with Ctrl+Click (OSC 8 passthrough stays active either way)
+open_links = true
 # Trim leading and trailing whitespace on each line when copying
 trim_copied_whitespace = true
 # Check GitHub releases and ask via popup before updating

@@ -26,6 +26,8 @@ pub struct PaneRenderInput<'a> {
     pub copy_state: Option<&'a CopyModeState>,
     /// Optional mouse drag selection range `((start_abs_line, start_col), (end_abs_line, end_col))`.
     pub mouse_selection: Option<((usize, u16), (usize, u16))>,
+    /// Optional hovered link spans `(row, start_col, end_col_exclusive)` in pane-local coordinates.
+    pub hovered_link_spans: Option<&'a [(u16, u16, u16)]>,
 }
 
 pub struct TabBarItem {
@@ -98,6 +100,7 @@ pub struct ComposeContext<'a> {
     pub pane_drop_preview: Option<PaneDropPreview>,
     pub mode: &'a ClientMode,
     pub toast: Option<&'a str>,
+    pub hovered_url: Option<&'a str>,
     pub active_title: Option<String>,
     pub active_pane_label: Option<String>,
     pub mouse_tracking: bool,
@@ -108,6 +111,7 @@ pub struct ComposedFrame {
     pub cols: u16,
     pub rows: u16,
     pub cells: Vec<Cell>,
+    pub hyperlinks: Vec<String>,
     pub cursor: CursorState,
     pub title: Option<String>,
     pub mouse_tracking: bool,
@@ -158,6 +162,8 @@ struct Canvas {
     cols: u16,
     rows: u16,
     cells: Vec<Cell>,
+    hyperlinks: Vec<String>,
+    hyperlink_index: HashMap<String, u16>,
 }
 
 impl Canvas {
@@ -166,7 +172,22 @@ impl Canvas {
             cols,
             rows,
             cells: vec![Cell::default(); (cols as usize) * (rows as usize)],
+            hyperlinks: Vec::new(),
+            hyperlink_index: HashMap::new(),
         }
+    }
+
+    fn intern_hyperlink(&mut self, uri: &str) -> u16 {
+        if let Some(&idx) = self.hyperlink_index.get(uri) {
+            return idx;
+        }
+        if self.hyperlinks.len() >= u16::MAX as usize {
+            return 0;
+        }
+        self.hyperlinks.push(uri.to_string());
+        let idx = self.hyperlinks.len() as u16;
+        self.hyperlink_index.insert(uri.to_string(), idx);
+        idx
     }
 
     fn set(&mut self, x: u16, y: u16, cell: Cell) {
@@ -228,6 +249,7 @@ impl Canvas {
                     bg,
                     underline_color: None,
                     flags: cflags,
+                    hyperlink: 0,
                 },
             );
             if w == 2 && x + dx + 1 < self.cols && dx + 1 < max_cols {
@@ -240,6 +262,7 @@ impl Canvas {
                         bg,
                         underline_color: None,
                         flags: cell_flags::WIDE_CHAR_SPACER,
+                        hyperlink: 0,
                     },
                 );
             }
@@ -271,6 +294,7 @@ impl Canvas {
             bg,
             underline_color: None,
             flags: 0,
+            hyperlink: 0,
         };
 
         self.set(rect.x, rect.y, bcell(chars.top_left));
@@ -373,6 +397,7 @@ pub fn compose_frame(ctx: ComposeContext<'_>) -> ComposedFrame {
             ctx.tabs,
             ctx.mode,
             ctx.toast,
+            ctx.hovered_url,
             ctx.active_pane_label.as_deref(),
             &ctx.config.keys.leader_label,
             ctx.config.keys.leader_opens_palette,
@@ -482,6 +507,7 @@ pub fn compose_frame(ctx: ComposeContext<'_>) -> ComposedFrame {
         cols,
         rows,
         cells: canvas.cells,
+        hyperlinks: canvas.hyperlinks,
         cursor,
         title: ctx.active_title,
         mouse_tracking: ctx.mouse_tracking,
@@ -667,6 +693,21 @@ fn blit_pane_cells(
             let src_idx = (y as usize) * (snap.cols as usize) + (x as usize);
             let mut cell = snap.cells[src_idx];
 
+            if cell.hyperlink != 0 {
+                cell.hyperlink = snap
+                    .hyperlinks
+                    .get((cell.hyperlink - 1) as usize)
+                    .map(|uri| canvas.intern_hyperlink(uri))
+                    .unwrap_or(0);
+            }
+
+            if pane
+                .hovered_link_spans
+                .is_some_and(|spans| spans.iter().any(|&(r, c0, c1)| r == y && x >= c0 && x < c1))
+            {
+                cell.flags |= cell_flags::UNDERLINE;
+            }
+
             let selected = pane
                 .copy_state
                 .is_some_and(|cm| is_in_copy_selection(cm, snap, x, y))
@@ -814,6 +855,7 @@ fn draw_shared_dividers(
                 bg: Color::Default,
                 underline_color: None,
                 flags: 0,
+                hyperlink: 0,
             },
         );
     }
@@ -847,6 +889,7 @@ fn draw_pane_drop_preview(
         bg: theme.overlay_bg,
         underline_color: None,
         flags: cell_flags::BOLD,
+        hyperlink: 0,
     };
 
     canvas.set(rect.x, rect.y, bcell(border_chars.top_left));
@@ -920,6 +963,7 @@ fn draw_status_bar(
     tabs: &[TabBarItem],
     mode: &ClientMode,
     toast: Option<&str>,
+    hovered_url: Option<&str>,
     active_pane_label: Option<&str>,
     leader_label: &str,
     leader_opens_palette: bool,
@@ -1012,7 +1056,7 @@ fn draw_status_bar(
 
     // Draw tabs first, reserving a minimum right-hand lane so toasts and the command hint stay
     // visible even with many tabs, while giving the right-hand path/label all unused bar width.
-    let min_right_reserve: u16 = if toast.is_some() {
+    let min_right_reserve: u16 = if toast.is_some() || hovered_url.is_some() {
         (cols / 2).min(48)
     } else {
         let cmd_word = if leader_opens_palette {
@@ -1065,11 +1109,20 @@ fn draw_status_bar(
         } else {
             format!(" {} ", truncate_str(msg, avail_right.saturating_sub(2)))
         }
+    } else if let Some(url) = hovered_url {
+        let prefix = " ↗ ";
+        let budget = avail_right.saturating_sub(prefix.chars().count() + 1);
+        if budget > 0 {
+            format!("{prefix}{} ", truncate_str(url, budget))
+        } else {
+            String::new()
+        }
     } else {
         match mode {
             ClientMode::PassthroughLocked => " LOCKED · F12 to unlock ".to_string(),
             ClientMode::CopyMode(_) => {
-                " ↑↓←→ move · Space select · Enter copy · / search · Esc exit ".to_string()
+                " ↑↓←→ move · Space select · Enter copy · o open link · / search · Esc exit "
+                    .to_string()
             }
             _ => {
                 let cmd_word = if leader_opens_palette {
@@ -1100,6 +1153,8 @@ fn draw_status_bar(
         let rx = cols - right_w;
         let (rfg, rbg, rflags) = if toast.is_some() {
             (theme.accent_fg, theme.mode_leader, cell_flags::BOLD)
+        } else if hovered_url.is_some() {
+            (theme.accent, theme.status_bg, 0)
         } else if matches!(mode, ClientMode::PassthroughLocked) {
             (theme.mode_locked, theme.status_bg, cell_flags::BOLD)
         } else {
@@ -1275,6 +1330,7 @@ fn draw_command_palette(
                 bg: theme.overlay_bg,
                 underline_color: None,
                 flags: 0,
+                hyperlink: 0,
             },
         );
     }
@@ -1401,6 +1457,7 @@ fn draw_command_palette(
                 bg: theme.overlay_bg,
                 underline_color: None,
                 flags: 0,
+                hyperlink: 0,
             },
         );
     }
@@ -1491,6 +1548,7 @@ fn draw_session_switcher(
                 bg: theme.overlay_bg,
                 underline_color: None,
                 flags: 0,
+                hyperlink: 0,
             },
         );
     }
@@ -1679,6 +1737,7 @@ fn draw_rename_modal(
                 bg: theme.overlay_bg,
                 underline_color: None,
                 flags: 0,
+                hyperlink: 0,
             },
         );
     }
@@ -1810,6 +1869,7 @@ fn draw_cwd_modal(
                 bg: theme.overlay_bg,
                 underline_color: None,
                 flags: 0,
+                hyperlink: 0,
             },
         );
     }
@@ -1923,6 +1983,7 @@ fn draw_cwd_modal(
                 bg: theme.overlay_bg,
                 underline_color: None,
                 flags: 0,
+                hyperlink: 0,
             },
         );
     }
@@ -2043,6 +2104,7 @@ fn draw_config_panel(
                     bg: theme.overlay_bg,
                     underline_color: None,
                     flags: 0,
+                    hyperlink: 0,
                 },
             );
         }
@@ -2222,6 +2284,7 @@ fn draw_config_panel(
                 bg: theme.overlay_bg,
                 underline_color: None,
                 flags: 0,
+                hyperlink: 0,
             },
         );
     }
@@ -2607,6 +2670,7 @@ fn draw_horizontal_divider(canvas: &mut Canvas, x: u16, y: u16, cols: u16, theme
                 bg: theme.overlay_bg,
                 underline_color: None,
                 flags: 0,
+                hyperlink: 0,
             },
         );
     }

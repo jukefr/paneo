@@ -54,6 +54,8 @@ pub struct GeneralConfig {
     pub shell: String,
     pub scrollback_lines: usize,
     pub mouse: bool,
+    /// Open clickable links (OSC 8 hyperlinks and plain-text URLs) in the default browser on Ctrl+Click.
+    pub open_links: bool,
     /// Trim leading and trailing whitespace on each line when copying text.
     pub trim_copied_whitespace: bool,
     /// Check GitHub releases for newer versions and prompt with a confirmation popup before updating.
@@ -75,6 +77,7 @@ impl Default for GeneralConfig {
             shell: String::new(),
             scrollback_lines: 10_000,
             mouse: true,
+            open_links: true,
             trim_copied_whitespace: true,
             check_for_updates: true,
             auto_reload_binary: true,
@@ -229,6 +232,8 @@ pub fn default_config_toml() -> &'static str {
 shell = ""
 scrollback_lines = 10000
 mouse = true
+# Open OSC 8 hyperlinks and plain-text URLs in your default browser on Ctrl+Click
+open_links = true
 # Trim leading and trailing whitespace on each line when copying
 trim_copied_whitespace = true
 # Check GitHub releases for newer versions and ask via popup before updating

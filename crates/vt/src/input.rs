@@ -8,9 +8,24 @@ use crate::TerminalModes;
 pub fn encode_key_to_pty(key: &KeyEvent, modes: TerminalModes) -> Vec<u8> {
     let m = key.modifiers;
     let xterm_mod = xterm_modifier_param(m);
+    let kitty_mod = kitty_modifier_param(m);
+    let kitty_mode = modes.kitty_disambiguate || modes.kitty_report_all;
 
     match key.code {
         KeyCode::Char(c) => {
+            if kitty_mode && (m.ctrl || m.alt || m.super_key || modes.kitty_report_all) {
+                let base = if m.shift && c.is_ascii_uppercase() {
+                    c.to_ascii_lowercase()
+                } else {
+                    c
+                };
+                let cp = base as u32;
+                return if let Some(param) = kitty_mod {
+                    format!("\x1b[{cp};{param}u").into_bytes()
+                } else {
+                    format!("\x1b[{cp}u").into_bytes()
+                };
+            }
             let mut out = Vec::new();
             if m.alt {
                 out.push(0x1b);
@@ -34,24 +49,76 @@ pub fn encode_key_to_pty(key: &KeyEvent, modes: TerminalModes) -> Vec<u8> {
             out
         }
         KeyCode::Enter => {
-            if m.alt {
+            if kitty_mode {
+                if let Some(param) = kitty_mod {
+                    format!("\x1b[13;{param}u").into_bytes()
+                } else if modes.kitty_report_all {
+                    b"\x1b[13u".to_vec()
+                } else {
+                    vec![b'\r']
+                }
+            } else if modes.modify_other_keys >= 1 {
+                if let Some(param) = xterm_mod {
+                    format!("\x1b[27;{param};13~").into_bytes()
+                } else {
+                    vec![b'\r']
+                }
+            } else if m.shift || m.ctrl || m.super_key {
+                // Forward disambiguated Shift/Ctrl+Enter as CSI-u (matching Alacritty, Foot,
+                // and Ghostty, and keeping Shift+Return working in running TUIs across hot-reloads).
+                let param = kitty_mod.unwrap_or(2);
+                format!("\x1b[13;{param}u").into_bytes()
+            } else if m.alt {
                 vec![0x1b, b'\r']
             } else {
                 vec![b'\r']
             }
         }
         KeyCode::Tab => {
-            if m.shift {
-                b"\x1b[Z".to_vec()
+            if m.shift && !m.ctrl && !m.alt && !m.super_key {
+                if modes.kitty_report_all {
+                    b"\x1b[9;2u".to_vec()
+                } else {
+                    b"\x1b[Z".to_vec()
+                }
+            } else if kitty_mode {
+                if let Some(param) = kitty_mod {
+                    format!("\x1b[9;{param}u").into_bytes()
+                } else if modes.kitty_report_all {
+                    b"\x1b[9u".to_vec()
+                } else {
+                    vec![b'\t']
+                }
+            } else if modes.modify_other_keys >= 1
+                && let Some(param) = xterm_mod
+            {
+                format!("\x1b[27;{param};9~").into_bytes()
+            } else if m.ctrl || m.super_key {
+                let param = kitty_mod.unwrap_or(5);
+                format!("\x1b[9;{param}u").into_bytes()
             } else if m.alt {
                 vec![0x1b, b'\t']
             } else {
                 vec![b'\t']
             }
         }
-        KeyCode::BackTab => b"\x1b[Z".to_vec(),
+        KeyCode::BackTab => {
+            if modes.kitty_report_all {
+                b"\x1b[9;2u".to_vec()
+            } else {
+                b"\x1b[Z".to_vec()
+            }
+        }
         KeyCode::Backspace => {
-            if m.alt {
+            if kitty_mode {
+                if let Some(param) = kitty_mod {
+                    format!("\x1b[127;{param}u").into_bytes()
+                } else if modes.kitty_report_all {
+                    b"\x1b[127u".to_vec()
+                } else {
+                    vec![0x7f]
+                }
+            } else if m.alt {
                 vec![0x1b, 0x7f]
             } else if m.ctrl {
                 vec![0x08]
@@ -59,7 +126,17 @@ pub fn encode_key_to_pty(key: &KeyEvent, modes: TerminalModes) -> Vec<u8> {
                 vec![0x7f]
             }
         }
-        KeyCode::Esc => vec![0x1b],
+        KeyCode::Esc => {
+            if kitty_mode {
+                if let Some(param) = kitty_mod {
+                    format!("\x1b[27;{param}u").into_bytes()
+                } else {
+                    b"\x1b[27u".to_vec()
+                }
+            } else {
+                vec![0x1b]
+            }
+        }
         KeyCode::Up => encode_cursor_key('A', modes.app_cursor, xterm_mod),
         KeyCode::Down => encode_cursor_key('B', modes.app_cursor, xterm_mod),
         KeyCode::Right => encode_cursor_key('C', modes.app_cursor, xterm_mod),
@@ -169,6 +246,23 @@ fn xterm_modifier_param(m: KeyModifiers) -> Option<u8> {
     }
     if m.ctrl {
         bits |= 4;
+    }
+    if bits == 0 { None } else { Some(bits + 1) }
+}
+
+fn kitty_modifier_param(m: KeyModifiers) -> Option<u8> {
+    let mut bits = 0u8;
+    if m.shift {
+        bits |= 1;
+    }
+    if m.alt {
+        bits |= 2;
+    }
+    if m.ctrl {
+        bits |= 4;
+    }
+    if m.super_key {
+        bits |= 8;
     }
     if bits == 0 { None } else { Some(bits + 1) }
 }

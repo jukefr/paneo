@@ -40,12 +40,13 @@ Press `F12` to lock passthrough when working inside nested SSH sessions or remot
 - Click a pane to focus it, or click a tab in the status bar to switch tabs.
 - Double-click any tab or the session title in the status bar to rename it.
 - Drag a split divider border to resize adjacent panes.
+- Hold `Ctrl` and hover over a URL or OSC 8 hyperlink to underline it and preview its destination in the status bar; `Ctrl+Click` opens it in your default browser via `xdg-open` (can be disabled with `open_links = false`, while OSC 8 passthrough stays active for your outer terminal).
 - Hold `Ctrl` and drag a tiled pane onto another pane's center to swap them, or onto its left, right, top, or bottom edge to dock it there (with a live drop preview).
 - Hold `Ctrl` and drag a floating pop-up pane to move it anywhere on screen.
 - Scroll the mouse wheel to browse a pane's scrollback history.
 - Drag, double-click a word, or triple-click a line to select text inside a single pane without crossing split dividers. Releasing the mouse copies via OSC 52 and `wl-copy` / `xclip` / `xsel`.
 
-Inside apps that capture mouse events (like Neovim or `btop`), hold `Shift` while dragging to select with your outer terminal, or use copy mode.
+Inside apps that capture mouse events (like Neovim or `btop`), hold `Shift` while dragging to select with your outer terminal, hold `Shift` to use your outer terminal's own link click handler (OSC 8 hyperlinks are passed through automatically), or use copy mode.
 
 ## Copy mode
 
@@ -54,6 +55,7 @@ Press `Alt+Shift+C` (or run `Enter copy / scrollback mode` from `Ctrl+Space`):
 - Move cursor with arrow keys or `h/j/k/l` (`PgUp` / `PgDn` to scroll)
 - Press `Space` or `v` to start a selection
 - Press `Enter` or `y` to copy the selection and exit
+- Press `o` to open the link under the cursor (or the first link on the current line)
 - Press `/` to search scrollback (`n` / `N` for next/previous match)
 - Press `Esc` or `q` to exit
 

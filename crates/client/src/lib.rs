@@ -81,7 +81,7 @@ impl TerminalGuard {
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let mut stdout = io::stdout();
-        let _ = stdout.write_all(b"\x1b[?7h\x1b[?2026l\x1b[0 q\x1b[?25h\x1b[0m");
+        let _ = stdout.write_all(b"\x1b]8;;\x07\x1b[?7h\x1b[?2026l\x1b[0 q\x1b[?25h\x1b[0m");
         if self.kitty_pushed {
             let _ = execute!(stdout, PopKeyboardEnhancementFlags);
         }

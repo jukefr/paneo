@@ -1,6 +1,7 @@
 pub mod input;
 pub mod osc;
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use alacritty_terminal::event::{Event, EventListener};
@@ -39,6 +40,16 @@ pub struct TerminalModes {
     pub line_wrap: bool,
     pub show_cursor: bool,
     pub focus_in_out: bool,
+    pub kitty_disambiguate: bool,
+    pub kitty_report_all: bool,
+    pub modify_other_keys: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkMatch {
+    pub url: String,
+    /// Highlight spans in viewport coordinates: `(row, start_col, end_col_exclusive)`.
+    pub spans: Vec<(u16, u16, u16)>,
 }
 
 #[derive(Debug, Clone)]
@@ -46,6 +57,7 @@ pub struct TerminalSnapshot {
     pub cols: u16,
     pub rows: u16,
     pub cells: Vec<Cell>,
+    pub hyperlinks: Vec<String>,
     pub cursor: CursorState,
     pub scroll_offset: usize,
     pub history_lines: usize,
@@ -67,6 +79,10 @@ pub trait TerminalBackend: Send {
     fn prompt_history_lines(&self) -> &[i64];
     fn line_text(&self, grid_line: i32) -> String;
     fn all_lines_text(&self) -> Vec<String>;
+    /// Detect a clickable OSC 8 hyperlink or plain-text URL at viewport `(col, row)`.
+    fn link_at(&self, col: u16, row: u16) -> Option<LinkMatch>;
+    /// Detect the first clickable OSC 8 hyperlink or plain-text URL on viewport `row`.
+    fn first_link_on_row(&self, row: u16) -> Option<LinkMatch>;
     /// Export scrollback + visible screen with SGR styling and cursor position
     /// as an ANSI byte stream that reproduces the terminal state after hot-reload.
     fn export_ansi_replay(&self) -> Vec<u8>;
@@ -112,11 +128,96 @@ impl EventListener for EventCollector {
     }
 }
 
+#[derive(Default)]
+struct ModifyOtherKeysScanner {
+    state: MokState,
+    buf: Vec<u8>,
+}
+
+#[derive(Default, Clone, Copy)]
+enum MokState {
+    #[default]
+    Ground,
+    Esc,
+    CsiStart,
+    CsiBody { prefix: u8 },
+}
+
+enum MokEvent {
+    Set(u8),
+    Query,
+}
+
+impl ModifyOtherKeysScanner {
+    fn scan(&mut self, bytes: &[u8]) -> Vec<MokEvent> {
+        let mut events = Vec::new();
+        for &b in bytes {
+            match self.state {
+                MokState::Ground => {
+                    if b == 0x1b {
+                        self.state = MokState::Esc;
+                    }
+                }
+                MokState::Esc => {
+                    if b == b'[' {
+                        self.state = MokState::CsiStart;
+                    } else if b != 0x1b {
+                        self.state = MokState::Ground;
+                    }
+                }
+                MokState::CsiStart => {
+                    if b == b'>' || b == b'?' {
+                        self.buf.clear();
+                        self.state = MokState::CsiBody { prefix: b };
+                    } else if b == 0x1b {
+                        self.state = MokState::Esc;
+                    } else {
+                        self.state = MokState::Ground;
+                    }
+                }
+                MokState::CsiBody { prefix } => {
+                    if b.is_ascii_digit() || b == b';' {
+                        if self.buf.len() < 16 {
+                            self.buf.push(b);
+                        } else {
+                            self.state = MokState::Ground;
+                        }
+                    } else {
+                        if b == b'm'
+                            && let Ok(params) = std::str::from_utf8(&self.buf)
+                        {
+                            if prefix == b'>' {
+                                if params == "4" || params == "4;0" {
+                                    events.push(MokEvent::Set(0));
+                                } else if let Some(rest) = params.strip_prefix("4;")
+                                    && let Ok(level) = rest.parse::<u8>()
+                                {
+                                    events.push(MokEvent::Set(level.min(2)));
+                                }
+                            } else if prefix == b'?' && params == "4" {
+                                events.push(MokEvent::Query);
+                            }
+                        }
+                        self.state = if b == 0x1b {
+                            MokState::Esc
+                        } else {
+                            MokState::Ground
+                        };
+                    }
+                }
+            }
+        }
+        events
+    }
+}
+
 pub struct AlacrittyBackend {
     term: Term<EventCollector>,
     processor: Processor,
     events: EventCollector,
     osc_scanner: OscScanner,
+    mok_scanner: ModifyOtherKeysScanner,
+    modify_other_keys: u8,
     cols: u16,
     rows: u16,
     title: Option<String>,
@@ -139,6 +240,7 @@ impl AlacrittyBackend {
         };
         let config = TermConfig {
             scrolling_history: scrollback_lines,
+            kitty_keyboard: true,
             ..TermConfig::default()
         };
         let events = EventCollector::default();
@@ -148,6 +250,8 @@ impl AlacrittyBackend {
             processor: Processor::new(),
             events,
             osc_scanner: OscScanner::default(),
+            mok_scanner: ModifyOtherKeysScanner::default(),
+            modify_other_keys: 0,
             cols,
             rows,
             title: None,
@@ -194,7 +298,17 @@ impl AlacrittyBackend {
 impl TerminalBackend for AlacrittyBackend {
     fn feed(&mut self, bytes: &[u8]) -> Vec<VtEvent> {
         let osc_events = self.osc_scanner.scan(bytes);
+        let mok_events = self.mok_scanner.scan(bytes);
         let mut out = Vec::new();
+        for mok in mok_events {
+            match mok {
+                MokEvent::Set(level) => self.modify_other_keys = level,
+                MokEvent::Query => {
+                    let reply = format!("\x1b[>4;{}m", self.modify_other_keys);
+                    out.push(VtEvent::PtyWrite(reply.into_bytes()));
+                }
+            }
+        }
         let mut cursor = 0usize;
 
         for (offset, osc) in osc_events {
@@ -304,6 +418,8 @@ impl TerminalBackend for AlacrittyBackend {
         let rows = self.rows as usize;
         let display_offset = content.display_offset;
         let mut cells = vec![Cell::default(); cols * rows];
+        let mut hyperlinks: Vec<String> = Vec::new();
+        let mut link_ids: HashMap<String, u16> = HashMap::new();
 
         for indexed in content.display_iter {
             let line = indexed.point.line.0 + display_offset as i32;
@@ -312,7 +428,26 @@ impl TerminalBackend for AlacrittyBackend {
                 continue;
             }
             let idx = (line as usize) * cols + col;
-            cells[idx] = convert_cell(indexed.cell);
+            let hyperlink_idx = if let Some(hl) = indexed.cell.hyperlink() {
+                let uri = hl.uri();
+                if uri.is_empty() {
+                    0
+                } else if let Some(&existing) = link_ids.get(uri) {
+                    existing
+                } else if hyperlinks.len() < u16::MAX as usize {
+                    hyperlinks.push(uri.to_string());
+                    let id = hyperlinks.len() as u16;
+                    link_ids.insert(uri.to_string(), id);
+                    id
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            let mut cell = convert_cell(indexed.cell);
+            cell.hyperlink = hyperlink_idx;
+            cells[idx] = cell;
         }
 
         let cursor_point = content.cursor.point;
@@ -342,6 +477,7 @@ impl TerminalBackend for AlacrittyBackend {
             cols: self.cols,
             rows: self.rows,
             cells,
+            hyperlinks,
             cursor,
             scroll_offset: display_offset,
             history_lines: self.term.grid().history_size(),
@@ -362,6 +498,9 @@ impl TerminalBackend for AlacrittyBackend {
             line_wrap: m.contains(TermMode::LINE_WRAP),
             show_cursor: m.contains(TermMode::SHOW_CURSOR),
             focus_in_out: m.contains(TermMode::FOCUS_IN_OUT),
+            kitty_disambiguate: m.contains(TermMode::DISAMBIGUATE_ESC_CODES),
+            kitty_report_all: m.contains(TermMode::REPORT_ALL_KEYS_AS_ESC),
+            modify_other_keys: self.modify_other_keys,
         }
     }
 
@@ -426,6 +565,79 @@ impl TerminalBackend for AlacrittyBackend {
             out.push(self.line_text(l));
         }
         out
+    }
+
+    fn link_at(&self, col: u16, row: u16) -> Option<LinkMatch> {
+        if col >= self.cols || row >= self.rows {
+            return None;
+        }
+        let grid = self.term.grid();
+        let display_offset = grid.display_offset() as i32;
+        let grid_line = row as i32 - display_offset;
+        let min_line = -(grid.history_size() as i32);
+        let max_line = (self.rows as i32) - 1;
+        if grid_line < min_line || grid_line > max_line {
+            return None;
+        }
+
+        // 1. Explicit OSC 8 hyperlink on the clicked cell (takes precedence over regex scanning).
+        let cell = &grid[Point::new(Line(grid_line), Column(col as usize))];
+        if let Some(hl) = cell.hyperlink()
+            && is_safe_openable_url(hl.uri())
+        {
+            let uri = hl.uri().trim().to_string();
+            let spans = collect_osc8_spans(grid, self.cols, self.rows, display_offset, grid_line, col, &uri);
+            return Some(LinkMatch { url: uri, spans });
+        }
+
+        // 2. Plain-text URL spanning `(col, row)` across soft-wrapped (`WRAPLINE`) rows.
+        detect_plain_url(
+            grid,
+            self.cols,
+            self.rows,
+            display_offset,
+            min_line,
+            max_line,
+            grid_line,
+            Some(col),
+        )
+    }
+
+    fn first_link_on_row(&self, row: u16) -> Option<LinkMatch> {
+        if row >= self.rows {
+            return None;
+        }
+        let grid = self.term.grid();
+        let display_offset = grid.display_offset() as i32;
+        let grid_line = row as i32 - display_offset;
+        let min_line = -(grid.history_size() as i32);
+        let max_line = (self.rows as i32) - 1;
+        if grid_line < min_line || grid_line > max_line {
+            return None;
+        }
+
+        for c in 0..self.cols {
+            let cell = &grid[Point::new(Line(grid_line), Column(c as usize))];
+            if let Some(hl) = cell.hyperlink()
+                && is_safe_openable_url(hl.uri())
+            {
+                let uri = hl.uri().trim().to_string();
+                let spans =
+                    collect_osc8_spans(grid, self.cols, self.rows, display_offset, grid_line, c, &uri);
+                return Some(LinkMatch { url: uri, spans });
+            }
+        }
+
+        detect_plain_url(
+            grid,
+            self.cols,
+            self.rows,
+            display_offset,
+            min_line,
+            max_line,
+            grid_line,
+            None,
+        )
     }
 
     fn export_ansi_replay(&self) -> Vec<u8> {
@@ -503,9 +715,36 @@ impl TerminalBackend for AlacrittyBackend {
         if mode.contains(TermMode::SGR_MOUSE) {
             out.push_str("\x1b[?1006h");
         }
+        let kitty_flags = kitty_flags_from_mode(mode);
+        if kitty_flags != 0 {
+            let _ = write!(out, "\x1b[>{kitty_flags}u");
+        }
+        if self.modify_other_keys > 0 {
+            let _ = write!(out, "\x1b[>4;{}m", self.modify_other_keys);
+        }
 
         out.into_bytes()
     }
+}
+
+fn kitty_flags_from_mode(mode: TermMode) -> u8 {
+    let mut flags = 0u8;
+    if mode.contains(TermMode::DISAMBIGUATE_ESC_CODES) {
+        flags |= 1;
+    }
+    if mode.contains(TermMode::REPORT_EVENT_TYPES) {
+        flags |= 2;
+    }
+    if mode.contains(TermMode::REPORT_ALTERNATE_KEYS) {
+        flags |= 4;
+    }
+    if mode.contains(TermMode::REPORT_ALL_KEYS_AS_ESC) {
+        flags |= 8;
+    }
+    if mode.contains(TermMode::REPORT_ASSOCIATED_TEXT) {
+        flags |= 16;
+    }
+    flags
 }
 
 fn append_styled_line(
@@ -530,12 +769,26 @@ fn append_styled_line(
     let mut cur_fg = Color::Default;
     let mut cur_bg = Color::Default;
     let mut cur_flags = 0u16;
+    let mut cur_hyperlink: Option<String> = None;
 
     for c in 0..last_non_empty {
         let raw = &grid[Point::new(Line(line_idx), Column(c))];
         let cell = convert_cell(raw);
         if (cell.flags & cell_flags::WIDE_CHAR_SPACER) != 0 {
             continue;
+        }
+        let next_hl = raw
+            .hyperlink()
+            .map(|h| sanitize_osc8_uri(h.uri()))
+            .filter(|u| !u.is_empty());
+        if next_hl != cur_hyperlink {
+            match &next_hl {
+                Some(uri) => {
+                    let _ = write!(out, "\x1b]8;;{uri}\x07");
+                }
+                None => out.push_str("\x1b]8;;\x07"),
+            }
+            cur_hyperlink = next_hl;
         }
         let sflags = cell.flags & !(cell_flags::WIDE_CHAR | cell_flags::WIDE_CHAR_SPACER);
         if cell.fg != cur_fg || cell.bg != cur_bg || sflags != cur_flags {
@@ -583,6 +836,303 @@ fn append_styled_line(
         }
         out.push(if cell.ch == '\0' { ' ' } else { cell.ch });
     }
+    if cur_hyperlink.is_some() {
+        out.push_str("\x1b]8;;\x07");
+    }
+}
+
+fn sanitize_osc8_uri(uri: &str) -> String {
+    uri.chars()
+        .filter(|&c| !c.is_control() && c != '\x07' && c != '\x1b')
+        .collect()
+}
+
+/// Validate that a link URI uses a safe browser/desktop scheme before opening it externally.
+pub fn is_safe_openable_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+    {
+        let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+        return !host.is_empty() && !host.starts_with('.');
+    }
+    if let Some(rest) = lower.strip_prefix("file://") {
+        return !rest.is_empty();
+    }
+    if let Some(rest) = lower.strip_prefix("mailto:") {
+        return rest.contains('@') && rest.len() >= 3;
+    }
+    false
+}
+
+fn collect_osc8_spans(
+    grid: &alacritty_terminal::grid::Grid<alacritty_terminal::term::cell::Cell>,
+    cols: u16,
+    rows: u16,
+    display_offset: i32,
+    anchor_line: i32,
+    anchor_col: u16,
+    target_uri: &str,
+) -> Vec<(u16, u16, u16)> {
+    let min_vis_line = -display_offset;
+    let max_vis_line = (rows as i32) - 1 - display_offset;
+    let matches_cell = |line: i32, c: u16| -> bool {
+        grid[Point::new(Line(line), Column(c as usize))]
+            .hyperlink()
+            .is_some_and(|h| h.uri().trim() == target_uri)
+    };
+
+    // Walk contiguous rows up/down if the hyperlink wraps across row boundaries.
+    let mut start_line = anchor_line;
+    while start_line > min_vis_line
+        && matches_cell(start_line, 0)
+        && matches_cell(start_line - 1, cols - 1)
+    {
+        start_line -= 1;
+    }
+    let mut end_line = anchor_line;
+    while end_line < max_vis_line
+        && matches_cell(end_line, cols - 1)
+        && matches_cell(end_line + 1, 0)
+    {
+        end_line += 1;
+    }
+
+    let mut spans = Vec::new();
+    for l in start_line..=end_line {
+        let vrow = l + display_offset;
+        if vrow < 0 || vrow >= rows as i32 {
+            continue;
+        }
+        if l == anchor_line {
+            let mut c0 = anchor_col;
+            while c0 > 0 && matches_cell(l, c0 - 1) {
+                c0 -= 1;
+            }
+            let mut c1 = anchor_col + 1;
+            while c1 < cols && matches_cell(l, c1) {
+                c1 += 1;
+            }
+            spans.push((vrow as u16, c0, c1));
+        } else if l < anchor_line {
+            let mut c0 = cols - 1;
+            while c0 > 0 && matches_cell(l, c0 - 1) {
+                c0 -= 1;
+            }
+            spans.push((vrow as u16, c0, cols));
+        } else {
+            let mut c1 = 0u16;
+            while c1 < cols && matches_cell(l, c1) {
+                c1 += 1;
+            }
+            if c1 > 0 {
+                spans.push((vrow as u16, 0, c1));
+            }
+        }
+    }
+    spans
+}
+
+#[allow(clippy::too_many_arguments)]
+fn detect_plain_url(
+    grid: &alacritty_terminal::grid::Grid<alacritty_terminal::term::cell::Cell>,
+    cols: u16,
+    rows: u16,
+    display_offset: i32,
+    min_line: i32,
+    max_line: i32,
+    anchor_line: i32,
+    target_col: Option<u16>,
+) -> Option<LinkMatch> {
+    let last_col = Column(cols.saturating_sub(1) as usize);
+    let mut start_line = anchor_line;
+    let mut up = 0;
+    while start_line > min_line
+        && up < 6
+        && grid[Point::new(Line(start_line - 1), last_col)]
+            .flags
+            .contains(AlacFlags::WRAPLINE)
+    {
+        start_line -= 1;
+        up += 1;
+    }
+
+    let mut end_line = anchor_line;
+    let mut down = 0;
+    while end_line < max_line
+        && down < 6
+        && grid[Point::new(Line(end_line), last_col)]
+            .flags
+            .contains(AlacFlags::WRAPLINE)
+    {
+        end_line += 1;
+        down += 1;
+    }
+
+    let mut chars: Vec<char> = Vec::new();
+    let mut cells: Vec<(i32, u16, u16)> = Vec::new(); // (grid_line, col_start, col_width)
+    let mut target_idx: Option<usize> = None;
+
+    for l in start_line..=end_line {
+        for c in 0..cols {
+            let cell = &grid[Point::new(Line(l), Column(c as usize))];
+            if cell.flags.contains(AlacFlags::WIDE_CHAR_SPACER)
+                || cell.flags.contains(AlacFlags::LEADING_WIDE_CHAR_SPACER)
+            {
+                if target_col == Some(c) && l == anchor_line && !chars.is_empty() {
+                    target_idx = Some(chars.len() - 1);
+                }
+                continue;
+            }
+            if target_col == Some(c) && l == anchor_line {
+                target_idx = Some(chars.len());
+            }
+            let width = if cell.flags.contains(AlacFlags::WIDE_CHAR) {
+                2
+            } else {
+                1
+            };
+            chars.push(if cell.c == '\0' { ' ' } else { cell.c });
+            cells.push((l, c, width));
+        }
+    }
+
+    if target_col.is_some() && target_idx.is_none() {
+        return None;
+    }
+
+    let matches = find_plain_urls(&chars);
+    let chosen = match target_idx {
+        Some(idx) => matches.into_iter().find(|(s, e, _)| idx >= *s && idx < *e)?,
+        None => matches.into_iter().find(|(s, e, _)| {
+            (*s..*e).any(|i| cells[i].0 == anchor_line)
+        })?,
+    };
+
+    let (s_idx, e_idx, url) = chosen;
+    let mut spans: Vec<(u16, u16, u16)> = Vec::new();
+    for &(l, col, w) in &cells[s_idx..e_idx] {
+        let vrow = l + display_offset;
+        if vrow < 0 || vrow >= rows as i32 {
+            continue;
+        }
+        let vr = vrow as u16;
+        let c_end = (col + w).min(cols);
+        if let Some(last) = spans.last_mut()
+            && last.0 == vr
+            && last.2 == col
+        {
+            last.2 = c_end;
+        } else {
+            spans.push((vr, col, c_end));
+        }
+    }
+
+    Some(LinkMatch { url, spans })
+}
+
+fn find_plain_urls(chars: &[char]) -> Vec<(usize, usize, String)> {
+    let lower: Vec<char> = chars.iter().map(|c| c.to_ascii_lowercase()).collect();
+    let n = lower.len();
+    let mut out = Vec::new();
+    let mut i = 0;
+
+    let starts_with_at = |pos: usize, pat: &[char]| -> bool {
+        pos + pat.len() <= n && lower[pos..pos + pat.len()] == *pat
+    };
+
+    const HTTPS: &[char] = &['h', 't', 't', 'p', 's', ':', '/', '/'];
+    const HTTP: &[char] = &['h', 't', 't', 'p', ':', '/', '/'];
+    const FILE: &[char] = &['f', 'i', 'l', 'e', ':', '/', '/'];
+    const MAILTO: &[char] = &['m', 'a', 'i', 'l', 't', 'o', ':'];
+    const WWW: &[char] = &['w', 'w', 'w', '.'];
+
+    while i < n {
+        let is_www = starts_with_at(i, WWW)
+            && (i == 0
+                || !matches!(
+                    chars[i - 1],
+                    'a'..='z' | 'A'..='Z' | '0'..='9' | '_' | '-' | '.' | '/'
+                ));
+        let is_scheme = starts_with_at(i, HTTPS)
+            || starts_with_at(i, HTTP)
+            || starts_with_at(i, FILE)
+            || starts_with_at(i, MAILTO);
+        if !is_scheme && !is_www {
+            i += 1;
+            continue;
+        }
+        // Avoid matching `http://` inside `foohttp://` unless separated cleanly.
+        if is_scheme
+            && i > 0
+            && (chars[i - 1].is_ascii_alphanumeric() || matches!(chars[i - 1], '_' | '-'))
+        {
+            i += 1;
+            continue;
+        }
+
+        let mut end = i;
+        while end < n {
+            let ch = chars[end];
+            if ch.is_whitespace()
+                || ch.is_control()
+                || matches!(ch, '<' | '>' | '"' | '\'' | '`')
+                || ('\u{2500}'..='\u{259F}').contains(&ch)
+            {
+                break;
+            }
+            end += 1;
+        }
+
+        // Trim trailing punctuation and unbalanced closing delimiters.
+        while end > i {
+            let last = chars[end - 1];
+            let should_trim = match last {
+                '.' | ',' | ';' | ':' | '!' | '?' => true,
+                ')' => unbalanced_close(&chars[i..end], '(', ')'),
+                ']' => unbalanced_close(&chars[i..end], '[', ']'),
+                '}' => unbalanced_close(&chars[i..end], '{', '}'),
+                _ => false,
+            };
+            if should_trim {
+                end -= 1;
+            } else {
+                break;
+            }
+        }
+
+        if end > i {
+            let raw: String = chars[i..end].iter().collect();
+            let normalized = if is_www {
+                if raw[4..].contains('.') {
+                    format!("https://{raw}")
+                } else {
+                    String::new()
+                }
+            } else {
+                raw
+            };
+            if is_safe_openable_url(&normalized) {
+                out.push((i, end, normalized));
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    out
+}
+
+fn unbalanced_close(slice: &[char], open: char, close: char) -> bool {
+    let opens = slice.iter().filter(|&&c| c == open).count();
+    let closes = slice.iter().filter(|&&c| c == close).count();
+    closes > opens
 }
 
 fn convert_color(c: AnsiColor) -> Color {
@@ -668,6 +1218,7 @@ fn convert_cell(cell: &alacritty_terminal::term::cell::Cell) -> Cell {
         bg: convert_color(cell.bg),
         underline_color: cell.underline_color().map(convert_color),
         flags,
+        hyperlink: 0,
     }
 }
 
@@ -724,5 +1275,141 @@ mod tests {
             e,
             VtEvent::PtyWrite(bytes) if bytes == b"\x1b[4;320;400t"
         )));
+    }
+
+    #[test]
+    fn osc8_hyperlinks_snapshot_link_at_and_replay() {
+        let mut vt = AlacrittyBackend::new(Size { cols: 40, rows: 6 }, 200);
+        vt.feed(
+            b"See \x1b]8;;https://example.com/docs\x07Docs\x1b]8;;\x07 and \x1b]8;;javascript:alert(1)\x07Bad\x1b]8;;\x07\r\n",
+        );
+
+        let snap = vt.snapshot();
+        assert_eq!(snap.hyperlinks.len(), 2);
+        assert_eq!(snap.cells[0].hyperlink, 0); // 'S'
+        assert!(snap.cells[4].hyperlink > 0); // 'D' in "Docs"
+        assert_eq!(
+            snap.hyperlinks[(snap.cells[4].hyperlink - 1) as usize],
+            "https://example.com/docs"
+        );
+
+        let hit = vt.link_at(5, 0).expect("OSC 8 hit");
+        assert_eq!(hit.url, "https://example.com/docs");
+        assert_eq!(hit.spans, vec![(0, 4, 8)]);
+
+        // Unsafe schemes like javascript: are never returned by link_at.
+        assert!(vt.link_at(14, 0).is_none());
+
+        // Hot-reload replay preserves OSC 8 hyperlink metadata.
+        let replay = vt.export_ansi_replay();
+        let mut restored = AlacrittyBackend::new(Size { cols: 40, rows: 6 }, 200);
+        restored.feed(&replay);
+        let restored_hit = restored.link_at(5, 0).expect("restored OSC 8 hit");
+        assert_eq!(restored_hit.url, "https://example.com/docs");
+    }
+
+    #[test]
+    fn plain_url_detection_handles_soft_wrap_parens_punctuation_and_www() {
+        // Soft-wrapped URL across two 24-column rows.
+        let mut vt = AlacrittyBackend::new(Size { cols: 24, rows: 6 }, 200);
+        vt.feed(b"Go https://example.com/a/very/long/path, ok\r\n");
+        let wrapped = vt.link_at(10, 0).expect("wrapped url row 0");
+        assert_eq!(wrapped.url, "https://example.com/a/very/long/path");
+        assert_eq!(wrapped.spans.len(), 2);
+        let wrapped_row1 = vt.link_at(2, 1).expect("wrapped url row 1");
+        assert_eq!(wrapped_row1.url, "https://example.com/a/very/long/path");
+
+        // Balanced parens, trailing punctuation, box-drawing boundaries, and www. prefix.
+        let mut vt2 = AlacrittyBackend::new(Size { cols: 80, rows: 6 }, 200);
+        vt2.feed(
+            b"\xe2\x94\x82(https://en.wikipedia.org/wiki/Rust_(programming_language)).\xe2\x94\x82\r\nVisit www.rust-lang.org.\r\n",
+        );
+        let wiki = vt2.link_at(10, 0).expect("wiki url");
+        assert_eq!(
+            wiki.url,
+            "https://en.wikipedia.org/wiki/Rust_(programming_language)"
+        );
+        let www = vt2.first_link_on_row(1).expect("www url");
+        assert_eq!(www.url, "https://www.rust-lang.org");
+    }
+
+    #[test]
+    fn kitty_keyboard_and_modify_other_keys_encode_shift_enter_and_survive_replay() {
+        use paneo_protocol::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut vt = AlacrittyBackend::new(Size { cols: 40, rows: 8 }, 200);
+        // Simulate agy enabling alt screen + modifyOtherKeys=2 + Kitty mode 5 + querying ?u.
+        let evs = vt.feed(b"\x1b[?1049h\x1b[>4;2m\x1b[>5u\x1b[?u");
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, VtEvent::PtyWrite(b) if b == b"\x1b[?5u")),
+            "expected Kitty keyboard query reply \\x1b[?5u, got {evs:?}"
+        );
+        let modes = vt.modes();
+        assert!(modes.kitty_disambiguate);
+        assert_eq!(modes.modify_other_keys, 2);
+
+        let shift_enter = KeyEvent {
+            code: KeyCode::Enter,
+            modifiers: KeyModifiers {
+                shift: true,
+                ..KeyModifiers::NONE
+            },
+        };
+        assert_eq!(encode_key_to_pty(&shift_enter, modes), b"\x1b[13;2u");
+        assert_eq!(
+            encode_key_to_pty(
+                &KeyEvent {
+                    code: KeyCode::Enter,
+                    modifiers: KeyModifiers::NONE,
+                },
+                modes
+            ),
+            b"\r"
+        );
+        assert_eq!(
+            encode_key_to_pty(
+                &KeyEvent {
+                    code: KeyCode::Esc,
+                    modifiers: KeyModifiers::NONE,
+                },
+                modes
+            ),
+            b"\x1b[27u"
+        );
+        assert_eq!(
+            encode_key_to_pty(
+                &KeyEvent {
+                    code: KeyCode::Char('c'),
+                    modifiers: KeyModifiers {
+                        ctrl: true,
+                        ..KeyModifiers::NONE
+                    },
+                },
+                modes
+            ),
+            b"\x1b[99;5u"
+        );
+
+        // Even in legacy mode (e.g. an already-running TUI across hot-reload), Shift+Enter forwards CSI-u.
+        let legacy = TerminalModes::default();
+        assert_eq!(encode_key_to_pty(&shift_enter, legacy), b"\x1b[13;2u");
+        assert_eq!(
+            encode_key_to_pty(
+                &KeyEvent {
+                    code: KeyCode::Esc,
+                    modifiers: KeyModifiers::NONE,
+                },
+                legacy
+            ),
+            b"\x1b"
+        );
+
+        // Hot-reload replay preserves both Kitty keyboard flags and modifyOtherKeys.
+        let replay = vt.export_ansi_replay();
+        let mut restored = AlacrittyBackend::new(Size { cols: 40, rows: 8 }, 200);
+        restored.feed(&replay);
+        assert!(restored.modes().kitty_disambiguate);
+        assert_eq!(restored.modes().modify_other_keys, 2);
     }
 }

@@ -86,6 +86,9 @@ pub struct Cell {
     pub bg: Color,
     pub underline_color: Option<Color>,
     pub flags: u16,
+    /// 1-based index into `RenderFrame::hyperlinks` (0 = no hyperlink).
+    #[serde(default)]
+    pub hyperlink: u16,
 }
 
 impl Default for Cell {
@@ -96,6 +99,7 @@ impl Default for Cell {
             bg: Color::Default,
             underline_color: None,
             flags: 0,
+            hyperlink: 0,
         }
     }
 }
@@ -108,6 +112,7 @@ impl Cell {
             bg,
             underline_color: None,
             flags: 0,
+            hyperlink: 0,
         }
     }
 }
@@ -144,6 +149,9 @@ pub struct RenderFrame {
     pub cursor: CursorState,
     pub title: Option<String>,
     pub mouse_tracking: bool,
+    /// Deduplicated OSC 8 hyperlink URIs referenced by 1-based `Cell::hyperlink` indices.
+    #[serde(default)]
+    pub hyperlinks: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,6 +163,7 @@ pub enum PassthroughEvent {
     Bell,
     Title(String),
     Cwd(String),
+    OpenUrl(String),
     Raw(Vec<u8>),
 }
 

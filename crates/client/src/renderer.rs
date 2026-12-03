@@ -6,6 +6,7 @@ pub struct AnsiRenderer {
     cols: u16,
     rows: u16,
     prev_cells: Vec<Cell>,
+    prev_hyperlinks: Vec<String>,
     last_title: Option<String>,
     last_cwd: Option<String>,
     last_cursor: Option<CursorState>,
@@ -24,6 +25,7 @@ impl AnsiRenderer {
             cols: 0,
             rows: 0,
             prev_cells: Vec::new(),
+            prev_hyperlinks: Vec::new(),
             last_title: None,
             last_cwd: None,
             last_cursor: None,
@@ -54,9 +56,10 @@ impl AnsiRenderer {
             self.cols = frame.cols;
             self.rows = frame.rows;
             self.prev_cells = vec![Cell::default(); (frame.cols as usize) * (frame.rows as usize)];
+            self.prev_hyperlinks.clear();
             // Always clear the outer screen on resize or full redraw (flicker-free inside DEC 2026)
             // so reflowed or stale characters can never linger on screen.
-            self.buf.extend_from_slice(b"\x1b[0m\x1b[2J");
+            self.buf.extend_from_slice(b"\x1b]8;;\x07\x1b[0m\x1b[2J");
         }
 
         let mut cur_fg = Color::Default;
@@ -64,6 +67,7 @@ impl AnsiRenderer {
         let mut cur_ul: Option<Color> = None;
         let mut cur_flags = 0u16;
         let mut style_initialized = false;
+        let mut cur_hyperlink: Option<&str> = None;
 
         let cols = frame.cols as usize;
         for dirty_row in &frame.dirty_rows {
@@ -80,7 +84,12 @@ impl AnsiRenderer {
                 }
                 let x = x_idx as u16;
                 let idx = row_offset + x_idx;
-                let changed = frame.full || size_changed || self.prev_cells[idx] != *cell;
+                let cell_uri = resolve_hyperlink(&frame.hyperlinks, cell.hyperlink);
+                let prev_uri = resolve_hyperlink(&self.prev_hyperlinks, self.prev_cells[idx].hyperlink);
+                let changed = frame.full
+                    || size_changed
+                    || self.prev_cells[idx] != *cell
+                    || cell_uri != prev_uri;
                 if !changed {
                     continue;
                 }
@@ -91,6 +100,10 @@ impl AnsiRenderer {
                 }
 
                 if cursor_x != Some(x) {
+                    if cur_hyperlink.is_some() && cur_hyperlink != cell_uri {
+                        self.buf.extend_from_slice(b"\x1b]8;;\x07");
+                        cur_hyperlink = None;
+                    }
                     let _ = write!(self.buf, "\x1b[{};{}H", y + 1, x + 1);
                 }
 
@@ -109,6 +122,25 @@ impl AnsiRenderer {
                     style_initialized = true;
                 }
 
+                if cur_hyperlink != cell_uri {
+                    match cell_uri {
+                        Some(uri) => {
+                            self.buf.extend_from_slice(b"\x1b]8;;");
+                            for ch in uri.chars() {
+                                if !ch.is_control() {
+                                    let mut u = [0u8; 4];
+                                    self.buf.extend_from_slice(ch.encode_utf8(&mut u).as_bytes());
+                                }
+                            }
+                            self.buf.push(0x07);
+                        }
+                        None => {
+                            self.buf.extend_from_slice(b"\x1b]8;;\x07");
+                        }
+                    }
+                    cur_hyperlink = cell_uri;
+                }
+
                 let ch = if cell.ch == '\0' { ' ' } else { cell.ch };
                 let mut utf8 = [0u8; 4];
                 self.buf
@@ -122,7 +154,14 @@ impl AnsiRenderer {
                     None
                 };
             }
+
+            if cur_hyperlink.is_some() {
+                self.buf.extend_from_slice(b"\x1b]8;;\x07");
+                cur_hyperlink = None;
+            }
         }
+
+        self.prev_hyperlinks = frame.hyperlinks.clone();
 
         // Reset SGR after frame cells.
         self.buf.extend_from_slice(b"\x1b[0m");
@@ -194,12 +233,69 @@ impl AnsiRenderer {
                     self.last_cwd = Some(dir.clone());
                 }
             }
+            PassthroughEvent::OpenUrl(url) => {
+                open_url_in_browser(url.clone());
+            }
             PassthroughEvent::Raw(bytes) => {
                 out.write_all(bytes)?;
             }
         }
         out.flush()
     }
+}
+
+fn resolve_hyperlink(table: &[String], index: u16) -> Option<&str> {
+    if index == 0 {
+        None
+    } else {
+        table.get((index - 1) as usize).map(String::as_str)
+    }
+}
+
+fn is_safe_open_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.len() > 4096 || trimmed.chars().any(char::is_control) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("https://")
+        || lower.starts_with("http://")
+        || lower.starts_with("file://")
+        || lower.starts_with("mailto:")
+}
+
+/// Open a validated URL using the attached client's desktop environment (`xdg-open`, fallback
+/// `gio open`) on a detached background thread so browser output never touches the terminal.
+fn open_url_in_browser(url: String) {
+    use std::process::{Command, Stdio};
+
+    let trimmed = url.trim().to_string();
+    if !is_safe_open_url(&trimmed) {
+        return;
+    }
+    let has_desktop = std::env::var_os("WAYLAND_DISPLAY").is_some()
+        || std::env::var_os("DISPLAY").is_some()
+        || std::env::var_os("BROWSER").is_some();
+    if !has_desktop {
+        return;
+    }
+
+    std::thread::spawn(move || {
+        let candidates: [(&str, &[&str]); 2] = [("xdg-open", &[]), ("gio", &["open"])];
+        for (bin, prefix_args) in candidates {
+            if let Ok(mut child) = Command::new(bin)
+                .args(prefix_args)
+                .arg(&trimmed)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                let _ = child.wait();
+                break;
+            }
+        }
+    });
 }
 
 /// Best-effort local clipboard sync (Wayland `wl-copy` or X11 `xclip`/`xsel`)
@@ -386,6 +482,7 @@ mod tests {
                     bg: Color::Default,
                     underline_color: None,
                     flags: cell_flags::BOLD,
+                    hyperlink: 0,
                 },
                 Cell::default(),
             ],
@@ -395,6 +492,7 @@ mod tests {
             rows: 1,
             full: true,
             dirty_rows: vec![row],
+            hyperlinks: Vec::new(),
             cursor: CursorState {
                 x: 1,
                 y: 0,
@@ -429,5 +527,59 @@ mod tests {
         r.emit_passthrough(&mut out2, &PassthroughEvent::Cwd("/tmp/my folder".into()))
             .unwrap();
         assert!(out2.is_empty());
+    }
+
+    #[test]
+    fn renderer_emits_and_closes_osc8_hyperlinks_and_updates_when_uri_changes() {
+        let mut r = AnsiRenderer::new();
+        let make_frame = |uri: &str, full: bool| RenderFrame {
+            cols: 3,
+            rows: 1,
+            full,
+            dirty_rows: vec![DirtyRow {
+                y: 0,
+                cells: vec![
+                    Cell {
+                        ch: 'H',
+                        hyperlink: 1,
+                        ..Cell::default()
+                    },
+                    Cell {
+                        ch: 'i',
+                        hyperlink: 1,
+                        ..Cell::default()
+                    },
+                    Cell {
+                        ch: '!',
+                        hyperlink: 0,
+                        ..Cell::default()
+                    },
+                ],
+            }],
+            hyperlinks: vec![uri.to_string()],
+            cursor: CursorState {
+                x: 0,
+                y: 0,
+                shape: CursorShape::Block,
+                visible: true,
+            },
+            title: None,
+            mouse_tracking: true,
+        };
+
+        let mut out1 = Vec::new();
+        r.render(&mut out1, &make_frame("https://example.com\x1b/bad", true))
+            .unwrap();
+        let s1 = String::from_utf8(out1).unwrap();
+        // Control chars are stripped from URI, link opens once for "Hi" and closes before '!'.
+        assert!(s1.contains("\x1b]8;;https://example.com/bad\x07"));
+        assert!(s1.contains("\x1b]8;;\x07"));
+
+        // Reusing hyperlink index 1 with a different URI must still re-emit OSC 8.
+        let mut out2 = Vec::new();
+        r.render(&mut out2, &make_frame("https://paneo.dev", false))
+            .unwrap();
+        let s2 = String::from_utf8(out2).unwrap();
+        assert!(s2.contains("\x1b]8;;https://paneo.dev\x07"));
     }
 }
