@@ -328,6 +328,11 @@ pub async fn run_server(socket_path: PathBuf, restore_path: Option<PathBuf>) -> 
                         if refresh_cwd_before {
                             effects.extend(sync_live_pane_cwds(&mut state, &ptys));
                         }
+                        let coalesce_render = matches!(
+                            &msg,
+                            ClientMessage::Mouse(m)
+                                if matches!(m.kind, paneo_protocol::MouseEventKind::Moved)
+                        );
                         let msg_effects = match msg {
                             ClientMessage::Resize(size) => state.resize_client(client_id, size),
                             ClientMessage::Key(key) => state.handle_key(client_id, key),
@@ -363,7 +368,7 @@ pub async fn run_server(socket_path: PathBuf, restore_path: Option<PathBuf>) -> 
                             &mut update_rt,
                             &mut recorder,
                         );
-                        if state.take_dirty() {
+                        if !coalesce_render && state.take_dirty() {
                             flush_renders(&mut state, &client_senders, &mut recorder);
                         }
                     }
@@ -1503,15 +1508,26 @@ fn flush_renders(
 ) {
     let client_ids: Vec<ClientId> = client_senders.keys().copied().collect();
     for cid in client_ids {
-        if let Some(frame) = state.render_client(cid)
-            && let Some(tx) = client_senders.get(&cid)
-        {
+        let Some(tx) = client_senders.get(&cid) else {
+            continue;
+        };
+        if tx.capacity() == 0 {
+            // Client outbound queue is full: keep `prev_cells` intact so we never drop a delta
+            // frame and leave stale or duplicated rows on screen, and retry on the next tick.
+            state.mark_dirty();
+            continue;
+        }
+        if let Some(frame) = state.render_client(cid) {
             if let Some(rec) = recorder.as_mut()
                 && state.client_session_id(cid) == Some(rec.session_id)
             {
                 rec.record_render(cid, &frame);
             }
-            let _ = tx.try_send(ServerMessage::Render(frame));
+            if let Err(mpsc::error::TrySendError::Full(_)) =
+                tx.try_send(ServerMessage::Render(frame))
+            {
+                state.invalidate_client_frame(cid);
+            }
         }
     }
 }

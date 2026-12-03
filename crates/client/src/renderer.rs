@@ -141,14 +141,16 @@ impl AnsiRenderer {
                     cur_hyperlink = cell_uri;
                 }
 
-                let ch = if cell.ch == '\0' { ' ' } else { cell.ch };
+                let ch = if cell.ch.is_control() { ' ' } else { cell.ch };
                 let mut utf8 = [0u8; 4];
                 self.buf
                     .extend_from_slice(ch.encode_utf8(&mut utf8).as_bytes());
 
                 // Re-anchor explicit cursor position after any non-ASCII or wide glyph
                 // so ambiguous-width terminal icons/symbols can never drift subsequent cells.
-                cursor_x = if ch.is_ascii() && (cell.flags & cell_flags::WIDE_CHAR) == 0 {
+                cursor_x = if (ch.is_ascii_graphic() || ch == ' ')
+                    && (cell.flags & cell_flags::WIDE_CHAR) == 0
+                {
                     Some(x + 1)
                 } else {
                     None

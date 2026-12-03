@@ -1179,10 +1179,20 @@ impl PaneoState {
         };
         client.size = size;
         client.prev_cells.clear();
+        client.prev_hyperlinks.clear();
         let session_id = client.session_id;
         let tab_idx = client.active_tab;
         self.dirty = true;
         self.sync_layout_sizes(session_id, tab_idx, size)
+    }
+
+    /// Force the next `render_client` call for `client_id` to emit a full-screen resync frame.
+    pub fn invalidate_client_frame(&mut self, client_id: ClientId) {
+        if let Some(client) = self.clients.get_mut(&client_id) {
+            client.prev_cells.clear();
+            client.prev_hyperlinks.clear();
+            self.dirty = true;
+        }
     }
 
     pub fn feed_pty_output(&mut self, pane_id: PaneId, bytes: &[u8]) -> Vec<CoreEffect> {
