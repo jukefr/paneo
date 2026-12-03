@@ -205,6 +205,7 @@ pub struct PaneoState {
     pub session_order: Vec<SessionId>,
     pub panes: HashMap<PaneId, Pane>,
     pub clients: HashMap<ClientId, ClientView>,
+    last_active_client: Option<ClientId>,
     dirty: bool,
 }
 
@@ -220,6 +221,7 @@ impl PaneoState {
             session_order: Vec::new(),
             panes: HashMap::new(),
             clients: HashMap::new(),
+            last_active_client: None,
             dirty: true,
         }
     }
@@ -340,6 +342,7 @@ impl PaneoState {
             session_order: snap.session_order,
             panes,
             clients: HashMap::new(),
+            last_active_client: None,
             dirty: true,
         }
     }
@@ -425,6 +428,13 @@ impl PaneoState {
             .values()
             .find(|s| s.name == name)
             .map(|s| s.id)
+    }
+
+    pub fn session_id_for_pane(&self, pane_id: PaneId) -> Option<SessionId> {
+        self.sessions.values().find_map(|s| {
+            let has_pane = s.tabs.iter().any(|t| t.all_pane_ids().contains(&pane_id));
+            has_pane.then_some(s.id)
+        })
     }
 
     pub fn session_name_for_pane(&self, pane_id: PaneId) -> Option<String> {
@@ -978,6 +988,7 @@ impl PaneoState {
             },
         );
 
+        self.last_active_client = Some(client_id);
         effects.extend(self.sync_layout_sizes(session_id, active_tab, size));
         self.dirty = true;
         Ok((client_id, session_id, session_name, effects))
@@ -985,6 +996,9 @@ impl PaneoState {
 
     pub fn disconnect_client(&mut self, client_id: ClientId) {
         self.clients.remove(&client_id);
+        if self.last_active_client == Some(client_id) {
+            self.last_active_client = None;
+        }
         self.dirty = true;
     }
 
@@ -1001,6 +1015,18 @@ impl PaneoState {
     }
 
     pub fn feed_pty_output(&mut self, pane_id: PaneId, bytes: &[u8]) -> Vec<CoreEffect> {
+        let owner_sid = self.session_id_for_pane(pane_id);
+        let target_client = owner_sid.and_then(|sid| {
+            self.last_active_client
+                .filter(|cid| self.clients.get(cid).is_some_and(|c| c.session_id == sid))
+                .or_else(|| {
+                    self.clients
+                        .values()
+                        .find(|c| c.session_id == sid)
+                        .map(|c| c.id)
+                })
+        });
+
         let Some(pane) = self.panes.get_mut(&pane_id) else {
             return Vec::new();
         };
@@ -1013,7 +1039,10 @@ impl PaneoState {
                 VtEvent::CwdChanged(cwd) => pane.cwd = Some(cwd),
                 VtEvent::Bell => {
                     pane.has_bell = true;
-                    for &cid in self.clients.keys() {
+                    // Only forward BEL to the active client of the session owning this pane;
+                    // broadcasting BEL to other windows causes Wayland/Hyprland (focus_on_activate)
+                    // to yank focus to another terminal window on every Tab-completion bell.
+                    if let Some(cid) = target_client {
                         effects.push(CoreEffect::Passthrough {
                             client_id: cid,
                             event: PassthroughEvent::Bell,
@@ -1021,13 +1050,13 @@ impl PaneoState {
                     }
                 }
                 VtEvent::ClipboardCopy(text) => {
-                    let b64 = base64_encode(text.as_bytes());
-                    for &cid in self.clients.keys() {
+                    if let Some(cid) = target_client {
+                        let b64 = base64_encode(text.as_bytes());
                         effects.push(CoreEffect::Passthrough {
                             client_id: cid,
                             event: PassthroughEvent::Osc52Clipboard {
                                 selection: "c".to_string(),
-                                data_base64: b64.clone(),
+                                data_base64: b64,
                             },
                         });
                     }
@@ -1109,6 +1138,7 @@ impl PaneoState {
         let Some(mode) = self.clients.get(&client_id).map(|c| c.mode.clone()) else {
             return Vec::new();
         };
+        self.last_active_client = Some(client_id);
         if let Some(c) = self.clients.get_mut(&client_id) {
             c.toast = None;
             if key.code == KeyCode::Esc && c.drag.take().is_some() {
@@ -1182,6 +1212,7 @@ impl PaneoState {
         if !self.config.general.mouse {
             return Vec::new();
         }
+        self.last_active_client = Some(client_id);
         let Some((session_id, tab_idx, screen_size, mode, hitboxes)) =
             self.clients.get(&client_id).map(|c| {
                 (
@@ -4375,5 +4406,33 @@ mod tests {
         assert_eq!(new_size, Size { cols: 120, rows: 30 });
         assert!(!state.panes.contains_key(&old_pid));
         assert!(eff.iter().any(|e| matches!(e, CoreEffect::KillPane { pane_id } if *pane_id == old_pid)));
+    }
+
+    #[test]
+    fn bell_only_forwards_to_owning_session_client_not_other_windows() {
+        let mut state = PaneoState::new(Config::default());
+        let size = Size { cols: 100, rows: 30 };
+        let (c1, s1, _, _) = state
+            .attach_client(Some("win1".into()), true, size, None)
+            .unwrap();
+        let (c2, _s2, _, _) = state
+            .attach_client(Some("win2".into()), true, size, None)
+            .unwrap();
+        let p1 = state.sessions[&s1].tabs[0].active_pane;
+
+        // Ringing BEL (e.g. Tab completion in win1) must ONLY go to c1, never to c2!
+        let eff = state.feed_pty_output(p1, b"\x07");
+        let bell_clients: Vec<ClientId> = eff
+            .iter()
+            .filter_map(|e| match e {
+                CoreEffect::Passthrough {
+                    client_id,
+                    event: PassthroughEvent::Bell,
+                } => Some(*client_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(bell_clients, vec![c1]);
+        assert!(!bell_clients.contains(&c2));
     }
 }
