@@ -79,6 +79,7 @@ impl PaletteState {
             (Action::YankLastCommandOutput, false, "yank copy clipboard last command output osc133"),
             (Action::TogglePassthroughLock, false, "lock unlock passthrough nested ssh keys f12"),
             (Action::ReloadConfig, false, "reload refresh config toml"),
+            (Action::ReloadServer, false, "hot reload upgrade update server daemon restart keep sessions"),
             (Action::QuitServer, false, "quit stop kill shutdown server daemon all"),
         ];
 

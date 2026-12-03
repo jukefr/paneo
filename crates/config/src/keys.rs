@@ -571,6 +571,7 @@ pub fn parse_action(raw: &str) -> Result<Action, ConfigError> {
         "toggle_lock" | "toggle_passthrough_lock" | "lock" => Action::TogglePassthroughLock,
         "yank_last_output" | "yank_last_command_output" => Action::YankLastCommandOutput,
         "reload_config" => Action::ReloadConfig,
+        "reload_server" | "hot_reload" | "upgrade_server" => Action::ReloadServer,
         "quit_server" => Action::QuitServer,
         "noop" | "none" | "unbind" => Action::Noop,
         other if other.starts_with("tab_") => {

@@ -1,4 +1,6 @@
+use std::fs::File;
 use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -10,10 +12,39 @@ use tracing::{debug, warn};
 
 use crate::ServerEvent;
 
+pub fn set_cloexec(fd: RawFd, cloexec: bool) -> std::io::Result<()> {
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFD);
+        if flags < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let new_flags = if cloexec {
+            flags | libc::FD_CLOEXEC
+        } else {
+            flags & !libc::FD_CLOEXEC
+        };
+        if libc::fcntl(fd, libc::F_SETFD, new_flags) < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+enum PtyInner {
+    Spawned {
+        master: Box<dyn MasterPty + Send>,
+        writer: Box<dyn Write + Send>,
+        child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
+        pid: Option<u32>,
+    },
+    Adopted {
+        file: File,
+        pid: Option<u32>,
+    },
+}
+
 pub struct PtyHandle {
-    master: Box<dyn MasterPty + Send>,
-    writer: Box<dyn Write + Send>,
-    child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
+    inner: PtyInner,
 }
 
 impl PtyHandle {
@@ -54,6 +85,7 @@ impl PtyHandle {
             .slave
             .spawn_command(cmd)
             .with_context(|| format!("failed to spawn shell '{shell}'"))?;
+        let pid = child.process_id();
         drop(pair.slave);
 
         let mut reader = pair
@@ -100,40 +132,157 @@ impl PtyHandle {
             .context("failed to spawn PTY reader thread")?;
 
         Ok(Self {
-            master: pair.master,
-            writer,
-            child: child_arc,
+            inner: PtyInner::Spawned {
+                master: pair.master,
+                writer,
+                child: child_arc,
+                pid,
+            },
         })
     }
 
+    /// Adopt an open PTY master fd inherited across `execv` hot-reload.
+    pub fn adopt(
+        pane_id: PaneId,
+        master_fd: RawFd,
+        pid: Option<u32>,
+        size: Size,
+        event_tx: mpsc::Sender<ServerEvent>,
+    ) -> Result<Self> {
+        // Re-enable FD_CLOEXEC immediately so future child shells do not inherit this master fd.
+        set_cloexec(master_fd, true)
+            .with_context(|| format!("failed to set FD_CLOEXEC on inherited PTY fd {master_fd}"))?;
+
+        let file = unsafe { File::from_raw_fd(master_fd) };
+        let mut reader = file
+            .try_clone()
+            .with_context(|| format!("failed to clone inherited PTY fd {master_fd}"))?;
+
+        std::thread::Builder::new()
+            .name(format!("paneo-pty-{pane_id}"))
+            .spawn(move || {
+                let mut buf = [0u8; 16 * 1024];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if event_tx
+                                .blocking_send(ServerEvent::PtyOutput {
+                                    pane_id,
+                                    bytes: buf[..n].to_vec(),
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            debug!("inherited PTY {pane_id} read ended: {e}");
+                            break;
+                        }
+                    }
+                }
+                if let Some(child_pid) = pid {
+                    unsafe {
+                        let mut status: libc::c_int = 0;
+                        let _ = libc::waitpid(child_pid as libc::pid_t, &mut status, libc::WNOHANG);
+                    }
+                }
+                let _ = event_tx.blocking_send(ServerEvent::PtyExited { pane_id });
+            })
+            .context("failed to spawn reader thread for adopted PTY")?;
+
+        let handle = Self {
+            inner: PtyInner::Adopted { file, pid },
+        };
+        // Trigger SIGWINCH so full-screen TUIs (Neovim, btop, etc.) repaint cleanly.
+        handle.resize(size);
+        Ok(handle)
+    }
+
+    pub fn prepare_for_exec(&self) -> Option<(RawFd, Option<u32>)> {
+        let (fd, pid) = match &self.inner {
+            PtyInner::Spawned { master, pid, .. } => (master.as_raw_fd()?, *pid),
+            PtyInner::Adopted { file, pid } => (file.as_raw_fd(), *pid),
+        };
+        if let Err(e) = set_cloexec(fd, false) {
+            warn!("failed to clear FD_CLOEXEC on PTY fd {fd}: {e}");
+            return None;
+        }
+        Some((fd, pid))
+    }
+
+    pub fn restore_cloexec(&self) {
+        let fd = match &self.inner {
+            PtyInner::Spawned { master, .. } => master.as_raw_fd(),
+            PtyInner::Adopted { file, .. } => Some(file.as_raw_fd()),
+        };
+        if let Some(fd) = fd {
+            let _ = set_cloexec(fd, true);
+        }
+    }
+
     pub fn write_all(&mut self, bytes: &[u8]) {
-        if let Err(e) = self.writer.write_all(bytes) {
+        let res = match &mut self.inner {
+            PtyInner::Spawned { writer, .. } => writer.write_all(bytes).and_then(|_| writer.flush()),
+            PtyInner::Adopted { file, .. } => file.write_all(bytes).and_then(|_| file.flush()),
+        };
+        if let Err(e) = res {
             warn!("PTY write failed: {e}");
-        } else {
-            let _ = self.writer.flush();
         }
     }
 
     pub fn resize(&self, size: Size) {
-        let _ = self.master.resize(PtySize {
-            rows: size.rows.max(1),
-            cols: size.cols.max(2),
-            pixel_width: 0,
-            pixel_height: 0,
-        });
+        let rows = size.rows.max(1);
+        let cols = size.cols.max(2);
+        match &self.inner {
+            PtyInner::Spawned { master, .. } => {
+                let _ = master.resize(PtySize {
+                    rows,
+                    cols,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                });
+            }
+            PtyInner::Adopted { file, .. } => {
+                let ws = libc::winsize {
+                    ws_row: rows,
+                    ws_col: cols,
+                    ws_xpixel: 0,
+                    ws_ypixel: 0,
+                };
+                unsafe {
+                    let _ = libc::ioctl(file.as_raw_fd(), libc::TIOCSWINSZ, &ws);
+                }
+            }
+        }
     }
 
     pub fn kill(self) {
-        let Self {
-            master,
-            writer,
-            child,
-        } = self;
-        drop(writer);
-        drop(master);
-        if let Ok(mut guard) = child.lock() {
-            let _ = guard.kill();
-            let _ = guard.wait();
+        match self.inner {
+            PtyInner::Spawned {
+                master,
+                writer,
+                child,
+                ..
+            } => {
+                drop(writer);
+                drop(master);
+                if let Ok(mut guard) = child.lock() {
+                    let _ = guard.kill();
+                    let _ = guard.wait();
+                }
+            }
+            PtyInner::Adopted { file, pid } => {
+                drop(file);
+                if let Some(child_pid) = pid {
+                    unsafe {
+                        let _ = libc::kill(child_pid as libc::pid_t, libc::SIGKILL);
+                        let mut status: libc::c_int = 0;
+                        let _ = libc::waitpid(child_pid as libc::pid_t, &mut status, 0);
+                    }
+                }
+            }
         }
     }
 }

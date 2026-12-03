@@ -20,6 +20,7 @@ A terminal multiplexer written in Rust with persistent sessions, edge-to-edge sp
 - Keyboard copy and scrollback mode with vi movement, incremental `/` search, visual selection, and OSC 133 last-command output capture.
 - Truecolor, undercurl, OSC 7 working directory tracking (new splits and tabs open in the active pane's directory), Kitty keyboard disambiguation, and DEC 2026 synchronized output to prevent flicker.
 - Live-reloaded TOML configuration at `~/.config/paneo/config.toml` with an adaptive ANSI default theme that follows your terminal palette, plus Catppuccin Mocha, Tokyo Night, Gruvbox Dark, and Rose Pine presets.
+- Zero-downtime hot-upgrades (`paneo upgrade` and `paneo reload-server`): replaces the running daemon and attached clients in place via `execv`, preserving live PTYs, running shells, editors, dev servers, split layouts, and scrollback without killing active sessions.
 - Scriptable CLI (`paneo ctl`) and newline-delimited JSON-RPC over the daemon socket.
 
 ## Requirements
@@ -56,6 +57,8 @@ paneo new -s build -d        # create a detached background session
 paneo ls                     # list sessions (add --json for scripts)
 paneo attach work            # reattach to a session
 paneo kill build             # kill a session and its panes
+paneo reload-server          # hot-reload running daemon without killing sessions
+paneo upgrade                # rebuild/install latest paneo and hot-reload in place
 paneo kill-server            # stop the background daemon
 ```
 
@@ -112,6 +115,17 @@ passthrough_lock = "f12"
 direct_chords = true
 ```
 
+## Upgrading without killing sessions
+
+`paneo` passes open PTY master file descriptors and its listening Unix socket across `execv`, then automatically re-execs attached clients back into their sessions.
+
+```bash
+paneo upgrade                # installs latest paneo (from current checkout or GitHub) and hot-reloads
+paneo upgrade --path ~/Projects/tools/paneo
+```
+
+If you build or install the binary yourself (for example with `cargo install --path . --root ~/.local --force`), run `paneo reload-server` or select "Hot-reload paneo server (keep sessions)" from the `Ctrl+Space` command palette.
+
 ## Scripting and JSON-RPC control
 
 Control running sessions from scripts with `paneo ctl`:
@@ -126,7 +140,7 @@ paneo ctl reload-config
 paneo ctl ping --json
 ```
 
-External tools can also send newline-delimited JSON-RPC requests directly to the daemon Unix socket (default `$XDG_RUNTIME_DIR/paneo/default.sock`, overrideable with `PANEO_SOCKET` or `--socket`). Supported methods: `server.ping`, `server.shutdown`, `session.list`, `session.new`, `session.kill`, `pane.split`, `pane.send_keys`, `tab.new`, `action.run`, and `config.reload`.
+External tools can also send newline-delimited JSON-RPC requests directly to the daemon Unix socket (default `$XDG_RUNTIME_DIR/paneo/default.sock`, overrideable with `PANEO_SOCKET` or `--socket`). Supported methods: `server.ping`, `server.reload`, `server.shutdown`, `session.list`, `session.new`, `session.kill`, `pane.split`, `pane.send_keys`, `tab.new`, `action.run`, and `config.reload`.
 
 ## Workspace layout
 

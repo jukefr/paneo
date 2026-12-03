@@ -63,6 +63,9 @@ pub trait TerminalBackend: Send {
     fn prompt_history_lines(&self) -> &[i64];
     fn line_text(&self, grid_line: i32) -> String;
     fn all_lines_text(&self) -> Vec<String>;
+    /// Export scrollback + visible screen with SGR styling and cursor position
+    /// as an ANSI byte stream that reproduces the terminal state after hot-reload.
+    fn export_ansi_replay(&self) -> Vec<u8>;
 }
 
 #[derive(Clone, Copy)]
@@ -404,6 +407,126 @@ impl TerminalBackend for AlacrittyBackend {
             out.push(self.line_text(l));
         }
         out
+    }
+
+    fn export_ansi_replay(&self) -> Vec<u8> {
+        use std::fmt::Write as _;
+
+        let grid = self.term.grid();
+        let history = grid.history_size();
+        // Cap replayed scrollback to 4000 lines so hot-reload stays instant (<20ms).
+        let replay_history = history.min(4000);
+        let min_line = -(replay_history as i32);
+        let max_line = (self.rows as i32) - 1;
+        let cols = self.cols as usize;
+
+        let mut out = String::with_capacity((replay_history + self.rows as usize) * 48);
+
+        // 1. Replay scrollback lines (text + colors) into history.
+        if replay_history > 0 {
+            for line_idx in min_line..0 {
+                append_styled_line(&mut out, grid, line_idx, cols);
+                out.push_str("\x1b[0m\r\n");
+            }
+            // Push the last scrollback line up into history by writing `rows` blank lines,
+            // then home and paint the exact visible screen.
+            for _ in 0..self.rows {
+                out.push_str("\r\n");
+            }
+        }
+
+        // 2. Clear visible screen and paint each visible row with exact SGR attributes.
+        out.push_str("\x1b[0m\x1b[2J");
+        for line_idx in 0..=max_line {
+            let _ = write!(out, "\x1b[{};1H", line_idx + 1);
+            append_styled_line(&mut out, grid, line_idx, cols);
+            out.push_str("\x1b[0m");
+        }
+
+        // 3. Restore cursor position.
+        let cur = grid.cursor.point;
+        let cur_row = cur.line.0.clamp(0, max_line) + 1;
+        let cur_col = (cur.column.0.min(cols.saturating_sub(1))) + 1;
+        let _ = write!(out, "\x1b[{cur_row};{cur_col}H");
+
+        out.into_bytes()
+    }
+}
+
+fn append_styled_line(
+    out: &mut String,
+    grid: &alacritty_terminal::grid::Grid<alacritty_terminal::term::cell::Cell>,
+    line_idx: i32,
+    cols: usize,
+) {
+    use std::fmt::Write as _;
+
+    // Find last non-default cell so we don't emit trailing empty cells.
+    let mut last_non_empty = 0usize;
+    for c in (0..cols).rev() {
+        let cell = &grid[Point::new(Line(line_idx), Column(c))];
+        let conv = convert_cell(cell);
+        if conv.ch != ' ' || conv.bg != Color::Default || conv.flags != 0 {
+            last_non_empty = c + 1;
+            break;
+        }
+    }
+
+    let mut cur_fg = Color::Default;
+    let mut cur_bg = Color::Default;
+    let mut cur_flags = 0u16;
+
+    for c in 0..last_non_empty {
+        let raw = &grid[Point::new(Line(line_idx), Column(c))];
+        let cell = convert_cell(raw);
+        if (cell.flags & cell_flags::WIDE_CHAR_SPACER) != 0 {
+            continue;
+        }
+        let sflags = cell.flags & !(cell_flags::WIDE_CHAR | cell_flags::WIDE_CHAR_SPACER);
+        if cell.fg != cur_fg || cell.bg != cur_bg || sflags != cur_flags {
+            out.push_str("\x1b[0");
+            if (sflags & cell_flags::BOLD) != 0 {
+                out.push_str(";1");
+            }
+            if (sflags & cell_flags::DIM) != 0 {
+                out.push_str(";2");
+            }
+            if (sflags & cell_flags::ITALIC) != 0 {
+                out.push_str(";3");
+            }
+            if (sflags & cell_flags::UNDERLINE) != 0 {
+                out.push_str(";4");
+            }
+            if (sflags & cell_flags::INVERSE) != 0 {
+                out.push_str(";7");
+            }
+            if (sflags & cell_flags::STRIKETHROUGH) != 0 {
+                out.push_str(";9");
+            }
+            match cell.fg {
+                Color::Default => {}
+                Color::Indexed(i) => {
+                    let _ = write!(out, ";38;5;{i}");
+                }
+                Color::Rgb(r, g, b) => {
+                    let _ = write!(out, ";38;2;{r};{g};{b}");
+                }
+            }
+            match cell.bg {
+                Color::Default => {}
+                Color::Indexed(i) => {
+                    let _ = write!(out, ";48;5;{i}");
+                }
+                Color::Rgb(r, g, b) => {
+                    let _ = write!(out, ";48;2;{r};{g};{b}");
+                }
+            }
+            out.push('m');
+            cur_fg = cell.fg;
+            cur_bg = cell.bg;
+            cur_flags = sflags;
+        }
+        out.push(if cell.ch == '\0' { ' ' } else { cell.ch });
     }
 }
 

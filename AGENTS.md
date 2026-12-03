@@ -41,4 +41,4 @@ When testing against a live daemon, pass `--socket /tmp/paneo-test.sock` (or set
 
 - License is `GPL-3.0-or-later`. Keep `LICENSE`, `Cargo.toml`, and `README.md` in sync.
 - Keep `Cargo.toml` free of unused crate dependencies (`cargo clippy --workspace --all-targets -- -D warnings` must pass cleanly).
-- After modifying `paneo` for the user's installed binary, reinstall with `cargo install --path . --root "$HOME/.local" --force` and remind them to restart a running daemon (`paneo kill-server && paneo`) to pick up server-side changes.
+- After modifying `paneo` for the user's installed binary, reinstall with `cargo install --path . --root "$HOME/.local" --force` and hot-reload the running daemon in place with `paneo reload-server` (or run `paneo upgrade --path .`) so active sessions stay alive.

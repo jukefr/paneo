@@ -1,7 +1,8 @@
 use paneo_protocol::{Direction, PaneId, Rect, SplitAxis};
+use serde::{Deserialize, Serialize};
 
 /// Binary Space Partitioning (BSP) layout tree for tiled panes.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum LayoutNode {
     Leaf(PaneId),
     Split {

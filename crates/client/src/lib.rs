@@ -91,11 +91,19 @@ impl Drop for TerminalGuard {
     }
 }
 
+pub enum AttachOutcome {
+    Detached(Option<String>),
+    Reexec {
+        binary_path: String,
+        session_name: String,
+    },
+}
+
 pub async fn run_attach(
     socket_path: &Path,
     session: Option<String>,
     create_if_missing: bool,
-) -> Result<Option<String>> {
+) -> Result<AttachOutcome> {
     let mut stream = UnixStream::connect(socket_path)
         .await
         .with_context(|| format!("failed to connect to paneo daemon at {}", socket_path.display()))?;
@@ -156,7 +164,7 @@ pub async fn run_attach(
 
     let mut renderer = AnsiRenderer::new();
     let mut stdout = io::stdout();
-    let mut detach_reason: Option<String> = None;
+    let mut outcome = AttachOutcome::Detached(None);
 
     loop {
         tokio::select! {
@@ -170,16 +178,26 @@ pub async fn run_attach(
                         renderer.emit_passthrough(&mut stdout, &ev)?;
                     }
                     Ok(ServerMessage::Detached { reason }) => {
-                        detach_reason = Some(reason);
+                        outcome = AttachOutcome::Detached(Some(reason));
+                        break;
+                    }
+                    Ok(ServerMessage::ServerReloading {
+                        binary_path,
+                        session_name,
+                    }) => {
+                        outcome = AttachOutcome::Reexec {
+                            binary_path,
+                            session_name,
+                        };
                         break;
                     }
                     Ok(ServerMessage::Error { message }) => {
-                        detach_reason = Some(format!("error: {message}"));
+                        outcome = AttachOutcome::Detached(Some(format!("error: {message}")));
                         break;
                     }
                     Ok(_) => {}
                     Err(_) => {
-                        detach_reason = Some("disconnected from daemon".to_string());
+                        outcome = AttachOutcome::Detached(Some("disconnected from daemon".to_string()));
                         break;
                     }
                 }
@@ -199,7 +217,7 @@ pub async fn run_attach(
     drop(term_guard);
     let _ = input_thread.join();
 
-    Ok(detach_reason)
+    Ok(outcome)
 }
 
 pub async fn rpc_call(

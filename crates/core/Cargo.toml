@@ -10,3 +10,4 @@ paneo-config.workspace = true
 paneo-vt.workspace = true
 nucleo-matcher.workspace = true
 unicode-width.workspace = true
+serde.workspace = true

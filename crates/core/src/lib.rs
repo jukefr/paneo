@@ -1,6 +1,7 @@
 pub mod compositor;
 pub mod layout;
 pub mod overlay;
+pub mod snapshot;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -23,6 +24,7 @@ use crate::compositor::{
 };
 use crate::layout::{DividerHit, LayoutNode, centered_float_rect};
 use crate::overlay::{ClientMode, ConfigPanelState, CopyModeState, PaletteState, SwitcherState};
+use crate::snapshot::{PaneSnapshot, PaneoSnapshot, SessionSnapshot, TabSnapshot};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoreEffect {
@@ -52,6 +54,9 @@ pub enum CoreEffect {
     },
     ReloadConfig,
     SaveConfig(Box<ConfigFile>),
+    ReloadServer {
+        binary_path: Option<String>,
+    },
     ShutdownServer,
 }
 
@@ -180,6 +185,124 @@ impl PaneoState {
             sessions: HashMap::new(),
             session_order: Vec::new(),
             panes: HashMap::new(),
+            clients: HashMap::new(),
+            dirty: true,
+        }
+    }
+
+    pub fn client_session_name(&self, client_id: ClientId) -> Option<String> {
+        let sid = self.clients.get(&client_id)?.session_id;
+        self.sessions.get(&sid).map(|s| s.name.clone())
+    }
+
+    pub fn export_snapshot(&self) -> PaneoSnapshot {
+        let sessions = self
+            .session_order
+            .iter()
+            .filter_map(|sid| self.sessions.get(sid))
+            .map(|s| SessionSnapshot {
+                id: s.id,
+                name: s.name.clone(),
+                active_tab: s.active_tab,
+                tabs: s
+                    .tabs
+                    .iter()
+                    .map(|t| TabSnapshot {
+                        id: t.id,
+                        name: t.name.clone(),
+                        layout: t.layout.clone(),
+                        active_pane: t.active_pane,
+                        zoomed_pane: t.zoomed_pane,
+                        floating_pane: t.floating_pane,
+                        floating_visible: t.floating_visible,
+                    })
+                    .collect(),
+            })
+            .collect();
+
+        let panes = self
+            .panes
+            .values()
+            .map(|p| PaneSnapshot {
+                id: p.id,
+                size: p.backend.size(),
+                title: p.title.clone(),
+                cwd: p.cwd.clone(),
+                has_bell: p.has_bell,
+                exited: p.exited,
+                ansi_replay_b64: base64_encode(&p.backend.export_ansi_replay()),
+            })
+            .collect();
+
+        PaneoSnapshot {
+            next_session_id: self.next_session_id,
+            next_tab_id: self.next_tab_id,
+            next_pane_id: self.next_pane_id,
+            next_client_id: self.next_client_id,
+            session_order: self.session_order.clone(),
+            sessions,
+            panes,
+        }
+    }
+
+    pub fn from_snapshot(config: Config, snap: PaneoSnapshot) -> Self {
+        let mut sessions = HashMap::new();
+        for s in snap.sessions {
+            let tabs = s
+                .tabs
+                .into_iter()
+                .map(|t| Tab {
+                    id: t.id,
+                    name: t.name,
+                    layout: t.layout,
+                    active_pane: t.active_pane,
+                    zoomed_pane: t.zoomed_pane,
+                    floating_pane: t.floating_pane,
+                    floating_visible: t.floating_visible,
+                })
+                .collect();
+            sessions.insert(
+                s.id,
+                Session {
+                    id: s.id,
+                    name: s.name,
+                    tabs,
+                    active_tab: s.active_tab,
+                },
+            );
+        }
+
+        let mut panes = HashMap::new();
+        for p in snap.panes {
+            let mut backend = Box::new(AlacrittyBackend::new(
+                p.size,
+                config.general.scrollback_lines,
+            ));
+            if let Some(bytes) = base64_decode(&p.ansi_replay_b64) {
+                let _ = backend.feed(&bytes);
+            }
+            panes.insert(
+                p.id,
+                Pane {
+                    id: p.id,
+                    backend,
+                    title: p.title,
+                    cwd: p.cwd,
+                    has_bell: p.has_bell,
+                    exited: p.exited,
+                },
+            );
+        }
+
+        Self {
+            config,
+            next_session_id: snap.next_session_id,
+            next_tab_id: snap.next_tab_id,
+            next_pane_id: snap.next_pane_id,
+            next_client_id: snap.next_client_id,
+            sessions,
+            session_order: snap.session_order,
+            panes,
             clients: HashMap::new(),
             dirty: true,
         }
@@ -1386,6 +1509,9 @@ impl PaneoState {
             Action::ReloadConfig => {
                 effects.push(CoreEffect::ReloadConfig);
             }
+            Action::ReloadServer => {
+                effects.push(CoreEffect::ReloadServer { binary_path: None });
+            }
             Action::QuitServer => {
                 effects.push(CoreEffect::ShutdownServer);
             }
@@ -1498,6 +1624,7 @@ impl PaneoState {
                 Ok(vec![spawn])
             }
             Action::ReloadConfig => Ok(vec![CoreEffect::ReloadConfig]),
+            Action::ReloadServer => Ok(vec![CoreEffect::ReloadServer { binary_path: None }]),
             Action::QuitServer => Ok(vec![CoreEffect::ShutdownServer]),
             other => Err(format!(
                 "action '{}' requires an attached client",
@@ -2827,6 +2954,30 @@ pub fn base64_encode(input: &[u8]) -> String {
         }
     }
     out
+}
+
+pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    for &b in input.as_bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\r' | b'\n' | b' ' => continue,
+            _ => return None,
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    Some(out)
 }
 
 #[cfg(test)]

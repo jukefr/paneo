@@ -258,6 +258,7 @@ pub enum Action {
     TogglePassthroughLock,
     YankLastCommandOutput,
     ReloadConfig,
+    ReloadServer,
     QuitServer,
     SendKeys(String),
     Noop,
@@ -309,6 +310,7 @@ impl Action {
             Action::TogglePassthroughLock => "Toggle passthrough lock mode",
             Action::YankLastCommandOutput => "Yank last command output (OSC 133)",
             Action::ReloadConfig => "Reload configuration",
+            Action::ReloadServer => "Hot-reload paneo server (keep sessions)",
             Action::QuitServer => "Stop paneo server",
             Action::SendKeys(_) => "Send keys to active pane",
             Action::Noop => "No-op",
@@ -354,6 +356,10 @@ pub enum ServerMessage {
     Passthrough(PassthroughEvent),
     Detached {
         reason: String,
+    },
+    ServerReloading {
+        binary_path: String,
+        session_name: String,
     },
     Toast {
         message: String,

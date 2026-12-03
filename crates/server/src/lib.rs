@@ -1,24 +1,29 @@
 mod pty;
 
 use std::collections::HashMap;
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use paneo_config::{Config, parse_action};
+use paneo_core::snapshot::PaneoSnapshot;
 use paneo_core::{CoreEffect, PaneoState};
 use paneo_protocol::{
     Action, CLIENT_MAGIC, ClientId, ClientMessage, JsonRpcRequest, JsonRpcResponse, PaneId,
     ServerMessage, Size, read_frame, write_frame, write_json_line,
 };
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
 
-use crate::pty::PtyHandle;
+use crate::pty::{PtyHandle, set_cloexec};
 
 pub fn default_socket_path() -> PathBuf {
     if let Ok(custom) = std::env::var("PANEO_SOCKET")
@@ -31,6 +36,26 @@ pub fn default_socket_path() -> PathBuf {
     }
     let user = std::env::var("USER").unwrap_or_else(|_| "user".to_string());
     PathBuf::from(format!("/tmp/paneo-{user}/default.sock"))
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct InheritedPty {
+    pane_id: PaneId,
+    master_fd: RawFd,
+    pid: Option<u32>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct HotReloadPayload {
+    listener_fd: RawFd,
+    ptys: Vec<InheritedPty>,
+    state: PaneoSnapshot,
+}
+
+enum LoopControl {
+    Continue,
+    Shutdown,
+    HotReload { binary_path: Option<String> },
 }
 
 pub(crate) enum ServerEvent {
@@ -63,15 +88,7 @@ pub(crate) enum ServerEvent {
     ConfigChanged,
 }
 
-pub async fn run_server(socket_path: PathBuf) -> Result<()> {
-    prepare_socket_path(&socket_path).await?;
-
-    let listener = UnixListener::bind(&socket_path)
-        .with_context(|| format!("failed to bind Unix socket at {}", socket_path.display()))?;
-    let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
-
-    info!("paneo daemon listening on {}", socket_path.display());
-
+pub async fn run_server(socket_path: PathBuf, restore_path: Option<PathBuf>) -> Result<()> {
     let config = Config::load_default().unwrap_or_else(|e| {
         warn!("failed to load config, falling back to defaults: {e}");
         Config::default()
@@ -79,38 +96,35 @@ pub async fn run_server(socket_path: PathBuf) -> Result<()> {
 
     let (event_tx, mut event_rx) = mpsc::channel::<ServerEvent>(1024);
 
+    let (listener, mut state, mut ptys, restored_banner) = if let Some(rpath) = restore_path {
+        restore_from_hot_reload(&rpath, config, &event_tx)?
+    } else {
+        prepare_socket_path(&socket_path).await?;
+        let listener = UnixListener::bind(&socket_path)
+            .with_context(|| format!("failed to bind Unix socket at {}", socket_path.display()))?;
+        let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
+        info!("paneo daemon listening on {}", socket_path.display());
+        (
+            Arc::new(listener),
+            PaneoState::new(config),
+            HashMap::new(),
+            None,
+        )
+    };
+
     // Watch config directory for live hot-reload.
     let mut watcher = spawn_config_watcher(event_tx.clone());
     let mut last_self_save: Option<Instant> = None;
+    let mut pending_reload_banner: Option<String> = restored_banner;
 
     // Accept loop for both interactive MessagePack clients and JSON-RPC control connections.
-    let accept_tx = event_tx.clone();
-    let accept_handle = tokio::spawn(async move {
-        loop {
-            match listener.accept().await {
-                Ok((stream, _)) => {
-                    let tx = accept_tx.clone();
-                    tokio::spawn(async move {
-                        if let Err(e) = handle_connection(stream, tx).await {
-                            debug!("connection ended: {e}");
-                        }
-                    });
-                }
-                Err(e) => {
-                    warn!("accept error: {e}");
-                    break;
-                }
-            }
-        }
-    });
+    let accept_handle = spawn_accept_loop(Arc::clone(&listener), event_tx.clone());
 
-    let mut state = PaneoState::new(config);
-    let mut ptys: HashMap<PaneId, PtyHandle> = HashMap::new();
     let mut client_senders: HashMap<ClientId, mpsc::Sender<ServerMessage>> = HashMap::new();
     let mut render_interval = tokio::time::interval(Duration::from_millis(16));
     render_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    let mut should_shutdown = false;
+    let mut pending_reload: Option<Option<String>> = None;
 
     loop {
         tokio::select! {
@@ -118,6 +132,7 @@ pub async fn run_server(socket_path: PathBuf) -> Result<()> {
                 let Some(ev) = maybe_ev else {
                     break;
                 };
+                let mut control = LoopControl::Continue;
                 match ev {
                     ServerEvent::ClientAttach {
                         session,
@@ -135,7 +150,10 @@ pub async fn run_server(socket_path: PathBuf) -> Result<()> {
                                     session_id: sid,
                                     session_name: sname,
                                 });
-                                should_shutdown |= apply_effects(
+                                if let Some(banner) = pending_reload_banner.take() {
+                                    state.set_client_toast(cid, banner);
+                                }
+                                control = apply_effects(
                                     effects,
                                     &mut state,
                                     &mut ptys,
@@ -170,7 +188,7 @@ pub async fn run_server(socket_path: PathBuf) -> Result<()> {
                             }
                             ClientMessage::Attach { .. } => Vec::new(),
                         };
-                        should_shutdown |= apply_effects(
+                        control = apply_effects(
                             effects,
                             &mut state,
                             &mut ptys,
@@ -180,7 +198,6 @@ pub async fn run_server(socket_path: PathBuf) -> Result<()> {
                             &mut watcher,
                             &mut last_self_save,
                         );
-                        // Immediate render on interactive client input for minimal perceived latency.
                         if state.take_dirty() {
                             flush_renders(&mut state, &client_senders);
                         }
@@ -191,7 +208,7 @@ pub async fn run_server(socket_path: PathBuf) -> Result<()> {
                     }
                     ServerEvent::PtyOutput { pane_id, bytes } => {
                         let effects = state.feed_pty_output(pane_id, &bytes);
-                        should_shutdown |= apply_effects(
+                        control = apply_effects(
                             effects,
                             &mut state,
                             &mut ptys,
@@ -205,7 +222,7 @@ pub async fn run_server(socket_path: PathBuf) -> Result<()> {
                     ServerEvent::PtyExited { pane_id } => {
                         ptys.remove(&pane_id);
                         let effects = state.handle_pane_exited(pane_id);
-                        should_shutdown |= apply_effects(
+                        control = apply_effects(
                             effects,
                             &mut state,
                             &mut ptys,
@@ -219,7 +236,9 @@ pub async fn run_server(socket_path: PathBuf) -> Result<()> {
                     }
                     ServerEvent::JsonRpc { req, reply } => {
                         let (resp, effects) = handle_json_rpc(&mut state, req);
-                        should_shutdown |= apply_effects(
+                        // Send JSON-RPC reply before any potential hot-reload execv so the CLI receives it.
+                        let _ = reply.send(resp);
+                        control = apply_effects(
                             effects,
                             &mut state,
                             &mut ptys,
@@ -229,13 +248,11 @@ pub async fn run_server(socket_path: PathBuf) -> Result<()> {
                             &mut watcher,
                             &mut last_self_save,
                         );
-                        let _ = reply.send(resp);
                         if state.take_dirty() {
                             flush_renders(&mut state, &client_senders);
                         }
                     }
                     ServerEvent::ConfigChanged => {
-                        // Skip redundant reload toast immediately after saving via the config panel.
                         if last_self_save
                             .is_some_and(|t| t.elapsed() < Duration::from_millis(400))
                         {
@@ -244,7 +261,7 @@ pub async fn run_server(socket_path: PathBuf) -> Result<()> {
                         match Config::load_default() {
                             Ok(new_cfg) => {
                                 let eff = state.update_config(new_cfg);
-                                should_shutdown |= apply_effects(
+                                control = apply_effects(
                                     eff,
                                     &mut state,
                                     &mut ptys,
@@ -266,8 +283,13 @@ pub async fn run_server(socket_path: PathBuf) -> Result<()> {
                     }
                 }
 
-                if should_shutdown {
-                    break;
+                match control {
+                    LoopControl::Continue => {}
+                    LoopControl::Shutdown => break,
+                    LoopControl::HotReload { binary_path } => {
+                        pending_reload = Some(binary_path);
+                        break;
+                    }
                 }
             }
             _ = render_interval.tick() => {
@@ -282,7 +304,26 @@ pub async fn run_server(socket_path: PathBuf) -> Result<()> {
         }
     }
 
-    // Graceful teardown: stop accepting and unlink socket immediately, then tear down PTYs.
+    if let Some(requested_bin) = pending_reload {
+        let target_bin = resolve_reload_binary(requested_bin)?;
+        let target_bin_str = target_bin.to_string_lossy().into_owned();
+        for (&cid, tx) in &client_senders {
+            let session_name = state
+                .client_session_name(cid)
+                .unwrap_or_else(|| "main".to_string());
+            let _ = tx.try_send(ServerMessage::ServerReloading {
+                binary_path: target_bin_str.clone(),
+                session_name,
+            });
+        }
+        // Give outgoing JSON-RPC replies and client ServerReloading frames a moment to flush.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        accept_handle.abort();
+
+        return perform_hot_reload_exec(&listener, &socket_path, &target_bin, &state, &ptys);
+    }
+
+    // Graceful shutdown: stop accepting and unlink socket immediately, then tear down PTYs.
     accept_handle.abort();
     let _ = std::fs::remove_file(&socket_path);
     for (_, tx) in client_senders.drain() {
@@ -297,6 +338,171 @@ pub async fn run_server(socket_path: PathBuf) -> Result<()> {
     Ok(())
 }
 
+fn spawn_accept_loop(
+    listener: Arc<UnixListener>,
+    event_tx: mpsc::Sender<ServerEvent>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            match listener.accept().await {
+                Ok((stream, _)) => {
+                    let tx = event_tx.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = handle_connection(stream, tx).await {
+                            debug!("connection ended: {e}");
+                        }
+                    });
+                }
+                Err(e) => {
+                    warn!("accept error: {e}");
+                    break;
+                }
+            }
+        }
+    })
+}
+
+fn resolve_reload_binary(requested: Option<String>) -> Result<PathBuf> {
+    let path = if let Some(p) = requested.filter(|s| !s.trim().is_empty()) {
+        PathBuf::from(p)
+    } else {
+        let exe = std::env::current_exe().context("failed to resolve current paneo executable")?;
+        // On Linux, replacing a running executable appends " (deleted)" to /proc/self/exe.
+        let s = exe.to_string_lossy();
+        if let Some(stripped) = s.strip_suffix(" (deleted)") {
+            PathBuf::from(stripped)
+        } else {
+            exe
+        }
+    };
+    if !path.is_file() {
+        bail!("reload binary does not exist: {}", path.display());
+    }
+    Ok(path)
+}
+
+fn perform_hot_reload_exec(
+    listener: &Arc<UnixListener>,
+    socket_path: &Path,
+    target_bin: &Path,
+    state: &PaneoState,
+    ptys: &HashMap<PaneId, PtyHandle>,
+) -> Result<()> {
+    // Clear FD_CLOEXEC on listening socket and every live PTY master fd.
+    let listener_fd = listener.as_raw_fd();
+    set_cloexec(listener_fd, false).context("failed to clear FD_CLOEXEC on UnixListener")?;
+
+    let mut inherited_ptys = Vec::with_capacity(ptys.len());
+    for (&pane_id, handle) in ptys {
+        if let Some((master_fd, pid)) = handle.prepare_for_exec() {
+            inherited_ptys.push(InheritedPty {
+                pane_id,
+                master_fd,
+                pid,
+            });
+        }
+    }
+
+    let payload = HotReloadPayload {
+        listener_fd,
+        ptys: inherited_ptys,
+        state: state.export_snapshot(),
+    };
+
+    let state_file = socket_path.with_file_name(format!("hot-reload-{}.json", std::process::id()));
+    let json = serde_json::to_vec(&payload).context("failed to serialize hot-reload snapshot")?;
+    std::fs::write(&state_file, json)
+        .with_context(|| format!("failed to write {}", state_file.display()))?;
+    let _ = std::fs::set_permissions(&state_file, std::fs::Permissions::from_mode(0o600));
+
+    info!(
+        "hot-reloading paneo daemon via {} ({} live PTYs preserved)",
+        target_bin.display(),
+        ptys.len()
+    );
+
+    let err = std::process::Command::new(target_bin)
+        .arg("--socket")
+        .arg(socket_path)
+        .arg("daemon")
+        .arg("--restore")
+        .arg(&state_file)
+        .exec();
+
+    // Only reached if execv failed: clean up temp file and restore FD_CLOEXEC.
+    let _ = std::fs::remove_file(&state_file);
+    let _ = set_cloexec(listener_fd, true);
+    for handle in ptys.values() {
+        handle.restore_cloexec();
+    }
+    Err(anyhow::Error::new(err).context(format!("execv({}) failed", target_bin.display())))
+}
+
+#[allow(clippy::type_complexity)]
+fn restore_from_hot_reload(
+    restore_path: &Path,
+    config: Config,
+    event_tx: &mpsc::Sender<ServerEvent>,
+) -> Result<(
+    Arc<UnixListener>,
+    PaneoState,
+    HashMap<PaneId, PtyHandle>,
+    Option<String>,
+)> {
+    let raw = std::fs::read(restore_path)
+        .with_context(|| format!("failed to read hot-reload snapshot {}", restore_path.display()))?;
+    let _ = std::fs::remove_file(restore_path);
+
+    let payload: HotReloadPayload =
+        serde_json::from_slice(&raw).context("failed to parse hot-reload snapshot")?;
+
+    // Re-enable FD_CLOEXEC on inherited listening socket and adopt into Tokio.
+    set_cloexec(payload.listener_fd, true)
+        .context("failed to restore FD_CLOEXEC on inherited listener")?;
+    let std_listener = unsafe { std::os::unix::net::UnixListener::from_raw_fd(payload.listener_fd) };
+    std_listener
+        .set_nonblocking(true)
+        .context("failed to set nonblocking on inherited listener")?;
+    let listener =
+        UnixListener::from_std(std_listener).context("failed to adopt UnixListener into tokio")?;
+
+    let state = PaneoState::from_snapshot(config, payload.state);
+    let mut ptys = HashMap::new();
+    for entry in payload.ptys {
+        let size = state
+            .panes
+            .get(&entry.pane_id)
+            .map(|p| p.backend.size())
+            .unwrap_or(Size { cols: 80, rows: 24 });
+        match PtyHandle::adopt(
+            entry.pane_id,
+            entry.master_fd,
+            entry.pid,
+            size,
+            event_tx.clone(),
+        ) {
+            Ok(handle) => {
+                ptys.insert(entry.pane_id, handle);
+            }
+            Err(e) => {
+                warn!("failed to adopt inherited PTY {}: {e}", entry.pane_id);
+            }
+        }
+    }
+
+    info!(
+        "paneo daemon hot-reloaded ({} sessions, {} live PTYs restored)",
+        state.sessions.len(),
+        ptys.len()
+    );
+    Ok((
+        Arc::new(listener),
+        state,
+        ptys,
+        Some(format!("paneo hot-reloaded (v{})", env!("CARGO_PKG_VERSION"))),
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_effects(
     effects: Vec<CoreEffect>,
@@ -307,8 +513,8 @@ fn apply_effects(
     event_tx: &mpsc::Sender<ServerEvent>,
     watcher: &mut Option<RecommendedWatcher>,
     last_self_save: &mut Option<Instant>,
-) -> bool {
-    let mut shutdown = false;
+) -> LoopControl {
+    let mut control = LoopControl::Continue;
     for eff in effects {
         match eff {
             CoreEffect::SpawnPane { pane_id, size, cwd } => {
@@ -390,12 +596,15 @@ fn apply_effects(
                     }
                 }
             }
+            CoreEffect::ReloadServer { binary_path } => {
+                control = LoopControl::HotReload { binary_path };
+            }
             CoreEffect::ShutdownServer => {
-                shutdown = true;
+                control = LoopControl::Shutdown;
             }
         }
     }
-    shutdown
+    control
 }
 
 fn flush_renders(
@@ -404,15 +613,10 @@ fn flush_renders(
 ) {
     let client_ids: Vec<ClientId> = client_senders.keys().copied().collect();
     for cid in client_ids {
-        if let Some(frame) = state.render_client(cid) {
-            if !frame.full && frame.dirty_rows.is_empty() {
-                // Still send if cursor moved? RenderFrame always carries cursor;
-                // skip empty no-op frames only if nothing at all changed.
-                // Sending lightweight cursor-only frames is cheap and guarantees cursor accuracy.
-            }
-            if let Some(tx) = client_senders.get(&cid) {
-                let _ = tx.try_send(ServerMessage::Render(frame));
-            }
+        if let Some(frame) = state.render_client(cid)
+            && let Some(tx) = client_senders.get(&cid)
+        {
+            let _ = tx.try_send(ServerMessage::Render(frame));
         }
     }
 }
@@ -426,10 +630,36 @@ fn handle_json_rpc(
         "server.ping" => (
             JsonRpcResponse::ok(
                 id,
-                serde_json::json!({ "ok": true, "version": env!("CARGO_PKG_VERSION") }),
+                serde_json::json!({
+                    "ok": true,
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "pid": std::process::id(),
+                }),
             ),
             Vec::new(),
         ),
+        "server.reload" => {
+            let binary_path = req
+                .params
+                .get("binary_path")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            match resolve_reload_binary(binary_path.clone()) {
+                Ok(resolved) => (
+                    JsonRpcResponse::ok(
+                        id,
+                        serde_json::json!({
+                            "reloading": true,
+                            "binary": resolved.to_string_lossy(),
+                        }),
+                    ),
+                    vec![CoreEffect::ReloadServer {
+                        binary_path: Some(resolved.to_string_lossy().into_owned()),
+                    }],
+                ),
+                Err(e) => (JsonRpcResponse::err(id, -32002, e.to_string()), Vec::new()),
+            }
+        }
         "server.shutdown" => (
             JsonRpcResponse::ok(id, serde_json::json!({ "shutdown": true })),
             vec![CoreEffect::ShutdownServer],
@@ -608,7 +838,12 @@ async fn handle_interactive_client(
     let (out_tx, mut out_rx) = mpsc::channel::<ServerMessage>(64);
     let writer_task = tokio::spawn(async move {
         while let Some(msg) = out_rx.recv().await {
-            let is_terminal = matches!(msg, ServerMessage::Detached { .. } | ServerMessage::Error { .. });
+            let is_terminal = matches!(
+                msg,
+                ServerMessage::Detached { .. }
+                    | ServerMessage::ServerReloading { .. }
+                    | ServerMessage::Error { .. }
+            );
             if write_frame(&mut writer, &msg).await.is_err() || is_terminal {
                 break;
             }
@@ -773,9 +1008,8 @@ mod tests {
         ));
 
         let server_sock = sock.clone();
-        let server_task = tokio::spawn(async move { run_server(server_sock).await });
+        let server_task = tokio::spawn(async move { run_server(server_sock, None).await });
 
-        // Wait until socket is ready.
         let mut connected = None;
         for _ in 0..40 {
             if let Ok(s) = UnixStream::connect(&sock).await {

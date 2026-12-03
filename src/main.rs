@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use paneo_client::{rpc_call, run_attach};
+use paneo_client::{AttachOutcome, rpc_call, run_attach};
 use paneo_config::{Config, default_config_toml};
 use paneo_protocol::SessionSummary;
 use paneo_server::{default_socket_path, run_server};
@@ -15,7 +15,7 @@ use tokio::net::UnixStream;
 #[command(
     name = "paneo",
     version,
-    about = "A modern terminal multiplexer with floating panes, a command palette, and collision-free keybindings."
+    about = "A modern terminal multiplexer with persistent sessions, floating panes, a command palette, and live hot-reloads."
 )]
 struct Cli {
     /// Custom Unix socket path (overrides PANEO_SOCKET and XDG_RUNTIME_DIR).
@@ -55,6 +55,18 @@ enum Commands {
         /// Session name or ID.
         name: String,
     },
+    /// Hot-reload the running daemon binary in place without killing active sessions.
+    ReloadServer {
+        /// Optional explicit path to the new paneo binary (defaults to current binary).
+        #[arg(long)]
+        binary: Option<PathBuf>,
+    },
+    /// Rebuild/install the latest paneo binary and hot-reload the running daemon in place.
+    Upgrade {
+        /// Optional local source checkout path (defaults to current directory if paneo, else GitHub).
+        #[arg(long)]
+        path: Option<PathBuf>,
+    },
     /// Stop the running paneo background daemon.
     KillServer,
     /// Manage paneo configuration (~/.config/paneo/config.toml).
@@ -74,7 +86,11 @@ enum Commands {
         cmd: CtlCmd,
     },
     /// Run the background multiplexer daemon in the foreground.
-    Daemon,
+    Daemon {
+        /// Internal: restore live sessions and inherited PTY fds from a hot-reload snapshot.
+        #[arg(long, hide = true)]
+        restore: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -104,6 +120,11 @@ enum CtlCmd {
     Action { name: String },
     /// Hot-reload ~/.config/paneo/config.toml across attached clients.
     ReloadConfig,
+    /// Hot-reload the running daemon binary without killing active sessions.
+    ReloadServer {
+        #[arg(long)]
+        binary: Option<PathBuf>,
+    },
     /// Check daemon health.
     Ping,
 }
@@ -124,12 +145,10 @@ async fn main() -> Result<()> {
     match cli.command {
         None => {
             ensure_daemon_running(&socket).await?;
-            if let Some(reason) = run_attach(&socket, None, true).await? {
-                eprintln!("[paneo] {reason}");
-            }
+            attach_and_handle_reexec(&socket, None, true).await?;
         }
-        Some(Commands::Daemon) => {
-            run_server(socket).await?;
+        Some(Commands::Daemon { restore }) => {
+            run_server(socket, restore).await?;
         }
         Some(Commands::New { name, detached }) => {
             ensure_daemon_running(&socket).await?;
@@ -145,17 +164,15 @@ async fn main() -> Result<()> {
                 .await?;
                 let created = res["name"].as_str().unwrap_or("main");
                 println!("created detached session '{created}'");
-            } else if let Some(reason) = run_attach(&socket, name, true).await? {
-                eprintln!("[paneo] {reason}");
+            } else {
+                attach_and_handle_reexec(&socket, name, true).await?;
             }
         }
         Some(Commands::Attach { name }) => {
             if UnixStream::connect(&socket).await.is_err() {
                 bail!("no running paneo daemon found (run `paneo` to start a session)");
             }
-            if let Some(reason) = run_attach(&socket, name, false).await? {
-                eprintln!("[paneo] {reason}");
-            }
+            attach_and_handle_reexec(&socket, name, false).await?;
         }
         Some(Commands::Ls { json }) => {
             if UnixStream::connect(&socket).await.is_err() {
@@ -191,6 +208,20 @@ async fn main() -> Result<()> {
         Some(Commands::Kill { name }) => {
             let _ = rpc_call(&socket, "session.kill", serde_json::json!({ "name": name })).await?;
             println!("killed session '{name}'");
+        }
+        Some(Commands::ReloadServer { binary }) => {
+            trigger_hot_reload(&socket, binary).await?;
+        }
+        Some(Commands::Upgrade { path }) => {
+            let installed_bin = run_upgrade_install(path.as_deref())?;
+            if UnixStream::connect(&socket).await.is_ok() {
+                trigger_hot_reload(&socket, Some(installed_bin)).await?;
+            } else {
+                println!(
+                    "upgraded {} (no running daemon to reload)",
+                    installed_bin.display()
+                );
+            }
         }
         Some(Commands::KillServer) => {
             if UnixStream::connect(&socket).await.is_err() {
@@ -243,6 +274,13 @@ async fn main() -> Result<()> {
                     serde_json::json!({ "session": session, "action": name }),
                 ),
                 CtlCmd::ReloadConfig => ("config.reload", serde_json::json!({})),
+                CtlCmd::ReloadServer { binary } => {
+                    let bin = resolve_current_binary(binary)?;
+                    (
+                        "server.reload",
+                        serde_json::json!({ "binary_path": bin.to_string_lossy() }),
+                    )
+                }
                 CtlCmd::Ping => ("server.ping", serde_json::json!({})),
             };
             let res = rpc_call(&socket, method, params).await?;
@@ -257,12 +295,170 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+async fn attach_and_handle_reexec(
+    socket: &Path,
+    session: Option<String>,
+    create_if_missing: bool,
+) -> Result<()> {
+    match run_attach(socket, session, create_if_missing).await? {
+        AttachOutcome::Detached(Some(reason)) => {
+            eprintln!("[paneo] {reason}");
+            Ok(())
+        }
+        AttachOutcome::Detached(None) => Ok(()),
+        AttachOutcome::Reexec {
+            binary_path,
+            session_name,
+        } => {
+            // Wait briefly for the newly exec'd daemon to answer ping, then exec into the updated binary.
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            wait_for_daemon_ping(socket, Duration::from_secs(5)).await?;
+            let err = Command::new(&binary_path)
+                .arg("--socket")
+                .arg(socket)
+                .arg("attach")
+                .arg(&session_name)
+                .exec();
+            Err(anyhow::Error::new(err)
+                .context(format!("failed to re-exec client binary '{binary_path}'")))
+        }
+    }
+}
+
+fn resolve_current_binary(explicit: Option<PathBuf>) -> Result<PathBuf> {
+    let path = if let Some(p) = explicit {
+        p
+    } else {
+        let exe = std::env::current_exe().context("failed to resolve current paneo binary")?;
+        let s = exe.to_string_lossy();
+        if let Some(stripped) = s.strip_suffix(" (deleted)") {
+            PathBuf::from(stripped)
+        } else {
+            exe
+        }
+    };
+    if !path.is_file() {
+        bail!("paneo binary not found at {}", path.display());
+    }
+    Ok(path)
+}
+
+async fn trigger_hot_reload(socket: &Path, explicit_binary: Option<PathBuf>) -> Result<()> {
+    if UnixStream::connect(socket).await.is_err() {
+        bail!("no running paneo daemon found on {}", socket.display());
+    }
+    let bin = resolve_current_binary(explicit_binary)?;
+    let res = rpc_call(
+        socket,
+        "server.reload",
+        serde_json::json!({ "binary_path": bin.to_string_lossy() }),
+    )
+    .await;
+
+    match res {
+        Ok(_) => {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            wait_for_daemon_ping(socket, Duration::from_secs(5)).await?;
+            println!(
+                "paneo server hot-reloaded using {} (active sessions preserved)",
+                bin.display()
+            );
+            Ok(())
+        }
+        Err(e) if e.to_string().contains("unknown method 'server.reload'") => {
+            bail!(
+                "the running paneo daemon predates hot-reload support; restart it once with `paneo kill-server && paneo`, and all future updates will reload live"
+            );
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn run_upgrade_install(explicit_path: Option<&Path>) -> Result<PathBuf> {
+    let current = resolve_current_binary(None)?;
+    // Infer install root from binary location (e.g. ~/.local/bin/paneo -> ~/.local).
+    let install_root = current
+        .parent()
+        .filter(|p| p.file_name().is_some_and(|n| n == "bin"))
+        .and_then(|p| p.parent())
+        .map(Path::to_path_buf);
+
+    let local_source = if let Some(p) = explicit_path {
+        Some(p.to_path_buf())
+    } else {
+        let cwd_toml = Path::new("Cargo.toml");
+        if cwd_toml.is_file()
+            && std::fs::read_to_string(cwd_toml)
+                .is_ok_and(|c| c.contains("name = \"paneo\""))
+        {
+            Some(std::env::current_dir()?)
+        } else {
+            None
+        }
+    };
+
+    let has_cargo = Command::new("cargo")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+
+    let mut cmd = if has_cargo {
+        Command::new("cargo")
+    } else {
+        let mut m = Command::new("mise");
+        m.arg("exec").arg("--").arg("cargo");
+        m
+    };
+
+    cmd.arg("install").arg("--force");
+    if let Some(dir) = &local_source {
+        cmd.arg("--path").arg(dir);
+    } else {
+        cmd.arg("--git").arg("https://github.com/jukefr/paneo.git");
+    }
+    if let Some(root) = &install_root {
+        cmd.arg("--root").arg(root);
+    }
+
+    let status = cmd
+        .status()
+        .context("failed to run cargo install during upgrade")?;
+    if !status.success() {
+        bail!("cargo install failed with status {status}");
+    }
+
+    Ok(if let Some(root) = install_root {
+        root.join("bin").join("paneo")
+    } else {
+        current
+    })
+}
+
+async fn wait_for_daemon_ping(socket: &Path, timeout: Duration) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    while tokio::time::Instant::now() < deadline {
+        if rpc_call(socket, "server.ping", serde_json::json!({}))
+            .await
+            .is_ok()
+        {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    bail!(
+        "timed out waiting for reloaded paneo daemon on {}",
+        socket.display()
+    );
+}
+
 async fn ensure_daemon_running(socket: &Path) -> Result<()> {
     if UnixStream::connect(socket).await.is_ok() {
         return Ok(());
     }
 
-    let exe = std::env::current_exe().context("failed to resolve current paneo binary")?;
+    let exe = resolve_current_binary(None)?;
     let mut cmd = Command::new(exe);
     cmd.arg("--socket")
         .arg(socket)
