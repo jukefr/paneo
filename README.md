@@ -137,7 +137,8 @@ If you started a command or TUI in a plain terminal and forgot to open `paneo` f
 ```bash
 paneo grab                     # list running foreground terminal apps with directory, age, and PID
 paneo grab --all               # include background helper processes and apps inside paneo
-paneo grab 48123               # move PID 48123 into a new session (or split into current session if inside paneo)
+paneo grab 48123               # move PID 48123 into a new session (replaces a fresh single-pane session at full width, or splits an existing workspace)
+paneo grab 48123 --split       # force opening in a split pane even in a single-pane session
 paneo grab 48123 -s work       # add PID 48123 as a split in session "work"
 paneo grab 48123 -s work --tab # open PID 48123 in a new tab of session "work"
 paneo grab 48123 -d            # transfer in the background without attaching

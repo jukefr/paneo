@@ -80,6 +80,20 @@ impl LayoutNode {
         }
     }
 
+    /// Replace `old_pane` leaf in-place with `new_pane` without changing split layout.
+    pub fn replace_pane(&mut self, old_pane: PaneId, new_pane: PaneId) -> bool {
+        match self {
+            Self::Leaf(id) if *id == old_pane => {
+                *id = new_pane;
+                true
+            }
+            Self::Leaf(_) => false,
+            Self::Split { first, second, .. } => {
+                first.replace_pane(old_pane, new_pane) || second.replace_pane(old_pane, new_pane)
+            }
+        }
+    }
+
     /// Replace `target` leaf with a split containing `target` (first) and `new_pane` (second).
     pub fn split_pane(&mut self, target: PaneId, axis: SplitAxis, new_pane: PaneId) -> bool {
         match self {

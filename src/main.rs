@@ -70,10 +70,13 @@ enum Commands {
         /// Always create a new session even when invoked from inside paneo.
         #[arg(long)]
         new_session: bool,
-        /// Open the transferred process in a new tab instead of splitting the active pane.
+        /// Open the transferred process in a new tab instead of replacing/splitting.
         #[arg(long)]
         tab: bool,
-        /// Split downward instead of right when adding to an existing session.
+        /// Force opening in a new split pane even when invoked from a single-pane session.
+        #[arg(long)]
+        split: bool,
+        /// Split downward instead of right when adding as a split pane.
         #[arg(long)]
         down: bool,
         /// Transfer without attaching afterwards.
@@ -268,6 +271,7 @@ async fn main() -> Result<()> {
             session,
             new_session,
             tab,
+            split,
             down,
             detached,
             all,
@@ -279,6 +283,7 @@ async fn main() -> Result<()> {
                 session,
                 new_session,
                 tab,
+                split || down,
                 down,
                 detached,
                 all,
@@ -420,6 +425,7 @@ async fn run_grab(
     session: Option<String>,
     new_session: bool,
     tab: bool,
+    force_split: bool,
     down: bool,
     detached: bool,
     show_all: bool,
@@ -537,6 +543,7 @@ async fn run_grab(
             "session": session,
             "new_session": new_session,
             "new_tab": tab,
+            "split": force_split,
             "axis": if down { "down" } else { "right" },
             "caller_pane_id": caller_pane_id,
             "title": info.comm,

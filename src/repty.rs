@@ -461,10 +461,11 @@ fn collect_epoll_watches(pid: u32, tty_fds: &[i32]) -> Vec<EpollWatch> {
     watches
 }
 
-/// Check whether any other process shares `pgrp` with `target_pid`.
-fn has_other_pgrp_members(target_pid: u32, pgrp: u32) -> bool {
+/// Return all other processes currently sharing process group `pgrp` with `target_pid`.
+fn find_other_pgrp_members(target_pid: u32, pgrp: u32) -> Vec<u32> {
+    let mut peers = Vec::new();
     let Ok(entries) = fs::read_dir("/proc") else {
-        return false;
+        return peers;
     };
     for entry in entries.flatten() {
         let Some(pid) = entry
@@ -479,11 +480,12 @@ fn has_other_pgrp_members(target_pid: u32, pgrp: u32) -> bool {
         }
         if let Ok(info) = inspect_process(pid)
             && info.pgrp == pgrp
+            && info.state != 'Z'
         {
-            return true;
+            peers.push(pid);
         }
     }
-    false
+    peers
 }
 
 /// Find a valid process group ID in `sid` other than `target_pid` so `setpgid(0, other)`
@@ -519,6 +521,44 @@ fn find_alternate_pgid_in_session(target_pid: u32, ppid: u32, sid: u32) -> Optio
     None
 }
 
+/// Move a non-leader child/peer process (e.g. an MCP server or npm helper spawned by `agy`)
+/// out of the target's process group and old terminal session into its own session with
+/// `SIGHUP = SIG_IGN`. This unlocks `setsid()` on the parent process AND ensures closing
+/// the old terminal window does not kill the child helpers either.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn detach_peer_to_own_session(peer_pid: u32) {
+    let Ok(mut peer) = x86_64_impl::AttachedTarget::attach(peer_pid) else {
+        return;
+    };
+    if let Ok(scratch) = peer.mmap_scratch() {
+        ignore_sighup_in_target(&mut peer, scratch);
+    }
+    let _ = peer.remote_syscall(libc::SYS_setsid, 0, 0, 0, 0, 0, 0);
+    let _ = peer.finish_and_detach();
+}
+
+/// Set `SIGHUP` to `SIG_IGN` in `target` via Linux `rt_sigaction(SIGHUP, &act, NULL, 8)`
+/// so closing the old terminal window (and its parent shell's `hangup_all_jobs()`) cannot
+/// kill the grabbed process after it has moved into `paneo`.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn ignore_sighup_in_target(target: &mut x86_64_impl::AttachedTarget, scratch_addr: u64) {
+    // x86_64 Linux `struct kernel_sigaction` is 32 bytes:
+    //   sa_handler (u64) = 1 (SIG_IGN), sa_flags (u64) = 0, sa_restorer (u64) = 0, sa_mask (u64) = 0.
+    let mut sigact = [0u8; 32];
+    sigact[0..8].copy_from_slice(&1u64.to_ne_bytes());
+    if target.write_mem(scratch_addr, &sigact).is_ok() {
+        let _ = target.remote_syscall(
+            libc::SYS_rt_sigaction,
+            libc::SIGHUP as u64,
+            scratch_addr,
+            0,
+            8, // kernel sizeof(sigset_t) on x86_64 is always 8 bytes
+            0,
+            0,
+        );
+    }
+}
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub fn repty_process(pid: u32, slave_path: &str) -> Result<ReptyReport> {
     if !slave_path.starts_with("/dev/pts/") {
@@ -541,6 +581,15 @@ pub fn repty_process(pid: u32, slave_path: &str) -> Result<ReptyReport> {
         );
     }
 
+    // If the target has child/peer processes sharing `pgrp == pid` (e.g. `agy` with MCP helpers),
+    // detach those peers into their own sessions first so `setsid()` succeeds on `pid` and the
+    // peers also survive closing the old terminal window.
+    if info.sid != pid {
+        for peer_pid in find_other_pgrp_members(pid, pid) {
+            detach_peer_to_own_session(peer_pid);
+        }
+    }
+
     let first_tty_fd = tty_fds[0];
     let keep_nonblock = fd_has_nonblock(pid, first_tty_fd);
     let extra_open_flags = if keep_nonblock { libc::O_NONBLOCK } else { 0 };
@@ -549,8 +598,12 @@ pub fn repty_process(pid: u32, slave_path: &str) -> Result<ReptyReport> {
     let was_stopped = info.state == 'T' || info.state == 't';
     let mut target = x86_64_impl::AttachedTarget::attach(pid)?;
 
-    // Allocate a 4 KiB scratch page inside the target for the slave path string + termios + epoll_event.
+    // Allocate a 4 KiB scratch page inside the target for slave path + termios + epoll_event + sigaction.
     let scratch = target.mmap_scratch()?;
+
+    // Protect the grabbed process from `SIGHUP` sent by its old parent shell when the user closes
+    // the old terminal window (`bash` runs `hangup_all_jobs()` -> `kill(-pid, SIGHUP)`).
+    ignore_sighup_in_target(&mut target, scratch + 896);
 
     // Save old TTY termios so full-screen/raw-mode TUIs (vim, htop, python) keep working.
     let termios_addr = scratch + 512;
@@ -575,7 +628,7 @@ pub fn repty_process(pid: u32, slave_path: &str) -> Result<ReptyReport> {
     let mut migrated_ctty = false;
     let mut new_fd: Option<i32> = None;
 
-    if info.sid != pid && !has_other_pgrp_members(pid, pid) {
+    if info.sid != pid && find_other_pgrp_members(pid, pid).is_empty() {
         let can_setsid = if info.pgrp == pid {
             if let Some(alt_pgid) = find_alternate_pgid_in_session(pid, info.ppid, info.sid) {
                 target
@@ -1473,5 +1526,118 @@ mod tests {
         );
 
         let _ = sh.wait();
+    }
+
+    #[test]
+    fn repty_multiprocess_survives_closing_old_interactive_bash_window() {
+        let (mut master_a, slave_a, _path_a) = open_test_pty();
+        let (mut master_b, slave_b, path_b) = open_test_pty();
+
+        // Spawn a real interactive bash (exact replica of a plain Alacritty window).
+        let slave_fd = slave_a.as_raw_fd();
+        let mut cmd = Command::new("/bin/bash");
+        cmd.args(["--norc", "--noprofile", "-i"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::ioctl(slave_fd, libc::TIOCSCTTY, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                for fd in [0, 1, 2] {
+                    if libc::dup2(slave_fd, fd) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+        let mut old_bash = cmd.spawn().expect("spawn interactive bash");
+        drop(slave_a);
+        std::thread::sleep(Duration::from_millis(150));
+
+        // Run a foreground app that spawns a child helper in the SAME pgrp (just like `agy` + MCP)
+        // and prints its terminal size whenever it receives a line on stdin.
+        let py_cmd = concat!(
+            "python3 -u -c '",
+            "import os, subprocess, sys; ",
+            "child = subprocess.Popen([\"sleep\", \"60\"]); ",
+            "print(f\"READY:{os.getpid()}:{child.pid}\", flush=True); ",
+            "line = sys.stdin.readline(); ",
+            "sz = os.get_terminal_size(0); ",
+            "print(f\"ALIVE:{sz.columns}x{sz.lines}:{child.poll()}\", flush=True); ",
+            "child.terminate()'\n"
+        );
+        master_a.write_all(py_cmd.as_bytes()).unwrap();
+        master_a.flush().unwrap();
+
+        let ready = read_master_until(&mut master_a, "READY:", Duration::from_secs(3));
+        let py_pid = wait_for_child_pid(old_bash.id(), "python3");
+        let child_pid = wait_for_child_pid(py_pid, "sleep");
+        assert!(ready.contains("READY:"), "python3 did not become ready: {ready:?}");
+
+        // Confirm child shares py_pid's process group (the exact case that used to break setsid).
+        assert_eq!(inspect_process(py_pid).unwrap().pgrp, py_pid);
+        assert_eq!(inspect_process(child_pid).unwrap().pgrp, py_pid);
+
+        // Transfer py_pid onto paneo's new PTY!
+        let report = repty_process(py_pid, &path_b).expect("repty_process failed");
+        assert!(
+            report.migrated_ctty,
+            "expected full ctty migration even with child process in same pgrp"
+        );
+        drop(slave_b);
+
+        // Simulate closing the old Alacritty window completely: close master_a!
+        drop(master_a);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if let Ok(Some(_)) = old_bash.try_wait() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        // Give any SIGHUP from old_bash time to be delivered if not properly blocked.
+        std::thread::sleep(Duration::from_millis(150));
+
+        // BOTH py_pid and its child helper must still be alive!
+        assert!(
+            inspect_process(py_pid).is_ok_and(|p| p.state != 'Z'),
+            "grabbed process died when old terminal window closed!"
+        );
+        assert!(
+            inspect_process(child_pid).is_ok_and(|p| p.state != 'Z'),
+            "child helper process died when old terminal window closed!"
+        );
+
+        // Resize paneo's PTY to 200x50 and verify the grabbed process sees the full new size!
+        let ws = libc::winsize {
+            ws_row: 50,
+            ws_col: 200,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        unsafe {
+            libc::ioctl(master_b.as_raw_fd(), libc::TIOCSWINSZ, &ws);
+        }
+        master_b.write_all(b"check\n").unwrap();
+        master_b.flush().unwrap();
+
+        let out = read_master_until(&mut master_b, "ALIVE:200x50:None", Duration::from_secs(2));
+        assert!(
+            out.contains("ALIVE:200x50:None"),
+            "expected grabbed process alive with resized 200x50 PTY and live child, got: {out:?}"
+        );
+
+        unsafe {
+            let _ = libc::kill(child_pid as libc::pid_t, libc::SIGKILL);
+            let _ = libc::kill(py_pid as libc::pid_t, libc::SIGKILL);
+        }
+        let _ = old_bash.kill();
+        let _ = old_bash.wait();
     }
 }

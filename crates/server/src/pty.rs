@@ -311,7 +311,7 @@ impl PtyHandle {
                     pixel_height: 0,
                 });
             }
-            PtyInner::Adopted { file, .. } => {
+            PtyInner::Adopted { file, pid } => {
                 let ws = libc::winsize {
                     ws_row: rows,
                     ws_col: cols,
@@ -320,6 +320,17 @@ impl PtyHandle {
                 };
                 unsafe {
                     let _ = libc::ioctl(file.as_raw_fd(), libc::TIOCSWINSZ, &ws);
+                    // Also explicitly notify the adopted process (and its pgrp) with SIGWINCH
+                    // so resizing or closing a neighboring split always triggers a redraw even
+                    // if the process could not acquire TIOCSCTTY.
+                    if let Some(child_pid) = *pid {
+                        let p = child_pid as libc::pid_t;
+                        let _ = libc::kill(p, libc::SIGWINCH);
+                        let pgid = libc::getpgid(p);
+                        if pgid > 0 && pgid != p {
+                            let _ = libc::kill(-pgid, libc::SIGWINCH);
+                        }
+                    }
                 }
             }
         }

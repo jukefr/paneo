@@ -930,6 +930,11 @@ fn handle_json_rpc(
                 .get("new_tab")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let force_split = req
+                .params
+                .get("split")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let axis = match req.params.get("axis").and_then(|v| v.as_str()) {
                 Some("down" | "horizontal") => SplitAxis::Horizontal,
                 _ => SplitAxis::Vertical,
@@ -972,13 +977,19 @@ fn handle_json_rpc(
                         axis,
                     }
                 }
-            } else if let Some(caller_sess) =
-                caller_pane_id.and_then(|pid| state.session_name_for_pane(pid))
+            } else if let Some(caller_pid) = caller_pane_id
+                && let Some(caller_sess) = state.session_name_for_pane(caller_pid)
             {
                 if new_tab {
                     AdoptTarget::NewTabInSession {
                         session: caller_sess,
                         tab_name: title.clone(),
+                    }
+                } else if !force_split && state.is_sole_tiled_pane(caller_pid) {
+                    // Fresh single-pane session/tab: replace the caller pane directly at full width
+                    // instead of leaving an unused empty shell split next to the grabbed process.
+                    AdoptTarget::ReplacePane {
+                        pane_id: caller_pid,
                     }
                 } else {
                     AdoptTarget::SplitSession {
@@ -1069,12 +1080,33 @@ fn handle_json_rpc(
 
             let title = title_override.or_else(|| pending.title.take());
             let cwd = cwd_override.or_else(|| pending.cwd.take());
-            let (sid, session_name, pane_id, pane_size, effects) = state.create_adopted_pane(
+            let (sid, session_name, pane_id, pane_size, mut effects) = state.create_adopted_pane(
                 pending.target.clone(),
                 pending.fallback_viewport,
                 title.clone(),
                 cwd,
             );
+
+            // If we replaced the caller's temporary shell pane, delay reaping its PTY briefly so
+            // `paneo grab` finishes reading its JSON-RPC reply and exits cleanly.
+            let mut deferred_kill = Vec::new();
+            effects.retain(|e| {
+                if let CoreEffect::KillPane { pane_id: old_pid } = e
+                    && let Some(old_pty) = ptys.remove(old_pid)
+                {
+                    deferred_kill.push(old_pty);
+                    return false;
+                }
+                true
+            });
+            if !deferred_kill.is_empty() {
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    for pty in deferred_kill {
+                        pty.kill();
+                    }
+                });
+            }
 
             // Drop keeper_slave now that the target process owns the slave PTY, and adopt master_fd.
             drop(pending);

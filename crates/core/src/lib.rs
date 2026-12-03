@@ -32,6 +32,8 @@ use crate::snapshot::{PaneSnapshot, PaneoSnapshot, SessionSnapshot, TabSnapshot}
 pub enum AdoptTarget {
     /// Create a brand-new session containing only the adopted process pane.
     NewSession { name: Option<String> },
+    /// Replace an existing pane in place (used when `paneo grab` runs in a fresh single-pane tab).
+    ReplacePane { pane_id: PaneId },
     /// Split the active pane in an existing session (creating the session if missing).
     SplitSession { session: String, axis: SplitAxis },
     /// Open a new tab in an existing session (creating the session if missing).
@@ -435,6 +437,15 @@ impl PaneoState {
         })
     }
 
+    /// Returns true if `pane_id` is the sole tiled pane in its tab (e.g. a fresh empty session).
+    pub fn is_sole_tiled_pane(&self, pane_id: PaneId) -> bool {
+        self.sessions.values().any(|s| {
+            s.tabs
+                .iter()
+                .any(|t| t.layout.pane_count() == 1 && t.layout.contains(pane_id))
+        })
+    }
+
     pub fn update_adopted_pane_meta(
         &mut self,
         pane_id: PaneId,
@@ -569,6 +580,66 @@ impl PaneoState {
                 self.session_order.push(session_id);
                 self.dirty = true;
                 (session_id, session_name, pane_id, pty_size, effects)
+            }
+            AdoptTarget::ReplacePane { pane_id: old_pid } => {
+                let owner = self.sessions.values().find_map(|s| {
+                    s.tabs.iter().enumerate().find_map(|(tidx, t)| {
+                        t.layout
+                            .contains(old_pid)
+                            .then(|| (s.id, s.name.clone(), tidx))
+                    })
+                });
+                let Some((session_id, session_name, tab_idx)) = owner else {
+                    return self.create_adopted_pane(
+                        AdoptTarget::NewSession { name: None },
+                        fallback_viewport,
+                        clean_title,
+                        cwd,
+                    );
+                };
+                let viewport = self
+                    .clients
+                    .values()
+                    .find(|c| c.session_id == session_id)
+                    .map(|c| c.size)
+                    .unwrap_or(fallback_viewport);
+                let work = workspace_rect(viewport, self.config.general.status_bar);
+                let pane_id = self.allocate_adopted_pane(
+                    self.tiled_inner_size(work),
+                    clean_title.clone(),
+                    cwd,
+                );
+                if let Some(s) = self.sessions.get_mut(&session_id)
+                    && let Some(t) = s.tabs.get_mut(tab_idx)
+                {
+                    t.layout.replace_pane(old_pid, pane_id);
+                    if t.active_pane == old_pid {
+                        t.active_pane = pane_id;
+                    }
+                    if t.zoomed_pane == Some(old_pid) {
+                        t.zoomed_pane = Some(pane_id);
+                    }
+                    if t.layout.pane_count() == 1
+                        && let Some(ref title) = clean_title
+                    {
+                        t.name = title.clone();
+                    }
+                }
+                self.panes.remove(&old_pid);
+                effects.push(CoreEffect::KillPane { pane_id: old_pid });
+                effects.extend(self.sync_layout_sizes(session_id, tab_idx, viewport));
+                let actual_size = self
+                    .panes
+                    .get(&pane_id)
+                    .map(|p| p.backend.size())
+                    .unwrap_or_else(|| self.tiled_inner_size(work));
+                for c in self.clients.values_mut() {
+                    if c.session_id == session_id {
+                        c.prev_cells.clear();
+                    }
+                }
+                self.dirty = true;
+                (session_id, session_name, pane_id, actual_size, effects)
             }
             AdoptTarget::SplitSession { session, axis } => {
                 let Some(session_id) = self.find_session_by_name(&session) else {
@@ -4280,5 +4351,29 @@ mod tests {
             e,
             CoreEffect::DetachClient { client_id, .. } if *client_id == cid
         )));
+    }
+
+    #[test]
+    fn adopt_replace_pane_replaces_fresh_single_pane_at_full_width() {
+        let mut state = PaneoState::new(Config::default());
+        let size = Size { cols: 120, rows: 31 };
+        let (_cid, sid, _, _) = state
+            .attach_client(Some("fresh".into()), true, size, None)
+            .unwrap();
+        let old_pid = state.sessions[&sid].tabs[0].active_pane;
+        assert!(state.is_sole_tiled_pane(old_pid));
+
+        let (_sid2, sname, new_pid, new_size, eff) = state.create_adopted_pane(
+            AdoptTarget::ReplacePane { pane_id: old_pid },
+            size,
+            Some("agy".into()),
+            Some("/tmp".into()),
+        );
+        assert_eq!(sname, "fresh");
+        assert_eq!(state.sessions[&sid].tabs[0].layout.pane_count(), 1);
+        assert_eq!(state.sessions[&sid].tabs[0].active_pane, new_pid);
+        assert_eq!(new_size, Size { cols: 120, rows: 30 });
+        assert!(!state.panes.contains_key(&old_pid));
+        assert!(eff.iter().any(|e| matches!(e, CoreEffect::KillPane { pane_id } if *pane_id == old_pid)));
     }
 }
