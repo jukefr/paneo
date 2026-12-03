@@ -22,6 +22,7 @@ use paneo_protocol::{
 };
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 
 use crate::input::translate_event;
@@ -165,6 +166,25 @@ pub async fn run_attach(
     let mut renderer = AnsiRenderer::new();
     let mut stdout = io::stdout();
     let mut outcome = AttachOutcome::Detached(None);
+    let mut last_sent_size = Size { cols, rows };
+
+    // Native SIGWINCH listener + lightweight size reconciliation tick so rapid tiling-WM
+    // resize animations (e.g. Hyprland closing a neighboring window) never leave a stale width.
+    let mut sigwinch = signal(SignalKind::window_change()).ok();
+    let mut size_check = tokio::time::interval(Duration::from_millis(120));
+    size_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    // Re-check terminal size right after entering alt screen in case WM finished tiling during attach.
+    if let Ok((cur_cols, cur_rows)) = crossterm::terminal::size() {
+        let cur = Size {
+            cols: cur_cols,
+            rows: cur_rows,
+        };
+        if cur != last_sent_size && cur.cols > 0 && cur.rows > 0 {
+            last_sent_size = cur;
+            let _ = write_frame(&mut writer, &ClientMessage::Resize(cur)).await;
+        }
+    }
 
     loop {
         tokio::select! {
@@ -206,8 +226,41 @@ pub async fn run_attach(
                 let Some(msg) = maybe_input else {
                     break;
                 };
+                if let ClientMessage::Resize(sz) = msg {
+                    if sz == last_sent_size || sz.cols == 0 || sz.rows == 0 {
+                        continue;
+                    }
+                    last_sent_size = sz;
+                }
                 if write_frame(&mut writer, &msg).await.is_err() {
                     break;
+                }
+            }
+            _ = async {
+                match &mut sigwinch {
+                    Some(s) => s.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Ok((cur_cols, cur_rows)) = crossterm::terminal::size() {
+                    let cur = Size { cols: cur_cols, rows: cur_rows };
+                    if cur != last_sent_size && cur.cols > 0 && cur.rows > 0 {
+                        last_sent_size = cur;
+                        if write_frame(&mut writer, &ClientMessage::Resize(cur)).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            _ = size_check.tick() => {
+                if let Ok((cur_cols, cur_rows)) = crossterm::terminal::size() {
+                    let cur = Size { cols: cur_cols, rows: cur_rows };
+                    if cur != last_sent_size && cur.cols > 0 && cur.rows > 0 {
+                        last_sent_size = cur;
+                        if write_frame(&mut writer, &ClientMessage::Resize(cur)).await.is_err() {
+                            break;
+                        }
+                    }
                 }
             }
         }

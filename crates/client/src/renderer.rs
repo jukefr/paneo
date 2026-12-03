@@ -51,9 +51,9 @@ impl AnsiRenderer {
             self.cols = frame.cols;
             self.rows = frame.rows;
             self.prev_cells = vec![Cell::default(); (frame.cols as usize) * (frame.rows as usize)];
-            if size_changed {
-                self.buf.extend_from_slice(b"\x1b[0m\x1b[2J");
-            }
+            // Always clear the outer screen on resize or full redraw (flicker-free inside DEC 2026)
+            // so reflowed or stale characters can never linger on screen.
+            self.buf.extend_from_slice(b"\x1b[0m\x1b[2J");
         }
 
         let mut cur_fg = Color::Default;
@@ -111,12 +111,13 @@ impl AnsiRenderer {
                 self.buf
                     .extend_from_slice(ch.encode_utf8(&mut utf8).as_bytes());
 
-                let advance = if (cell.flags & cell_flags::WIDE_CHAR) != 0 {
-                    2
+                // Re-anchor explicit cursor position after any non-ASCII or wide glyph
+                // so ambiguous-width terminal icons/symbols can never drift subsequent cells.
+                cursor_x = if ch.is_ascii() && (cell.flags & cell_flags::WIDE_CHAR) == 0 {
+                    Some(x + 1)
                 } else {
-                    1
+                    None
                 };
-                cursor_x = Some(x + advance);
             }
         }
 

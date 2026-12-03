@@ -7,6 +7,8 @@ A terminal multiplexer written in Rust with persistent sessions, edge-to-edge sp
 [![License](https://img.shields.io/badge/License-GPL--3.0-blue?style=flat-square)](https://github.com/jukefr/paneo/blob/main/LICENSE)
 [![Ko-fi](https://img.shields.io/badge/Ko--fi-Support-FF5E5B?style=flat-square&logo=ko-fi&logoColor=white)](https://ko-fi.com/cmoswipe)
 
+![paneo demo](./assets/demo.gif)
+
 ## What it does
 
 `paneo` ships as a single binary that runs both the terminal client and an auto-spawned background daemon over a Unix socket. Shells stay alive when you detach or close your terminal window, and reattaching restores every session, tab, and pane.

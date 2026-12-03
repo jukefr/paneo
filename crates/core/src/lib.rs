@@ -501,19 +501,11 @@ impl PaneoState {
             .map(|c| c.id)
             .collect();
         for cid in affected_clients {
-            if let Some(&fallback) = self.session_order.first() {
-                if let Some(c) = self.clients.get_mut(&cid) {
-                    c.session_id = fallback;
-                    c.active_tab = 0;
-                    c.prev_cells.clear();
-                }
-            } else {
-                self.clients.remove(&cid);
-                effects.push(CoreEffect::DetachClient {
-                    client_id: cid,
-                    reason: format!("session '{}' killed", session.name),
-                });
-            }
+            self.clients.remove(&cid);
+            effects.push(CoreEffect::DetachClient {
+                client_id: cid,
+                reason: format!("session '{}' killed", session.name),
+            });
         }
         self.dirty = true;
         Ok(effects)
@@ -2677,19 +2669,11 @@ impl PaneoState {
                 .map(|c| c.id)
                 .collect();
             for cid in affected {
-                if let Some(&fallback) = self.session_order.first() {
-                    if let Some(c) = self.clients.get_mut(&cid) {
-                        c.session_id = fallback;
-                        c.active_tab = 0;
-                        c.prev_cells.clear();
-                    }
-                } else {
-                    self.clients.remove(&cid);
-                    effects.push(CoreEffect::DetachClient {
-                        client_id: cid,
-                        reason: "all panes exited".to_string(),
-                    });
-                }
+                self.clients.remove(&cid);
+                effects.push(CoreEffect::DetachClient {
+                    client_id: cid,
+                    reason: "session exited".to_string(),
+                });
             }
         } else {
             // Re-sync PTY sizes for any attached client viewing this session.
@@ -3276,5 +3260,29 @@ mod tests {
             e,
             CoreEffect::SaveConfig(f) if f.general.pane_frames == PaneFrames::Boxes
         )));
+    }
+
+    #[test]
+    fn exiting_last_pane_detaches_its_client_instead_of_hijacking_other_sessions() {
+        let mut state = PaneoState::new(Config::default());
+        let size = Size { cols: 100, rows: 30 };
+        let (c1, s1, _, _) = state
+            .attach_client(Some("first".into()), true, size, None)
+            .unwrap();
+        let (c2, s2, _, _) = state
+            .attach_client(Some("second".into()), true, size, None)
+            .unwrap();
+        let p2 = state.sessions[&s2].tabs[0].active_pane;
+
+        // Simulate Ctrl+D exiting the last shell of session "second".
+        let eff = state.handle_pane_exited(p2);
+        assert!(eff.iter().any(|e| matches!(
+            e,
+            CoreEffect::DetachClient { client_id, .. } if *client_id == c2
+        )));
+        assert!(!state.clients.contains_key(&c2));
+        // First session & client remain completely untouched.
+        assert!(state.sessions.contains_key(&s1));
+        assert_eq!(state.clients[&c1].session_id, s1);
     }
 }
