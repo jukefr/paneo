@@ -15,6 +15,26 @@ Think of it like browser tabs plus a tiling window manager, built directly insid
 
 ![paneo demo](./assets/paneo-demo-v2.gif)
 
+## Install
+
+Install the latest prebuilt Linux (`x86_64`) release into `~/.local/bin` (also verifies SHA-256 and automatically hot-reloads any running `paneo` sessions):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/jukefr/paneo/main/install.sh | sh
+```
+
+Optional shell autocompletion (subcommands, flags, live session names, `grab` PIDs, and `ctl action` names):
+
+```bash
+paneo completions bash --install   # also supports zsh and fish
+```
+
+Or build from source with Cargo (Rust edition 2024):
+
+```bash
+cargo install --git https://github.com/jukefr/paneo.git --root ~/.local
+```
+
 ## What it does
 
 `paneo` is a single Linux binary that runs a lightweight background service for your terminal sessions. Close your terminal window whenever you want, reopen `paneo` later, and every running command, editor, and layout is still right where you left it.
@@ -34,31 +54,8 @@ Think of it like browser tabs plus a tiling window manager, built directly insid
 ## Requirements
 
 - Linux (Unix domain sockets and PTY support)
-- Rust toolchain (Cargo, edition 2024)
 - Optional for local clipboard sync alongside OSC 52: `wl-copy` (Wayland) or `xclip` / `xsel` (X11)
-
-## Installation
-
-Install into `~/.local/bin`:
-
-```bash
-git clone https://github.com/jukefr/paneo.git
-cd paneo
-cargo install --path . --root ~/.local
-```
-
-Or install into `~/.cargo/bin` with plain `cargo install --path .`, or build locally without installing:
-
-```bash
-cargo build --release
-./target/release/paneo
-```
-
-Install shell autocompletion (subcommands, flags, live session names, `grab` PIDs, and `ctl action` names):
-
-```bash
-paneo completions bash --install   # also supports zsh and fish
-```
+- Only needed if building from source: Rust toolchain (Cargo, edition 2024)
 
 ## Quick start
 
