@@ -167,20 +167,23 @@ async fn main() -> Result<()> {
         }
         Some(Commands::New { name, detached }) => {
             ensure_daemon_running(&socket).await?;
+            let cwd = std::env::current_dir()
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned());
+            let res = rpc_call(
+                &socket,
+                "session.new",
+                serde_json::json!({ "name": name, "cwd": cwd }),
+            )
+            .await?;
+            let created = res["name"]
+                .as_str()
+                .context("daemon did not return created session name")?
+                .to_string();
             if detached {
-                let cwd = std::env::current_dir()
-                    .ok()
-                    .map(|p| p.to_string_lossy().into_owned());
-                let res = rpc_call(
-                    &socket,
-                    "session.new",
-                    serde_json::json!({ "name": name, "cwd": cwd }),
-                )
-                .await?;
-                let created = res["name"].as_str().unwrap_or("main");
                 println!("created detached session '{created}'");
             } else {
-                attach_and_handle_reexec(&socket, name, true).await?;
+                attach_and_handle_reexec(&socket, Some(created), false).await?;
             }
         }
         Some(Commands::Attach { name }) => {

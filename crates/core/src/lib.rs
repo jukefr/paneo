@@ -434,10 +434,18 @@ impl PaneoState {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| {
-                if self.sessions.is_empty() {
-                    "main".to_string()
+                let base = default_session_base_name(cwd.as_deref());
+                if self.find_session_by_name(&base).is_none() {
+                    base
                 } else {
-                    format!("session-{session_id}")
+                    let mut n = 2usize;
+                    loop {
+                        let candidate = format!("{base}-{n}");
+                        if self.find_session_by_name(&candidate).is_none() {
+                            break candidate;
+                        }
+                        n += 1;
+                    }
                 }
             });
 
@@ -2794,6 +2802,25 @@ fn pane_inner_size(outer: Rect) -> Size {
         cols: inner.cols.max(2),
         rows: inner.rows.max(1),
     }
+}
+
+fn default_session_base_name(cwd: Option<&str>) -> String {
+    if let Some(dir) = cwd {
+        let home = std::env::var("HOME").ok();
+        if home.as_deref() == Some(dir) {
+            return "main".to_string();
+        }
+        if let Some(name) = Path::new(dir).file_name().and_then(|s| s.to_str()) {
+            let clean: String = name
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                .collect();
+            if !clean.is_empty() && clean != "." && clean != ".." {
+                return clean;
+            }
+        }
+    }
+    "main".to_string()
 }
 
 fn shorten_path(path: &str) -> String {
