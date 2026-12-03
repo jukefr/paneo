@@ -11,7 +11,7 @@ Split one terminal window into resizable panes, tabs, and movable floating windo
 > [!NOTE]
 > `paneo` is in alpha. Expect bugs and rough edges while things settle down. [Issues](https://github.com/jukefr/paneo/issues) and [pull requests](https://github.com/jukefr/paneo/pulls) are welcome.
 
-![paneo demo](./assets/paneo-demo-v2.gif)
+![paneo demo](./assets/paneo-demo-v3.gif)
 
 ## Install
 
