@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-pub use keys::{KeyBindings, KeyMapEntry, KeyPreset, format_key, normalize_key, parse_action, parse_key};
+pub use keys::{
+    ALL_ACTION_NAMES, KeyBindings, KeyMapEntry, KeyPreset, format_key, normalize_key, parse_action,
+    parse_key,
+};
 pub use theme::{BorderChars, BorderStyle, ResolvedTheme, ThemeConfig};
 
 #[derive(Debug, Error)]

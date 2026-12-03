@@ -4,9 +4,10 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
+use clap_complete::Shell;
 use paneo_client::{AttachOutcome, rpc_call, run_attach};
-use paneo_config::{Config, default_config_toml};
+use paneo_config::{ALL_ACTION_NAMES, Config, default_config_toml};
 use paneo_protocol::SessionSummary;
 use paneo_server::{default_socket_path, run_server};
 use tokio::net::UnixStream;
@@ -84,6 +85,20 @@ enum Commands {
         json: bool,
         #[command(subcommand)]
         cmd: CtlCmd,
+    },
+    /// Generate or install shell autocompletion scripts (bash, zsh, fish, elvish, powershell).
+    Completions {
+        /// Target shell.
+        shell: Shell,
+        /// Install the completion script directly into the user's shell completion directory.
+        #[arg(long)]
+        install: bool,
+    },
+    /// Internal dynamic completion helper for live sessions and action names.
+    #[command(name = "__complete", hide = true)]
+    CompleteHelper {
+        /// What to list: "sessions" or "actions".
+        kind: String,
     },
     /// Run the background multiplexer daemon in the foreground.
     Daemon {
@@ -231,6 +246,33 @@ async fn main() -> Result<()> {
             let _ = rpc_call(&socket, "server.shutdown", serde_json::json!({})).await?;
             println!("paneo daemon stopped");
         }
+        Some(Commands::Completions { shell, install }) => {
+            let script = build_completion_script(shell);
+            if install {
+                let path = install_completion_script(shell, &script)?;
+                println!("installed {shell} completions to {}", path.display());
+            } else {
+                print!("{script}");
+            }
+        }
+        Some(Commands::CompleteHelper { kind }) => match kind.as_str() {
+            "sessions" => {
+                if UnixStream::connect(&socket).await.is_ok()
+                    && let Ok(val) = rpc_call(&socket, "session.list", serde_json::json!({})).await
+                    && let Ok(sessions) = serde_json::from_value::<Vec<SessionSummary>>(val)
+                {
+                    for s in sessions {
+                        println!("{}", s.name);
+                    }
+                }
+            }
+            "actions" => {
+                for name in ALL_ACTION_NAMES {
+                    println!("{name}");
+                }
+            }
+            _ => {}
+        },
         Some(Commands::Config { cmd }) => match cmd {
             ConfigCmd::Path => {
                 if let Some(path) = Config::default_path() {
@@ -490,6 +532,117 @@ async fn ensure_daemon_running(socket: &Path) -> Result<()> {
         "timed out waiting for paneo daemon on {}",
         socket.display()
     );
+}
+
+fn build_completion_script(shell: Shell) -> String {
+    let mut cmd = Cli::command();
+    let mut buf = Vec::new();
+    clap_complete::generate(shell, &mut cmd, "paneo", &mut buf);
+    let mut script = String::from_utf8_lossy(&buf).into_owned();
+
+    match shell {
+        Shell::Bash => {
+            script.push_str(
+                r#"
+# Dynamic session and action completion wrapper for paneo
+_paneo_dynamic() {
+    local cur="${COMP_WORDS[COMP_CWORD]}"
+    local prev=""
+    if (( COMP_CWORD > 0 )); then
+        prev="${COMP_WORDS[COMP_CWORD-1]}"
+    fi
+
+    local sub=""
+    local sock_args=()
+    local i=1
+    while (( i < COMP_CWORD )); do
+        if [[ "${COMP_WORDS[i]}" == "--socket" && $((i + 1)) -lt COMP_CWORD ]]; then
+            sock_args=(--socket "${COMP_WORDS[i+1]}")
+            (( i += 2 ))
+            continue
+        fi
+        if [[ -z "$sub" && "${COMP_WORDS[i]}" != -* ]]; then
+            sub="${COMP_WORDS[i]}"
+        fi
+        (( i += 1 ))
+    done
+
+    if [[ "$cur" != -* ]]; then
+        if [[ "$sub" == "attach" || "$sub" == "a" || "$sub" == "kill" ]]; then
+            if [[ "$prev" == "attach" || "$prev" == "a" || "$prev" == "kill" ]]; then
+                local sessions
+                sessions=$(paneo "${sock_args[@]}" __complete sessions 2>/dev/null)
+                if [[ -n "$sessions" ]]; then
+                    COMPREPLY=( $(compgen -W "$sessions" -- "$cur") )
+                    return 0
+                fi
+            fi
+        elif [[ "$sub" == "ctl" && ( "$prev" == "-s" || "$prev" == "--session" ) ]]; then
+            local sessions
+            sessions=$(paneo "${sock_args[@]}" __complete sessions 2>/dev/null)
+            if [[ -n "$sessions" ]]; then
+                COMPREPLY=( $(compgen -W "$sessions" -- "$cur") )
+                return 0
+            fi
+        elif [[ "$sub" == "ctl" && "$prev" == "action" ]]; then
+            local actions
+            actions=$(paneo __complete actions 2>/dev/null)
+            COMPREPLY=( $(compgen -W "$actions" -- "$cur") )
+            return 0
+        fi
+    fi
+
+    _paneo "$@"
+}
+if [[ "${BASH_VERSINFO[0]}" -eq 4 && "${BASH_VERSINFO[1]}" -ge 4 || "${BASH_VERSINFO[0]}" -gt 4 ]]; then
+    complete -F _paneo_dynamic -o nosort -o bashdefault -o default paneo
+else
+    complete -F _paneo_dynamic -o bashdefault -o default paneo
+fi
+"#,
+            );
+        }
+        Shell::Fish => {
+            script.push_str(
+                r#"
+# Dynamic live session and action completions
+complete -c paneo -n "__fish_seen_subcommand_from attach a kill" -f -a "(paneo __complete sessions 2>/dev/null)"
+complete -c paneo -n "__fish_seen_subcommand_from ctl; and __fish_seen_subcommand_from action" -f -a "(paneo __complete actions 2>/dev/null)"
+"#,
+            );
+        }
+        _ => {}
+    }
+
+    script
+}
+
+fn install_completion_script(shell: Shell, script: &str) -> Result<PathBuf> {
+    let path = match shell {
+        Shell::Bash => dirs::data_local_dir()
+            .context("could not determine XDG data directory")?
+            .join("bash-completion")
+            .join("completions")
+            .join("paneo"),
+        Shell::Fish => dirs::config_dir()
+            .context("could not determine XDG config directory")?
+            .join("fish")
+            .join("completions")
+            .join("paneo.fish"),
+        Shell::Zsh => dirs::data_local_dir()
+            .context("could not determine XDG data directory")?
+            .join("zsh")
+            .join("site-functions")
+            .join("_paneo"),
+        other => bail!(
+            "--install is only supported for bash, zsh, and fish; pipe `paneo completions {other}` into your shell config"
+        ),
+    };
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&path, script)?;
+    Ok(path)
 }
 
 unsafe extern "C" {

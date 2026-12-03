@@ -46,6 +46,12 @@ cargo build --release
 ./target/release/paneo
 ```
 
+Install shell autocompletion (subcommands, flags, live session names, and `ctl action` names):
+
+```bash
+paneo completions bash --install   # also supports zsh and fish
+```
+
 ## Quick start
 
 Running `paneo` with no arguments starts the background daemon if it is not already running and attaches to the default `main` session.

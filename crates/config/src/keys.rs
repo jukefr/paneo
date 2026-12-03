@@ -529,6 +529,38 @@ pub fn format_key(key: &KeyEvent) -> String {
     parts.join("+")
 }
 
+pub const ALL_ACTION_NAMES: &[&str] = &[
+    "split_right",
+    "split_down",
+    "close_pane",
+    "focus_left",
+    "focus_down",
+    "focus_up",
+    "focus_right",
+    "focus_next",
+    "focus_prev",
+    "resize_left",
+    "resize_down",
+    "resize_up",
+    "resize_right",
+    "toggle_zoom",
+    "toggle_float",
+    "new_tab",
+    "close_tab",
+    "next_tab",
+    "prev_tab",
+    "command_palette",
+    "session_switcher",
+    "config_panel",
+    "copy_mode",
+    "toggle_lock",
+    "yank_last_output",
+    "reload_config",
+    "reload_server",
+    "detach",
+    "quit_server",
+];
+
 pub fn parse_action(raw: &str) -> Result<Action, ConfigError> {
     let s = raw.trim().to_ascii_lowercase();
     let act = match s.as_str() {
