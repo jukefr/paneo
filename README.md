@@ -16,7 +16,8 @@ A terminal multiplexer written in Rust with persistent sessions, edge-to-edge sp
 - Command palette as the default interface: press `Ctrl+Space` to see the most used actions right away with a focused search bar to filter every command by name or keyword, plus mouse click and scroll support.
 - Edge-to-edge tiled splits separated by a single shared 1-cell divider with connected junctions and active-pane edge highlighting, plus optional full pane boxes or borderless mode.
 - Per-tab centered floating scratchpad panes for temporary shells or tools.
-- Interactive in-app config panel and session switcher with live preview.
+- Interactive in-app config panel (which also opens automatically as a quick setup wizard on first launch) and session switcher with live preview.
+- Live process transfer (`paneo grab <PID>`): move an already-running process from another terminal into a `paneo` session or split pane without restarting it, migrating its controlling terminal, `termios` mode, and stdio descriptors.
 - Pane-aware mouse support: click to focus panes or switch tabs, drag split borders to resize, scroll wheel for history, and click-and-drag (or double-click a word, triple-click a line) to select text inside a pane without crossing split dividers.
 - Automatic copy on selection release via OSC 52 (for SSH and supporting terminals) and local `wl-copy` / `xclip` / `xsel` sync, with per-line leading and trailing whitespace trimming enabled by default.
 - Keyboard copy and scrollback mode with vi movement, incremental `/` search, visual selection, and OSC 133 last-command output capture.
@@ -64,6 +65,8 @@ paneo new -s work            # create and attach to a named session
 paneo new -s build -d        # create a detached background session
 paneo ls                     # list sessions (add --json for scripts)
 paneo attach work            # reattach to a session
+paneo grab                   # list running terminal processes you can move into paneo
+paneo grab 48123             # transfer a running process into a new session (or current session if inside paneo)
 paneo kill build             # kill a session and its panes
 paneo reload-server          # hot-reload running daemon without killing sessions
 paneo upgrade                # rebuild/install latest paneo and hot-reload in place
@@ -95,7 +98,7 @@ Inside apps that capture mouse events (such as Neovim or `btop`), hold `Shift` w
 
 ## Configuration
 
-Press `Alt+Shift+,` (or `Ctrl+Space` and type `config`) to edit appearance, behavior, and keybinding settings directly inside `paneo` with live preview. Use arrow keys to navigate and change values, `Enter` to edit text fields, `s` to save, `u` to undo, and `Esc` to save and close.
+On first launch (when `~/.config/paneo/config.toml` does not exist yet), `paneo` opens the config panel automatically as a quick setup wizard so you can pick your theme, borders, status bar position, and keybinding preset with live preview. Press `Alt+Shift+,` (or `Ctrl+Space` and type `config`) to reopen it anytime. Use arrow keys to navigate and change values, `Enter` to edit text fields, `s` or `Ctrl+S` to save, `u` to undo, and `Esc` to save and close.
 
 You can also generate a commented starter file at `~/.config/paneo/config.toml`:
 
@@ -107,7 +110,7 @@ Saving `config.toml` reloads themes, borders, pane frames, whitespace trimming, 
 
 ```toml
 [general]
-status_bar = "bottom"          # "bottom", "top", or "hidden"
+status_bar = "top"             # "top", "bottom", or "hidden"
 pane_frames = "dividers"       # "dividers" (edge-to-edge), "boxes", or "none"
 border_style = "rounded"       # "rounded", "sharp", "double", or "minimal"
 trim_copied_whitespace = true  # trim leading and trailing whitespace per line on copy
@@ -121,6 +124,24 @@ leader = "ctrl+space"
 leader_opens_palette = true
 passthrough_lock = "f12"
 direct_chords = true
+```
+
+## Transferring a running process into paneo
+
+If you started a long-running command or TUI in a plain terminal and forgot to open `paneo` first, you can move it directly into a `paneo` session with `paneo grab` (aliases: `adopt`, `take`):
+
+```bash
+paneo grab                     # list running terminal processes with their PIDs
+paneo grab 48123               # move PID 48123 into a new session and attach (or split if run inside paneo)
+paneo grab 48123 -s work       # add PID 48123 as a split in session "work"
+paneo grab 48123 -s work --tab # add PID 48123 in a new tab of session "work"
+paneo grab 48123 -d            # transfer in the background without attaching
+```
+
+`paneo grab` uses Linux `ptrace` syscall injection (on `x86_64`) to migrate the process's controlling terminal (`setsid` + `TIOCSCTTY`), preserve its `termios` settings, redirect terminal file descriptors, and resume it if it was suspended with `Ctrl+Z`. On systems with `kernel.yama.ptrace_scope=1` (the default on most Linux distros), attaching to a non-child process requires `CAP_SYS_PTRACE`: `paneo grab` will prompt to elevate just the short attach step via `sudo` (or pass `--sudo`). To allow passwordless grabs in the future:
+
+```bash
+sudo setcap cap_sys_ptrace=ep ~/.local/bin/paneo
 ```
 
 ## Upgrading without killing sessions
@@ -148,12 +169,13 @@ paneo ctl reload-config
 paneo ctl ping --json
 ```
 
-External tools can also send newline-delimited JSON-RPC requests directly to the daemon Unix socket (default `$XDG_RUNTIME_DIR/paneo/default.sock`, overrideable with `PANEO_SOCKET` or `--socket`). Supported methods: `server.ping`, `server.reload`, `server.shutdown`, `session.list`, `session.new`, `session.kill`, `pane.split`, `pane.send_keys`, `tab.new`, `action.run`, and `config.reload`.
+External tools can also send newline-delimited JSON-RPC requests directly to the daemon Unix socket (default `$XDG_RUNTIME_DIR/paneo/default.sock`, overrideable with `PANEO_SOCKET` or `--socket`). Supported methods: `server.ping`, `server.reload`, `server.shutdown`, `session.list`, `session.new`, `session.kill`, `pane.split`, `pane.send_keys`, `pane.adopt_begin`, `pane.adopt_finish`, `pane.adopt_abort`, `tab.new`, `action.run`, and `config.reload`.
 
 ## Workspace layout
 
 ```text
-src/main.rs           CLI entrypoint and detached daemon auto-spawn
+src/main.rs           CLI entrypoint, completions, and detached daemon auto-spawn
+src/repty.rs          Native Linux ptrace PTY transfer for `paneo grab`
 crates/protocol/      Wire types, MessagePack framing, and JSON-RPC codecs
 crates/config/        TOML config parser, themes, and keybinding resolver
 crates/vt/            TerminalBackend trait on alacritty_terminal + OSC 7/133 scanner

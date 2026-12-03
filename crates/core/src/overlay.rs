@@ -377,6 +377,8 @@ pub struct ConfigPanelState {
     pub selected: usize,
     pub editing_text: Option<String>,
     pub dirty: bool,
+    /// When true, renders and behaves as the welcoming first-launch setup wizard.
+    pub first_launch_wizard: bool,
     /// Optional status feedback `(message, is_error)`.
     pub status: Option<(String, bool)>,
 }
@@ -389,7 +391,15 @@ impl ConfigPanelState {
             selected: 0,
             editing_text: None,
             dirty: false,
+            first_launch_wizard: false,
             status: None,
+        }
+    }
+
+    pub fn new_wizard(current: ConfigFile) -> Self {
+        Self {
+            first_launch_wizard: true,
+            ..Self::new(current)
         }
     }
 
@@ -484,8 +494,8 @@ impl ConfigPanelState {
             }
             ConfigField::StatusBar => {
                 let all = [
-                    StatusBarPosition::Bottom,
                     StatusBarPosition::Top,
+                    StatusBarPosition::Bottom,
                     StatusBarPosition::Hidden,
                 ];
                 let idx = all
@@ -640,6 +650,7 @@ impl ClientMode {
             ClientMode::PassthroughLocked => "LOCKED",
             ClientMode::CommandPalette(_) => "PALETTE",
             ClientMode::SessionSwitcher(_) => "SESSIONS",
+            ClientMode::ConfigPanel(p) if p.first_launch_wizard => "SETUP",
             ClientMode::ConfigPanel(_) => "CONFIG",
             ClientMode::CopyMode(_) => "COPY",
         }

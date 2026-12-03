@@ -77,6 +77,9 @@ pub struct ThemeConfig {
     pub overlay_bg: Option<String>,
     pub overlay_fg: Option<String>,
     pub overlay_select_bg: Option<String>,
+    pub overlay_select_fg: Option<String>,
+    pub overlay_select_accent: Option<String>,
+    pub overlay_select_muted: Option<String>,
     pub selection_bg: Option<String>,
 }
 
@@ -97,6 +100,9 @@ impl Default for ThemeConfig {
             overlay_bg: None,
             overlay_fg: None,
             overlay_select_bg: None,
+            overlay_select_fg: None,
+            overlay_select_accent: None,
+            overlay_select_muted: None,
             selection_bg: None,
         }
     }
@@ -117,6 +123,10 @@ pub struct ResolvedTheme {
     pub overlay_bg: Color,
     pub overlay_fg: Color,
     pub overlay_select_bg: Color,
+    pub overlay_select_fg: Color,
+    pub overlay_select_accent: Color,
+    pub overlay_select_muted: Color,
+    pub overlay_select_ok: Color,
     pub selection_bg: Color,
 }
 
@@ -128,7 +138,7 @@ impl ThemeConfig {
                 border_inactive: Color::Rgb(69, 71, 90),
                 status_bg: Color::Rgb(24, 24, 37),
                 status_fg: Color::Rgb(205, 214, 244),
-                status_muted: Color::Rgb(127, 132, 156),
+                status_muted: Color::Rgb(147, 153, 178),
                 accent: Color::Rgb(137, 180, 250),
                 accent_fg: Color::Rgb(17, 17, 27),
                 mode_leader: Color::Rgb(249, 226, 175),
@@ -137,6 +147,10 @@ impl ThemeConfig {
                 overlay_bg: Color::Rgb(30, 30, 46),
                 overlay_fg: Color::Rgb(205, 214, 244),
                 overlay_select_bg: Color::Rgb(49, 50, 68),
+                overlay_select_fg: Color::Rgb(205, 214, 244),
+                overlay_select_accent: Color::Rgb(137, 180, 250),
+                overlay_select_muted: Color::Rgb(166, 173, 200),
+                overlay_select_ok: Color::Rgb(166, 227, 161),
                 selection_bg: Color::Rgb(69, 71, 90),
             },
             "tokyo-night" | "tokyonight" => ResolvedTheme {
@@ -144,7 +158,7 @@ impl ThemeConfig {
                 border_inactive: Color::Rgb(59, 66, 97),
                 status_bg: Color::Rgb(22, 22, 30),
                 status_fg: Color::Rgb(192, 202, 245),
-                status_muted: Color::Rgb(86, 95, 137),
+                status_muted: Color::Rgb(132, 143, 189),
                 accent: Color::Rgb(122, 162, 247),
                 accent_fg: Color::Rgb(21, 22, 30),
                 mode_leader: Color::Rgb(224, 175, 104),
@@ -153,6 +167,10 @@ impl ThemeConfig {
                 overlay_bg: Color::Rgb(26, 27, 38),
                 overlay_fg: Color::Rgb(192, 202, 245),
                 overlay_select_bg: Color::Rgb(41, 46, 66),
+                overlay_select_fg: Color::Rgb(210, 219, 255),
+                overlay_select_accent: Color::Rgb(122, 162, 247),
+                overlay_select_muted: Color::Rgb(154, 165, 206),
+                overlay_select_ok: Color::Rgb(158, 206, 106),
                 selection_bg: Color::Rgb(51, 70, 124),
             },
             "gruvbox-dark" | "gruvbox" => ResolvedTheme {
@@ -160,7 +178,7 @@ impl ThemeConfig {
                 border_inactive: Color::Rgb(80, 73, 69),
                 status_bg: Color::Rgb(29, 32, 33),
                 status_fg: Color::Rgb(235, 219, 178),
-                status_muted: Color::Rgb(146, 131, 116),
+                status_muted: Color::Rgb(168, 153, 132),
                 accent: Color::Rgb(250, 189, 47),
                 accent_fg: Color::Rgb(40, 40, 40),
                 mode_leader: Color::Rgb(254, 128, 25),
@@ -169,6 +187,10 @@ impl ThemeConfig {
                 overlay_bg: Color::Rgb(40, 40, 40),
                 overlay_fg: Color::Rgb(235, 219, 178),
                 overlay_select_bg: Color::Rgb(60, 56, 54),
+                overlay_select_fg: Color::Rgb(251, 241, 199),
+                overlay_select_accent: Color::Rgb(250, 189, 47),
+                overlay_select_muted: Color::Rgb(189, 174, 147),
+                overlay_select_ok: Color::Rgb(184, 187, 38),
                 selection_bg: Color::Rgb(80, 73, 69),
             },
             "rose-pine" | "rosepine" => ResolvedTheme {
@@ -176,7 +198,7 @@ impl ThemeConfig {
                 border_inactive: Color::Rgb(64, 61, 82),
                 status_bg: Color::Rgb(25, 23, 36),
                 status_fg: Color::Rgb(224, 222, 244),
-                status_muted: Color::Rgb(110, 106, 134),
+                status_muted: Color::Rgb(144, 140, 170),
                 accent: Color::Rgb(196, 167, 231),
                 accent_fg: Color::Rgb(25, 23, 36),
                 mode_leader: Color::Rgb(246, 193, 119),
@@ -184,10 +206,16 @@ impl ThemeConfig {
                 mode_locked: Color::Rgb(235, 111, 146),
                 overlay_bg: Color::Rgb(31, 29, 46),
                 overlay_fg: Color::Rgb(224, 222, 244),
-                overlay_select_bg: Color::Rgb(38, 35, 58),
+                overlay_select_bg: Color::Rgb(57, 53, 82),
+                overlay_select_fg: Color::Rgb(224, 222, 244),
+                overlay_select_accent: Color::Rgb(196, 167, 231),
+                overlay_select_muted: Color::Rgb(176, 172, 204),
+                overlay_select_ok: Color::Rgb(156, 207, 216),
                 selection_bg: Color::Rgb(64, 61, 82),
             },
-            // Default "adaptive": inherits the user's terminal / Omarchy ANSI palette.
+            // Default "adaptive": inherits the user's terminal / Omarchy ANSI palette
+            // while keeping selected rows high-contrast (dark text on accent bar, never
+            // bright-black-on-bright-black or blue-on-bright-black).
             _ => ResolvedTheme {
                 border_active: Color::Indexed(4),
                 border_inactive: Color::Indexed(8),
@@ -199,9 +227,13 @@ impl ThemeConfig {
                 mode_leader: Color::Indexed(3),
                 mode_copy: Color::Indexed(2),
                 mode_locked: Color::Indexed(1),
-                overlay_bg: Color::Indexed(0),
-                overlay_fg: Color::Indexed(7),
-                overlay_select_bg: Color::Indexed(8),
+                overlay_bg: Color::Default,
+                overlay_fg: Color::Default,
+                overlay_select_bg: Color::Indexed(4),
+                overlay_select_fg: Color::Indexed(0),
+                overlay_select_accent: Color::Indexed(0),
+                overlay_select_muted: Color::Indexed(0),
+                overlay_select_ok: Color::Indexed(0),
                 selection_bg: Color::Default,
             },
         };
@@ -227,6 +259,9 @@ impl ThemeConfig {
         apply(&mut base.overlay_bg, &self.overlay_bg);
         apply(&mut base.overlay_fg, &self.overlay_fg);
         apply(&mut base.overlay_select_bg, &self.overlay_select_bg);
+        apply(&mut base.overlay_select_fg, &self.overlay_select_fg);
+        apply(&mut base.overlay_select_accent, &self.overlay_select_accent);
+        apply(&mut base.overlay_select_muted, &self.overlay_select_muted);
         apply(&mut base.selection_bg, &self.selection_bg);
 
         base

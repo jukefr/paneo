@@ -69,3 +69,4 @@ anyhow.workspace = true
 serde_json.workspace = true
 tracing-subscriber.workspace = true
 dirs.workspace = true
+libc.workspace = true

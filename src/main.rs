@@ -1,3 +1,6 @@
+mod repty;
+
+use std::io::{IsTerminal, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -55,6 +58,36 @@ enum Commands {
     Kill {
         /// Session name or ID.
         name: String,
+    },
+    /// Transfer an already-running process from another terminal into a paneo session.
+    #[command(visible_alias = "adopt", visible_alias = "take")]
+    Grab {
+        /// PID of the running process to transfer (omit to list running terminal processes).
+        pid: Option<u32>,
+        /// Target session name (creates it if missing, or names the new session).
+        #[arg(short = 's', long)]
+        session: Option<String>,
+        /// Always create a new session even when invoked from inside paneo.
+        #[arg(long)]
+        new_session: bool,
+        /// Open the transferred process in a new tab instead of splitting the active pane.
+        #[arg(long)]
+        tab: bool,
+        /// Split downward instead of right when adding to an existing session.
+        #[arg(long)]
+        down: bool,
+        /// Transfer without attaching afterwards.
+        #[arg(short = 'd', long)]
+        detached: bool,
+        /// Automatically elevate ptrace attach via sudo if kernel.yama.ptrace_scope blocks it.
+        #[arg(long)]
+        sudo: bool,
+    },
+    /// Internal helper to perform the ptrace PTY transfer (may be invoked via sudo).
+    #[command(name = "__repty", hide = true)]
+    InternalRepty {
+        pid: u32,
+        slave_path: String,
     },
     /// Hot-reload the running daemon binary in place without killing active sessions.
     ReloadServer {
@@ -227,6 +260,26 @@ async fn main() -> Result<()> {
             let _ = rpc_call(&socket, "session.kill", serde_json::json!({ "name": name })).await?;
             println!("killed session '{name}'");
         }
+        Some(Commands::Grab {
+            pid,
+            session,
+            new_session,
+            tab,
+            down,
+            detached,
+            sudo,
+        }) => {
+            run_grab(&socket, pid, session, new_session, tab, down, detached, sudo).await?;
+        }
+        Some(Commands::InternalRepty { pid, slave_path }) => {
+            let report = repty::repty_process(pid, &slave_path)?;
+            if !report.migrated_ctty {
+                eprintln!(
+                    "[paneo] note: redirected terminal fds {:?} (controlling terminal kept by existing session)",
+                    report.redirected_fds
+                );
+            }
+        }
         Some(Commands::ReloadServer { binary }) => {
             trigger_hot_reload(&socket, binary).await?;
         }
@@ -272,6 +325,13 @@ async fn main() -> Result<()> {
             "actions" => {
                 for name in ALL_ACTION_NAMES {
                     println!("{name}");
+                }
+            }
+            "pids" => {
+                for proc_info in repty::list_grabbable_processes() {
+                    if !proc_info.in_paneo {
+                        println!("{}", proc_info.pid);
+                    }
                 }
             }
             _ => {}
@@ -338,6 +398,202 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_grab(
+    socket: &Path,
+    pid: Option<u32>,
+    session: Option<String>,
+    new_session: bool,
+    tab: bool,
+    down: bool,
+    detached: bool,
+    force_sudo: bool,
+) -> Result<()> {
+    let Some(target_pid) = pid else {
+        let procs = repty::list_grabbable_processes();
+        if procs.is_empty() {
+            println!("no running terminal processes found to grab");
+            return Ok(());
+        }
+        println!(
+            "{:<8} {:<12} {:<6} {:<8} COMMAND",
+            "PID", "TTY", "STATE", "WHERE"
+        );
+        for p in procs {
+            let tty = p.tty_path.as_deref().unwrap_or("-");
+            let loc = if p.in_paneo { "paneo" } else { "outside" };
+            let single_line: String = p
+                .cmdline
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let cmd = if single_line.chars().count() > 64 {
+                let prefix: String = single_line.chars().take(63).collect();
+                format!("{prefix}…")
+            } else {
+                single_line
+            };
+            println!(
+                "{:<8} {:<12} {:<6} {:<8} {}",
+                p.pid, tty, p.state, loc, cmd
+            );
+        }
+        println!("\nRun `paneo grab <PID>` to transfer a running process into paneo.");
+        return Ok(());
+    };
+
+    let info = repty::inspect_process(target_pid)?;
+    if info.state == 'Z' {
+        bail!(
+            "process {target_pid} ({}) is a zombie and has already exited",
+            info.comm
+        );
+    }
+
+    let mut use_sudo = false;
+    if !repty::can_ptrace_directly(target_pid) {
+        let scope = repty::yama_ptrace_scope();
+        let exe = resolve_current_binary(None).unwrap_or_else(|_| PathBuf::from("paneo"));
+        if force_sudo {
+            use_sudo = true;
+        } else if std::io::stdin().is_terminal() {
+            eprintln!(
+                "[paneo] Linux kernel.yama.ptrace_scope={scope} blocks attaching to non-child process {target_pid} ({}).",
+                info.comm
+            );
+            eprintln!(
+                "        Tip: for passwordless grabs in the future, run:\n        sudo setcap cap_sys_ptrace=ep {}",
+                exe.display()
+            );
+            eprint!("Retry privileged attach with sudo? [Y/n] ");
+            let _ = std::io::stderr().flush();
+            let mut answer = String::new();
+            std::io::stdin().read_line(&mut answer)?;
+            let trimmed = answer.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes") {
+                use_sudo = true;
+            } else {
+                bail!("aborted process transfer");
+            }
+        } else {
+            bail!(
+                "kernel.yama.ptrace_scope={scope} blocks attaching to PID {target_pid} ({}); pass --sudo or grant cap_sys_ptrace=ep to {}",
+                info.comm,
+                exe.display()
+            );
+        }
+    }
+
+    ensure_daemon_running(socket).await?;
+
+    let (cols, rows) = current_tty_size().unwrap_or((120, 40));
+    let caller_pane_id = std::env::var("PANEO_PANE")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok());
+    let inside_paneo = std::env::var_os("PANEO").is_some();
+
+    let begin = rpc_call(
+        socket,
+        "pane.adopt_begin",
+        serde_json::json!({
+            "session": session,
+            "new_session": new_session,
+            "new_tab": tab,
+            "axis": if down { "down" } else { "right" },
+            "caller_pane_id": caller_pane_id,
+            "title": info.comm,
+            "cwd": info.cwd,
+            "cols": cols,
+            "rows": rows,
+        }),
+    )
+    .await?;
+
+    let target_session = begin["session"]
+        .as_str()
+        .context("daemon did not return session name")?
+        .to_string();
+    let pane_id = begin["pane_id"]
+        .as_u64()
+        .context("daemon did not return pane_id")?;
+    let slave_path = begin["slave_path"]
+        .as_str()
+        .context("daemon did not return slave_path")?
+        .to_string();
+
+    let transfer_res: Result<()> = if use_sudo {
+        let exe = resolve_current_binary(None)?;
+        let status = Command::new("sudo")
+            .arg(&exe)
+            .arg("__repty")
+            .arg(target_pid.to_string())
+            .arg(&slave_path)
+            .status()
+            .context("failed to invoke sudo for ptrace PTY transfer")?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(anyhow::anyhow!(
+                "privileged PTY transfer failed with status {status}"
+            ))
+        }
+    } else {
+        repty::repty_process(target_pid, &slave_path).map(|report| {
+            if !report.migrated_ctty {
+                eprintln!(
+                    "[paneo] note: redirected terminal fds {:?} (controlling terminal kept by existing session)",
+                    report.redirected_fds
+                );
+            }
+        })
+    };
+
+    if let Err(err) = transfer_res {
+        let _ = rpc_call(
+            socket,
+            "pane.adopt_abort",
+            serde_json::json!({ "pane_id": pane_id }),
+        )
+        .await;
+        return Err(err);
+    }
+
+    rpc_call(
+        socket,
+        "pane.adopt_finish",
+        serde_json::json!({
+            "pane_id": pane_id,
+            "pid": target_pid,
+            "title": info.comm,
+            "cwd": info.cwd,
+        }),
+    )
+    .await?;
+
+    if detached || inside_paneo {
+        println!(
+            "transferred PID {target_pid} ({}) into session '{target_session}' (pane {pane_id})",
+            info.comm
+        );
+        if inside_paneo && (new_session || session.is_some()) {
+            println!("hint: switch to it via Ctrl+Space -> Switch session, or `paneo attach {target_session}`");
+        }
+        return Ok(());
+    }
+
+    attach_and_handle_reexec(socket, Some(target_session), false).await
+}
+
+fn current_tty_size() -> Option<(u16, u16)> {
+    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) };
+    if rc == 0 && ws.ws_col > 0 && ws.ws_row > 0 {
+        Some((ws.ws_col, ws.ws_row))
+    } else {
+        None
+    }
 }
 
 async fn attach_and_handle_reexec(
@@ -580,12 +836,21 @@ _paneo_dynamic() {
                     return 0
                 fi
             fi
-        elif [[ "$sub" == "ctl" && ( "$prev" == "-s" || "$prev" == "--session" ) ]]; then
+        elif [[ ( "$sub" == "ctl" || "$sub" == "grab" || "$sub" == "adopt" || "$sub" == "take" ) && ( "$prev" == "-s" || "$prev" == "--session" ) ]]; then
             local sessions
             sessions=$(paneo "${sock_args[@]}" __complete sessions 2>/dev/null)
             if [[ -n "$sessions" ]]; then
                 COMPREPLY=( $(compgen -W "$sessions" -- "$cur") )
                 return 0
+            fi
+        elif [[ "$sub" == "grab" || "$sub" == "adopt" || "$sub" == "take" ]]; then
+            if [[ "$prev" == "grab" || "$prev" == "adopt" || "$prev" == "take" ]]; then
+                local pids
+                pids=$(paneo __complete pids 2>/dev/null)
+                if [[ -n "$pids" ]]; then
+                    COMPREPLY=( $(compgen -W "$pids" -- "$cur") )
+                    return 0
+                fi
             fi
         elif [[ "$sub" == "ctl" && "$prev" == "action" ]]; then
             local actions
@@ -610,6 +875,7 @@ fi
                 r#"
 # Dynamic live session and action completions
 complete -c paneo -n "__fish_seen_subcommand_from attach a kill" -f -a "(paneo __complete sessions 2>/dev/null)"
+complete -c paneo -n "__fish_seen_subcommand_from grab adopt take" -f -a "(paneo __complete pids 2>/dev/null)"
 complete -c paneo -n "__fish_seen_subcommand_from ctl; and __fish_seen_subcommand_from action" -f -a "(paneo __complete actions 2>/dev/null)"
 "#,
             );

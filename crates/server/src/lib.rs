@@ -1,6 +1,7 @@
 mod pty;
 
 use std::collections::HashMap;
+use std::fs::File;
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
@@ -12,10 +13,10 @@ use anyhow::{Context, Result, bail};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use paneo_config::{Config, parse_action};
 use paneo_core::snapshot::PaneoSnapshot;
-use paneo_core::{CoreEffect, PaneoState};
+use paneo_core::{AdoptTarget, CoreEffect, PaneoState};
 use paneo_protocol::{
     Action, CLIENT_MAGIC, ClientId, ClientMessage, JsonRpcRequest, JsonRpcResponse, PaneId,
-    ServerMessage, Size, read_frame, write_frame, write_json_line,
+    ServerMessage, Size, SplitAxis, read_frame, write_frame, write_json_line,
 };
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
@@ -96,6 +97,8 @@ pub async fn run_server(socket_path: PathBuf, restore_path: Option<PathBuf>) -> 
 
     let (event_tx, mut event_rx) = mpsc::channel::<ServerEvent>(1024);
 
+    let is_restore = restore_path.is_some();
+    let force_wizard = std::env::var_os("PANEO_WIZARD").is_some();
     let (listener, mut state, mut ptys, restored_banner) = if let Some(rpath) = restore_path {
         restore_from_hot_reload(&rpath, config, &event_tx)?
     } else {
@@ -112,6 +115,10 @@ pub async fn run_server(socket_path: PathBuf, restore_path: Option<PathBuf>) -> 
         )
     };
 
+    // Open the interactive setup wizard on first launch (when no config.toml exists yet).
+    let mut first_launch_wizard_pending =
+        !is_restore && (state.config.source_path.is_none() || force_wizard);
+
     // Watch config directory for live hot-reload.
     let mut watcher = spawn_config_watcher(event_tx.clone());
     let mut last_self_save: Option<Instant> = None;
@@ -121,6 +128,7 @@ pub async fn run_server(socket_path: PathBuf, restore_path: Option<PathBuf>) -> 
     let accept_handle = spawn_accept_loop(Arc::clone(&listener), event_tx.clone());
 
     let mut client_senders: HashMap<ClientId, mpsc::Sender<ServerMessage>> = HashMap::new();
+    let mut pending_adoptions: HashMap<PaneId, (File, Instant)> = HashMap::new();
     let mut render_interval = tokio::time::interval(Duration::from_millis(16));
     render_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -152,6 +160,14 @@ pub async fn run_server(socket_path: PathBuf, restore_path: Option<PathBuf>) -> 
                                 });
                                 if let Some(banner) = pending_reload_banner.take() {
                                     state.set_client_toast(cid, banner);
+                                }
+                                if first_launch_wizard_pending {
+                                    first_launch_wizard_pending = false;
+                                    let config_missing = state.config.source_path.is_none()
+                                        && Config::default_path().is_none_or(|p| !p.exists());
+                                    if force_wizard || config_missing {
+                                        state.open_config_wizard(cid);
+                                    }
                                 }
                                 control = apply_effects(
                                     effects,
@@ -220,6 +236,7 @@ pub async fn run_server(socket_path: PathBuf, restore_path: Option<PathBuf>) -> 
                         );
                     }
                     ServerEvent::PtyExited { pane_id } => {
+                        pending_adoptions.remove(&pane_id);
                         ptys.remove(&pane_id);
                         let effects = state.handle_pane_exited(pane_id);
                         control = apply_effects(
@@ -235,7 +252,13 @@ pub async fn run_server(socket_path: PathBuf, restore_path: Option<PathBuf>) -> 
                         flush_renders(&mut state, &client_senders);
                     }
                     ServerEvent::JsonRpc { req, reply } => {
-                        let (resp, effects) = handle_json_rpc(&mut state, req);
+                        let (resp, effects) = handle_json_rpc(
+                            &mut state,
+                            &mut ptys,
+                            &mut pending_adoptions,
+                            &event_tx,
+                            req,
+                        );
                         // Send JSON-RPC reply before any potential hot-reload execv so the CLI receives it.
                         let _ = reply.send(resp);
                         control = apply_effects(
@@ -293,6 +316,29 @@ pub async fn run_server(socket_path: PathBuf, restore_path: Option<PathBuf>) -> 
                 }
             }
             _ = render_interval.tick() => {
+                // Reap stale pending adoptions (e.g. if `paneo grab` was killed mid-prompt).
+                let stale: Vec<PaneId> = pending_adoptions
+                    .iter()
+                    .filter(|(_, (_, created))| created.elapsed() > Duration::from_secs(120))
+                    .map(|(&pid, _)| pid)
+                    .collect();
+                for pid in stale {
+                    pending_adoptions.remove(&pid);
+                    if let Some(pty) = ptys.remove(&pid) {
+                        pty.kill();
+                    }
+                    let eff = state.close_pane_by_id(pid);
+                    let _ = apply_effects(
+                        eff,
+                        &mut state,
+                        &mut ptys,
+                        &mut client_senders,
+                        &socket_path,
+                        &event_tx,
+                        &mut watcher,
+                        &mut last_self_save,
+                    );
+                }
                 if state.take_dirty() {
                     flush_renders(&mut state, &client_senders);
                 }
@@ -623,6 +669,9 @@ fn flush_renders(
 
 fn handle_json_rpc(
     state: &mut PaneoState,
+    ptys: &mut HashMap<PaneId, PtyHandle>,
+    pending_adoptions: &mut HashMap<PaneId, (File, Instant)>,
+    event_tx: &mpsc::Sender<ServerEvent>,
     req: JsonRpcRequest,
 ) -> (JsonRpcResponse, Vec<CoreEffect>) {
     let id = req.id.clone();
@@ -778,6 +827,177 @@ fn handle_json_rpc(
                 Ok(eff) => (JsonRpcResponse::ok(id, serde_json::json!({ "ok": true })), eff),
                 Err(msg) => (JsonRpcResponse::err(id, -32000, msg), Vec::new()),
             }
+        }
+        "pane.adopt_begin" => {
+            let session_param = req
+                .params
+                .get("session")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let new_session = req
+                .params
+                .get("new_session")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let new_tab = req
+                .params
+                .get("new_tab")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let axis = match req.params.get("axis").and_then(|v| v.as_str()) {
+                Some("down" | "horizontal") => SplitAxis::Horizontal,
+                _ => SplitAxis::Vertical,
+            };
+            let caller_pane_id = req.params.get("caller_pane_id").and_then(|v| v.as_u64());
+            let title = req
+                .params
+                .get("title")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let cwd = req
+                .params
+                .get("cwd")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let cols = req
+                .params
+                .get("cols")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(120) as u16;
+            let rows = req
+                .params
+                .get("rows")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(40) as u16;
+
+            let target = if new_session {
+                AdoptTarget::NewSession {
+                    name: session_param,
+                }
+            } else if let Some(sess) = session_param {
+                if new_tab {
+                    AdoptTarget::NewTabInSession {
+                        session: sess,
+                        tab_name: title.clone(),
+                    }
+                } else {
+                    AdoptTarget::SplitSession {
+                        session: sess,
+                        axis,
+                    }
+                }
+            } else if let Some(caller_sess) =
+                caller_pane_id.and_then(|pid| state.session_name_for_pane(pid))
+            {
+                if new_tab {
+                    AdoptTarget::NewTabInSession {
+                        session: caller_sess,
+                        tab_name: title.clone(),
+                    }
+                } else {
+                    AdoptTarget::SplitSession {
+                        session: caller_sess,
+                        axis,
+                    }
+                }
+            } else {
+                AdoptTarget::NewSession { name: None }
+            };
+
+            let (sid, session_name, pane_id, pane_size, effects) =
+                state.create_adopted_pane(target, Size { cols, rows }, title, cwd);
+
+            match PtyHandle::open_for_adoption(pane_id, pane_size, event_tx.clone()) {
+                Ok((handle, keeper_slave, slave_path)) => {
+                    ptys.insert(pane_id, handle);
+                    pending_adoptions.insert(pane_id, (keeper_slave, Instant::now()));
+                    (
+                        JsonRpcResponse::ok(
+                            id,
+                            serde_json::json!({
+                                "session_id": sid,
+                                "session": session_name,
+                                "pane_id": pane_id,
+                                "slave_path": slave_path,
+                            }),
+                        ),
+                        effects,
+                    )
+                }
+                Err(e) => {
+                    let cleanup = state.close_pane_by_id(pane_id);
+                    (
+                        JsonRpcResponse::err(id, -32010, format!("failed to open PTY: {e}")),
+                        cleanup,
+                    )
+                }
+            }
+        }
+        "pane.adopt_finish" => {
+            let Some(pane_id) = req.params.get("pane_id").and_then(|v| v.as_u64()) else {
+                return (
+                    JsonRpcResponse::err(id, -32602, "missing required param 'pane_id'"),
+                    Vec::new(),
+                );
+            };
+            let Some(pid) = req
+                .params
+                .get("pid")
+                .and_then(|v| v.as_u64())
+                .map(|p| p as u32)
+            else {
+                return (
+                    JsonRpcResponse::err(id, -32602, "missing required param 'pid'"),
+                    Vec::new(),
+                );
+            };
+            let title = req
+                .params
+                .get("title")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let cwd = req
+                .params
+                .get("cwd")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+
+            // Drop the daemon's keeper slave fd now that the target process owns the slave PTY.
+            pending_adoptions.remove(&pane_id);
+
+            let pane_size = state
+                .panes
+                .get(&pane_id)
+                .map(|p| p.backend.size())
+                .unwrap_or(Size { cols: 80, rows: 24 });
+            if let Some(pty) = ptys.get_mut(&pane_id) {
+                pty.set_adopted_pid(pid, pane_size);
+            }
+            state.update_adopted_pane_meta(pane_id, title.clone(), cwd);
+            if let Some(sess_name) = state.session_name_for_pane(pane_id)
+                && let Some(sid) = state.find_session_by_name(&sess_name)
+            {
+                let label = title.unwrap_or_else(|| format!("pid {pid}"));
+                state.toast_session(sid, &format!("Adopted {label} (pid {pid})"));
+            }
+            (
+                JsonRpcResponse::ok(id, serde_json::json!({ "ok": true, "pane_id": pane_id, "pid": pid })),
+                Vec::new(),
+            )
+        }
+        "pane.adopt_abort" => {
+            let Some(pane_id) = req.params.get("pane_id").and_then(|v| v.as_u64()) else {
+                return (
+                    JsonRpcResponse::err(id, -32602, "missing required param 'pane_id'"),
+                    Vec::new(),
+                );
+            };
+            pending_adoptions.remove(&pane_id);
+            if let Some(pty) = ptys.remove(&pane_id) {
+                pty.kill();
+            }
+            let eff = state.close_pane_by_id(pane_id);
+            (JsonRpcResponse::ok(id, serde_json::json!({ "aborted": true })), eff)
         }
         "config.reload" => (
             JsonRpcResponse::ok(id, serde_json::json!({ "reloaded": true })),

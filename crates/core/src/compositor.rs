@@ -1129,10 +1129,22 @@ fn draw_command_palette(
         let idx = scroll_start + row_offset;
         let ry = list_y + row_offset as u16;
         let selected = idx == palette.selected;
-        let (fg, bg, flags) = if selected {
-            (theme.overlay_fg, theme.overlay_select_bg, cell_flags::BOLD)
+        let (fg, bg, flags, prefix_fg, hint_fg) = if selected {
+            (
+                theme.overlay_select_fg,
+                theme.overlay_select_bg,
+                cell_flags::BOLD,
+                theme.overlay_select_accent,
+                theme.overlay_select_muted,
+            )
         } else {
-            (theme.overlay_fg, theme.overlay_bg, 0)
+            (
+                theme.overlay_fg,
+                theme.overlay_bg,
+                0,
+                theme.accent,
+                theme.status_muted,
+            )
         };
         canvas.fill_rect(
             Rect {
@@ -1145,13 +1157,13 @@ fn draw_command_palette(
             bg,
         );
         let prefix = if selected { "▸ " } else { "  " };
-        let pw = canvas.draw_text(inner.x, ry, inner.cols, prefix, theme.accent, bg, flags);
+        let pw = canvas.draw_text(inner.x, ry, inner.cols, prefix, prefix_fg, bg, flags);
         let hint_len = item.key_hint.chars().count() as u16;
         let label_budget = inner.cols.saturating_sub(pw + hint_len + 2);
         canvas.draw_text(inner.x + pw, ry, label_budget, &item.label, fg, bg, flags);
         if hint_len > 0 && inner.cols > hint_len + 2 {
             let hx = inner.x + inner.cols - hint_len - 1;
-            canvas.draw_text(hx, ry, hint_len, &item.key_hint, theme.status_muted, bg, 0);
+            canvas.draw_text(hx, ry, hint_len, &item.key_hint, hint_fg, bg, 0);
         }
         hitboxes.rows.push(ModalRowHitbox {
             item_index: idx,
@@ -1316,10 +1328,22 @@ fn draw_session_switcher(
         let idx = scroll_start + row_offset;
         let ry = inner.y + 2 + row_offset as u16;
         let selected = idx == switcher.selected;
-        let (fg, bg, flags) = if selected {
-            (theme.overlay_fg, theme.overlay_select_bg, cell_flags::BOLD)
+        let (fg, bg, flags, prefix_fg, meta_fg) = if selected {
+            (
+                theme.overlay_select_fg,
+                theme.overlay_select_bg,
+                cell_flags::BOLD,
+                theme.overlay_select_accent,
+                theme.overlay_select_muted,
+            )
         } else {
-            (theme.overlay_fg, theme.overlay_bg, 0)
+            (
+                theme.overlay_fg,
+                theme.overlay_bg,
+                0,
+                theme.accent,
+                theme.status_muted,
+            )
         };
         canvas.fill_rect(
             Rect {
@@ -1332,7 +1356,7 @@ fn draw_session_switcher(
             bg,
         );
         let prefix = if selected { "▸ " } else { "  " };
-        let pw = canvas.draw_text(inner.x, ry, inner.cols, prefix, theme.accent, bg, flags);
+        let pw = canvas.draw_text(inner.x, ry, inner.cols, prefix, prefix_fg, bg, flags);
         let meta_w = meta.chars().count() as u16;
         canvas.draw_text(
             inner.x + pw,
@@ -1345,7 +1369,7 @@ fn draw_session_switcher(
         );
         if inner.cols > meta_w + 2 {
             let mx = inner.x + inner.cols - meta_w - 1;
-            canvas.draw_text(mx, ry, meta_w, meta, theme.status_muted, bg, 0);
+            canvas.draw_text(mx, ry, meta_w, meta, meta_fg, bg, 0);
         }
         hitboxes.rows.push(ModalRowHitbox {
             item_index: idx,
@@ -1381,8 +1405,10 @@ fn draw_config_panel(
         return;
     }
 
-    let card_cols = (work.cols * 7 / 10).clamp(48, 70).min(work.cols);
-    let card_rows = (work.rows * 85 / 100).clamp(11, 24).min(work.rows);
+    let card_cols = (work.cols * 7 / 10).clamp(48, 74).min(work.cols);
+    let max_rows = if panel.first_launch_wizard { 27 } else { 24 };
+    let min_rows = if panel.first_launch_wizard { 13 } else { 11 };
+    let card_rows = (work.rows * 85 / 100).clamp(min_rows, max_rows).min(work.rows);
     let x = work.x + work.cols.saturating_sub(card_cols) / 2;
     let y = work.y + work.rows.saturating_sub(card_rows) / 2;
     let rect = Rect {
@@ -1394,7 +1420,13 @@ fn draw_config_panel(
     hitboxes.panel_rect = Some(rect);
 
     canvas.fill_rect(rect, theme.overlay_fg, theme.overlay_bg);
-    let title = if panel.dirty {
+    let title = if panel.first_launch_wizard {
+        if panel.dirty {
+            " Welcome to paneo · Quick Setup ● customized "
+        } else {
+            " Welcome to paneo · Quick Setup "
+        }
+    } else if panel.dirty {
         " Config · ~/.config/paneo/config.toml ● unsaved "
     } else {
         " Config · ~/.config/paneo/config.toml "
@@ -1414,6 +1446,44 @@ fn draw_config_panel(
         return;
     }
 
+    // Optional welcoming banner at top when opened as the first-launch wizard.
+    let header_rows: u16 = if panel.first_launch_wizard && inner.rows >= 8 {
+        canvas.draw_text(
+            inner.x + 1,
+            inner.y,
+            inner.cols.saturating_sub(2),
+            "Pick your defaults (changes preview live behind this card).",
+            theme.accent,
+            theme.overlay_bg,
+            cell_flags::BOLD,
+        );
+        canvas.draw_text(
+            inner.x + 1,
+            inner.y + 1,
+            inner.cols.saturating_sub(2),
+            "Ctrl+Space opens Command Palette · Alt+Shift+, reopens Config",
+            theme.status_muted,
+            theme.overlay_bg,
+            0,
+        );
+        for dx in 0..inner.cols {
+            canvas.set(
+                inner.x + dx,
+                inner.y + 2,
+                Cell {
+                    ch: '─',
+                    fg: theme.border_inactive,
+                    bg: theme.overlay_bg,
+                    underline_color: None,
+                    flags: 0,
+                },
+            );
+        }
+        3
+    } else {
+        0
+    };
+
     // Build flat display rows with section headers.
     let mut rows: Vec<PanelRow> = Vec::with_capacity(ConfigField::ALL.len() + 3);
     let mut last_section: Option<ConfigSection> = None;
@@ -1430,9 +1500,10 @@ fn draw_config_panel(
         rows.push(PanelRow::Field(idx, field));
     }
 
-    // Reserve bottom 2 rows inside panel: divider + footer/status.
-    let list_rows = inner.rows.saturating_sub(2) as usize;
-    let scroll_start = if selected_display_row >= list_rows {
+    // Reserve optional wizard header + bottom 2 rows inside panel: divider + footer/status.
+    let list_y = inner.y + header_rows;
+    let list_rows = inner.rows.saturating_sub(header_rows + 2) as usize;
+    let scroll_start = if selected_display_row >= list_rows && list_rows > 0 {
         selected_display_row + 1 - list_rows
     } else {
         0
@@ -1446,7 +1517,7 @@ fn draw_config_panel(
         .take(list_rows)
         .enumerate()
     {
-        let ry = inner.y + vis_idx as u16;
+        let ry = list_y + vis_idx as u16;
         match entry {
             PanelRow::Section(sec) => {
                 canvas.draw_text(
@@ -1461,10 +1532,15 @@ fn draw_config_panel(
             }
             PanelRow::Field(field_idx, field) => {
                 let is_sel = *field_idx == panel.selected;
-                let (row_fg, row_bg, label_flags) = if is_sel {
-                    (theme.overlay_fg, theme.overlay_select_bg, cell_flags::BOLD)
+                let (row_fg, row_bg, prefix_fg, label_flags) = if is_sel {
+                    (
+                        theme.overlay_select_fg,
+                        theme.overlay_select_bg,
+                        theme.overlay_select_accent,
+                        cell_flags::BOLD,
+                    )
                 } else {
-                    (theme.overlay_fg, theme.overlay_bg, 0)
+                    (theme.overlay_fg, theme.overlay_bg, theme.accent, 0)
                 };
 
                 canvas.fill_rect(
@@ -1484,41 +1560,45 @@ fn draw_config_panel(
                     ry,
                     inner.cols,
                     prefix,
-                    theme.accent,
+                    prefix_fg,
                     row_bg,
                     label_flags,
                 );
 
                 // Format right-hand interactive value pill/control.
                 let is_editing = is_sel && panel.editing_text.is_some();
+                let formatted = panel.format_value(*field);
+                let bool_is_on = field.is_bool() && formatted.starts_with('●');
                 let value_text = if let Some(buf) = panel.editing_text.as_ref().filter(|_| is_sel) {
                     format!(" {buf} ")
                 } else if field.is_bool() || field.is_text() {
-                    panel.format_value(*field)
+                    formatted
                 } else if is_sel {
-                    format!("‹ {} ›", panel.format_value(*field))
+                    format!("‹ {formatted} ›")
                 } else {
-                    panel.format_value(*field)
+                    formatted
                 };
 
-                let val_fg = if is_editing {
-                    theme.accent_fg
-                } else if field.is_bool() {
-                    if panel.format_value(*field).starts_with('●') {
-                        theme.mode_copy
-                    } else {
-                        theme.status_muted
-                    }
+                let (val_fg, val_bg, val_flags) = if is_editing {
+                    (theme.accent_fg, theme.mode_leader, cell_flags::BOLD)
                 } else if is_sel {
-                    theme.accent
+                    if field.is_bool() {
+                        if bool_is_on {
+                            (theme.overlay_select_ok, row_bg, cell_flags::BOLD)
+                        } else {
+                            (theme.overlay_select_muted, row_bg, 0)
+                        }
+                    } else {
+                        (theme.overlay_select_accent, row_bg, cell_flags::BOLD)
+                    }
+                } else if field.is_bool() {
+                    if bool_is_on {
+                        (theme.mode_copy, row_bg, 0)
+                    } else {
+                        (theme.status_muted, row_bg, 0)
+                    }
                 } else {
-                    theme.overlay_fg
-                };
-                let val_bg = if is_editing { theme.accent } else { row_bg };
-                let val_flags = if is_sel || is_editing {
-                    cell_flags::BOLD
-                } else {
-                    0
+                    (theme.overlay_fg, row_bg, 0)
                 };
 
                 let val_w = value_text.chars().count().min((inner.cols / 2) as usize) as u16;
@@ -1598,10 +1678,16 @@ fn draw_config_panel(
     } else {
         let hint = if panel.editing_text.is_some() {
             "Enter apply · Esc cancel edit"
+        } else if panel.first_launch_wizard {
+            if panel.current_field().is_text() {
+                "↑↓ move · Enter edit · s/Ctrl+S save & start · Esc finish"
+            } else {
+                "↑↓ move · ←→/Space change · s/Ctrl+S save & start · Esc finish"
+            }
         } else if panel.current_field().is_text() {
-            "↑↓ move · Enter edit text · s save · u undo · Esc close"
+            "↑↓ move · Enter edit text · s/Ctrl+S save · u undo · Esc close"
         } else {
-            "↑↓ move · ←→/Space change · s save · u undo · Esc close"
+            "↑↓ move · ←→/Space change · s/Ctrl+S save · u undo · Esc close"
         };
         canvas.draw_text(
             inner.x + 1,

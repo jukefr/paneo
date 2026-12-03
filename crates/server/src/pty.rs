@@ -200,6 +200,81 @@ impl PtyHandle {
         Ok(handle)
     }
 
+    /// Open a fresh PTY pair for adopting an already-running process (`paneo grab`).
+    /// Returns `(PtyHandle, keeper_slave_file, slave_path)`. Keep `keeper_slave_file` open
+    /// until the target process has opened `slave_path` so the master reader does not hit EOF.
+    pub fn open_for_adoption(
+        pane_id: PaneId,
+        size: Size,
+        event_tx: mpsc::Sender<ServerEvent>,
+    ) -> Result<(Self, File, String)> {
+        let master_fd = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
+        if master_fd < 0 {
+            return Err(std::io::Error::last_os_error()).context("posix_openpt failed");
+        }
+
+        let setup = (|| -> Result<(File, String)> {
+            if unsafe { libc::grantpt(master_fd) } != 0 {
+                return Err(std::io::Error::last_os_error()).context("grantpt failed");
+            }
+            if unsafe { libc::unlockpt(master_fd) } != 0 {
+                return Err(std::io::Error::last_os_error()).context("unlockpt failed");
+            }
+
+            let mut name_buf = [0i8; 256];
+            if unsafe { libc::ptsname_r(master_fd, name_buf.as_mut_ptr(), name_buf.len()) } != 0 {
+                return Err(std::io::Error::last_os_error()).context("ptsname_r failed");
+            }
+            let cstr = unsafe { std::ffi::CStr::from_ptr(name_buf.as_ptr()) };
+            let slave_path = cstr
+                .to_str()
+                .context("ptsname_r returned non-UTF-8 slave path")?
+                .to_string();
+
+            let slave_fd = unsafe {
+                libc::open(
+                    cstr.as_ptr(),
+                    libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+                )
+            };
+            if slave_fd < 0 {
+                return Err(std::io::Error::last_os_error())
+                    .with_context(|| format!("failed to open PTY slave {slave_path}"));
+            }
+            let keeper_slave = unsafe { File::from_raw_fd(slave_fd) };
+            Ok((keeper_slave, slave_path))
+        })();
+
+        let (keeper_slave, slave_path) = match setup {
+            Ok(pair) => pair,
+            Err(e) => {
+                unsafe {
+                    libc::close(master_fd);
+                }
+                return Err(e);
+            }
+        };
+
+        let handle = Self::adopt(pane_id, master_fd, None, size, event_tx)?;
+        Ok((handle, keeper_slave, slave_path))
+    }
+
+    pub fn set_adopted_pid(&mut self, new_pid: u32, size: Size) {
+        if let PtyInner::Adopted { pid, .. } = &mut self.inner {
+            *pid = Some(new_pid);
+        }
+        // Apply current pane dimensions and nudge the adopted process to repaint.
+        self.resize(size);
+        unsafe {
+            let p = new_pid as libc::pid_t;
+            let _ = libc::kill(p, libc::SIGWINCH);
+            let pgid = libc::getpgid(p);
+            if pgid > 0 && pgid != p {
+                let _ = libc::kill(-pgid, libc::SIGWINCH);
+            }
+        }
+    }
+
     pub fn prepare_for_exec(&self) -> Option<(RawFd, Option<u32>)> {
         let (fd, pid) = match &self.inner {
             PtyInner::Spawned { master, pid, .. } => (master.as_raw_fd()?, *pid),

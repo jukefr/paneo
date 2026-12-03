@@ -12,7 +12,8 @@ Crate dependencies flow strictly downward (avoid upward or circular dependencies
 - `crates/core` — Pure, I/O-free state machine (`PaneoState`), BSP split tree (`layout.rs`), interactive overlays (`overlay.rs`), mouse text selection, and full-screen TUI compositor (`compositor.rs`).
 - `crates/server` — Async Tokio Unix-socket daemon, `portable-pty` process manager (`pty.rs`), 60fps coalesced frame flusher, JSON-RPC handler, and `notify` config watcher.
 - `crates/client` — Raw TTY lifecycle guard, `crossterm` event translation (`input.rs`), DEC 2026 differential ANSI renderer, OSC 52 + local clipboard (`wl-copy`/`xclip`/`xsel`) emitter (`renderer.rs`).
-- `src/main.rs` — Unified `clap` CLI entrypoint (`attach`, `new`, `ls`, `kill`, `kill-server`, `config`, `ctl`, `daemon`) and detached `setsid` daemon auto-spawner.
+- `src/main.rs` — Unified `clap` CLI entrypoint (`attach`, `new`, `ls`, `kill`, `grab`, `reload-server`, `upgrade`, `kill-server`, `config`, `ctl`, `completions`, `daemon`) and detached `setsid` daemon auto-spawner.
+- `src/repty.rs` — Native Linux `x86_64` `ptrace` PTY transfer engine for `paneo grab <pid>` (migrates controlling terminal, `termios`, and terminal fds).
 
 ## Build, test, and install
 

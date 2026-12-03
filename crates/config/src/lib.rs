@@ -31,8 +31,8 @@ pub enum ConfigError {
 #[serde(rename_all = "snake_case")]
 pub enum StatusBarPosition {
     #[default]
-    Bottom,
     Top,
+    Bottom,
     Hidden,
 }
 
@@ -72,7 +72,7 @@ impl Default for GeneralConfig {
             scrollback_lines: 10_000,
             mouse: true,
             trim_copied_whitespace: true,
-            status_bar: StatusBarPosition::Bottom,
+            status_bar: StatusBarPosition::Top,
             pane_frames: PaneFrames::Dividers,
             border_style: BorderStyle::Rounded,
             float_width_percent: 80,
@@ -225,8 +225,8 @@ scrollback_lines = 10000
 mouse = true
 # Trim leading and trailing whitespace on each line when copying
 trim_copied_whitespace = true
-# "bottom", "top", or "hidden"
-status_bar = "bottom"
+# "top", "bottom", or "hidden"
+status_bar = "top"
 # "dividers" (edge-to-edge with 1-cell shared splits), "boxes", or "none"
 pane_frames = "dividers"
 # "rounded", "sharp", "double", or "minimal" (applies to floating panes, overlays, and "boxes" mode)
@@ -297,7 +297,80 @@ mod tests {
     fn default_config_template_parses() {
         let cfg = Config::from_toml_str(default_config_toml()).unwrap();
         assert_eq!(cfg.general.scrollback_lines, 10_000);
+        assert_eq!(cfg.general.status_bar, StatusBarPosition::Top);
+        assert_eq!(Config::default().general.status_bar, StatusBarPosition::Top);
         assert!(cfg.keys.direct_chords_enabled);
+    }
+
+    #[test]
+    fn overlay_themes_maintain_distinct_high_contrast_colors() {
+        use paneo_protocol::Color;
+
+        fn rel_luminance(r: u8, g: u8, b: u8) -> f64 {
+            let chan = |c: u8| {
+                let s = c as f64 / 255.0;
+                if s <= 0.03928 {
+                    s / 12.92
+                } else {
+                    ((s + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * chan(r) + 0.7152 * chan(g) + 0.0722 * chan(b)
+        }
+
+        fn contrast_ratio(a: Color, b: Color) -> f64 {
+            let (Color::Rgb(r1, g1, b1), Color::Rgb(r2, g2, b2)) = (a, b) else {
+                panic!("expected RGB colors");
+            };
+            let l1 = rel_luminance(r1, g1, b1);
+            let l2 = rel_luminance(r2, g2, b2);
+            let (hi, lo) = if l1 > l2 { (l1, l2) } else { (l2, l1) };
+            (hi + 0.05) / (lo + 0.05)
+        }
+
+        // Adaptive must never paint muted/accent/text the same color as overlay_select_bg.
+        let adaptive = ThemeConfig {
+            preset: "adaptive".into(),
+            ..Default::default()
+        }
+        .resolve();
+        assert_ne!(adaptive.overlay_select_fg, adaptive.overlay_select_bg);
+        assert_ne!(adaptive.overlay_select_accent, adaptive.overlay_select_bg);
+        assert_ne!(adaptive.overlay_select_muted, adaptive.overlay_select_bg);
+        assert_ne!(adaptive.overlay_select_ok, adaptive.overlay_select_bg);
+
+        // Every built-in RGB theme must meet WCAG AA (>= 4.5:1) across overlay text & selected rows.
+        for preset in ["catppuccin-mocha", "tokyo-night", "gruvbox-dark", "rose-pine"] {
+            let t = ThemeConfig {
+                preset: preset.into(),
+                ..Default::default()
+            }
+            .resolve();
+            assert!(
+                contrast_ratio(t.overlay_fg, t.overlay_bg) >= 4.5,
+                "{preset}: overlay_fg/overlay_bg contrast too low"
+            );
+            assert!(
+                contrast_ratio(t.status_muted, t.overlay_bg) >= 4.5,
+                "{preset}: status_muted/overlay_bg contrast too low"
+            );
+            assert!(
+                contrast_ratio(t.overlay_select_fg, t.overlay_select_bg) >= 4.5,
+                "{preset}: overlay_select_fg contrast too low"
+            );
+            assert!(
+                contrast_ratio(t.overlay_select_accent, t.overlay_select_bg) >= 4.5,
+                "{preset}: overlay_select_accent contrast too low"
+            );
+            assert!(
+                contrast_ratio(t.overlay_select_muted, t.overlay_select_bg) >= 4.5,
+                "{preset}: overlay_select_muted contrast too low"
+            );
+            assert!(
+                contrast_ratio(t.overlay_select_ok, t.overlay_select_bg) >= 4.5,
+                "{preset}: overlay_select_ok contrast too low"
+            );
+        }
     }
 
     #[test]

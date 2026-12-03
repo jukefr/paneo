@@ -27,6 +27,19 @@ use crate::overlay::{ClientMode, ConfigPanelState, CopyModeState, PaletteState, 
 use crate::snapshot::{PaneSnapshot, PaneoSnapshot, SessionSnapshot, TabSnapshot};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdoptTarget {
+    /// Create a brand-new session containing only the adopted process pane.
+    NewSession { name: Option<String> },
+    /// Split the active pane in an existing session (creating the session if missing).
+    SplitSession { session: String, axis: SplitAxis },
+    /// Open a new tab in an existing session (creating the session if missing).
+    NewTabInSession {
+        session: String,
+        tab_name: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoreEffect {
     SpawnPane {
         pane_id: PaneId,
@@ -389,6 +402,246 @@ impl PaneoState {
             .values()
             .find(|s| s.name == name)
             .map(|s| s.id)
+    }
+
+    pub fn session_name_for_pane(&self, pane_id: PaneId) -> Option<String> {
+        self.sessions.values().find_map(|s| {
+            let has_pane = s
+                .tabs
+                .iter()
+                .any(|t| t.all_pane_ids().contains(&pane_id));
+            has_pane.then(|| s.name.clone())
+        })
+    }
+
+    pub fn update_adopted_pane_meta(
+        &mut self,
+        pane_id: PaneId,
+        title: Option<String>,
+        cwd: Option<String>,
+    ) {
+        if let Some(pane) = self.panes.get_mut(&pane_id) {
+            if let Some(t) = title.filter(|s| !s.trim().is_empty()) {
+                pane.title = Some(t);
+            }
+            if let Some(c) = cwd.filter(|s| !s.trim().is_empty()) {
+                pane.cwd = Some(c);
+            }
+            self.dirty = true;
+        }
+    }
+
+    pub fn toast_session(&mut self, session_id: SessionId, msg: &str) {
+        for c in self.clients.values_mut() {
+            if c.session_id == session_id {
+                c.toast = Some(msg.to_string());
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn allocate_adopted_pane(
+        &mut self,
+        size: Size,
+        title: Option<String>,
+        cwd: Option<String>,
+    ) -> PaneId {
+        let pane_id = self.next_pane_id;
+        self.next_pane_id += 1;
+        let inner = Size {
+            cols: size.cols.max(2),
+            rows: size.rows.max(1),
+        };
+        let backend = Box::new(AlacrittyBackend::new(
+            inner,
+            self.config.general.scrollback_lines,
+        ));
+        let pane = Pane {
+            id: pane_id,
+            backend,
+            title,
+            cwd,
+            has_bell: false,
+            exited: false,
+        };
+        self.panes.insert(pane_id, pane);
+        pane_id
+    }
+
+    fn unique_session_name(&self, requested: Option<String>, fallback_base: &str) -> String {
+        let base = requested
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| fallback_base.to_string());
+        if self.find_session_by_name(&base).is_none() {
+            return base;
+        }
+        let mut n = 2usize;
+        loop {
+            let candidate = format!("{base}-{n}");
+            if self.find_session_by_name(&candidate).is_none() {
+                return candidate;
+            }
+            n += 1;
+        }
+    }
+
+    /// Allocate a pane backed by an externally opened PTY (used by `paneo grab` to adopt
+    /// an already-running process without spawning a new shell).
+    pub fn create_adopted_pane(
+        &mut self,
+        target: AdoptTarget,
+        fallback_viewport: Size,
+        title: Option<String>,
+        cwd: Option<String>,
+    ) -> (SessionId, String, PaneId, Size, Vec<CoreEffect>) {
+        let mut effects = Vec::new();
+        let clean_title = title.filter(|s| !s.trim().is_empty());
+
+        match target {
+            AdoptTarget::NewSession { name } => {
+                let fallback_base = clean_title
+                    .as_deref()
+                    .map(|t| {
+                        let clean: String = t
+                            .chars()
+                            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                            .take(24)
+                            .collect();
+                        if clean.is_empty() {
+                            default_session_base_name(cwd.as_deref())
+                        } else {
+                            clean
+                        }
+                    })
+                    .unwrap_or_else(|| default_session_base_name(cwd.as_deref()));
+                let session_name = self.unique_session_name(name, &fallback_base);
+                let session_id = self.next_session_id;
+                self.next_session_id += 1;
+
+                let work = workspace_rect(fallback_viewport, self.config.general.status_bar);
+                let pty_size = self.tiled_inner_size(work);
+                let pane_id = self.allocate_adopted_pane(pty_size, clean_title.clone(), cwd);
+
+                let tab_id = self.next_tab_id;
+                self.next_tab_id += 1;
+                let tab_name = clean_title.unwrap_or_else(|| "adopted".to_string());
+                let tab = Tab {
+                    id: tab_id,
+                    name: tab_name,
+                    layout: LayoutNode::single(pane_id),
+                    active_pane: pane_id,
+                    zoomed_pane: None,
+                    floating_pane: None,
+                    floating_visible: false,
+                };
+                self.sessions.insert(
+                    session_id,
+                    Session {
+                        id: session_id,
+                        name: session_name.clone(),
+                        tabs: vec![tab],
+                        active_tab: 0,
+                    },
+                );
+                self.session_order.push(session_id);
+                self.dirty = true;
+                (session_id, session_name, pane_id, pty_size, effects)
+            }
+            AdoptTarget::SplitSession { session, axis } => {
+                let Some(session_id) = self.find_session_by_name(&session) else {
+                    return self.create_adopted_pane(
+                        AdoptTarget::NewSession {
+                            name: Some(session),
+                        },
+                        fallback_viewport,
+                        clean_title,
+                        cwd,
+                    );
+                };
+                let viewport = self
+                    .clients
+                    .values()
+                    .find(|c| c.session_id == session_id)
+                    .map(|c| c.size)
+                    .unwrap_or(fallback_viewport);
+                let tab_idx = self
+                    .sessions
+                    .get(&session_id)
+                    .map(|s| s.active_tab)
+                    .unwrap_or(0);
+                let work = workspace_rect(viewport, self.config.general.status_bar);
+                let pane_id = self.allocate_adopted_pane(
+                    self.tiled_inner_size(work),
+                    clean_title,
+                    cwd,
+                );
+                if let Some(s) = self.sessions.get_mut(&session_id)
+                    && let Some(t) = s.tabs.get_mut(tab_idx)
+                {
+                    let target_pid = t.active_pane;
+                    t.zoomed_pane = None;
+                    t.floating_visible = false;
+                    t.layout.split_pane(target_pid, axis, pane_id);
+                    t.active_pane = pane_id;
+                }
+                effects.extend(self.sync_layout_sizes(session_id, tab_idx, viewport));
+                let actual_size = self
+                    .panes
+                    .get(&pane_id)
+                    .map(|p| p.backend.size())
+                    .unwrap_or_else(|| self.tiled_inner_size(work));
+                self.dirty = true;
+                (session_id, session, pane_id, actual_size, effects)
+            }
+            AdoptTarget::NewTabInSession { session, tab_name } => {
+                let Some(session_id) = self.find_session_by_name(&session) else {
+                    return self.create_adopted_pane(
+                        AdoptTarget::NewSession {
+                            name: Some(session),
+                        },
+                        fallback_viewport,
+                        clean_title,
+                        cwd,
+                    );
+                };
+                let viewport = self
+                    .clients
+                    .values()
+                    .find(|c| c.session_id == session_id)
+                    .map(|c| c.size)
+                    .unwrap_or(fallback_viewport);
+                let work = workspace_rect(viewport, self.config.general.status_bar);
+                let pty_size = self.tiled_inner_size(work);
+                let pane_id = self.allocate_adopted_pane(pty_size, clean_title.clone(), cwd);
+                let tab_id = self.next_tab_id;
+                self.next_tab_id += 1;
+                let mut new_tab_idx = 0usize;
+                if let Some(s) = self.sessions.get_mut(&session_id) {
+                    let name = tab_name
+                        .or(clean_title)
+                        .unwrap_or_else(|| format!("tab-{}", s.tabs.len() + 1));
+                    s.tabs.push(Tab {
+                        id: tab_id,
+                        name,
+                        layout: LayoutNode::single(pane_id),
+                        active_pane: pane_id,
+                        zoomed_pane: None,
+                        floating_pane: None,
+                        floating_visible: false,
+                    });
+                    new_tab_idx = s.tabs.len() - 1;
+                    s.active_tab = new_tab_idx;
+                }
+                for c in self.clients.values_mut() {
+                    if c.session_id == session_id {
+                        c.active_tab = new_tab_idx;
+                    }
+                }
+                self.dirty = true;
+                (session_id, session, pane_id, pty_size, effects)
+            }
+        }
     }
 
     fn allocate_pane(&mut self, size: Size, cwd: Option<String>) -> (PaneId, CoreEffect) {
@@ -1813,6 +2066,14 @@ impl PaneoState {
         })
     }
 
+    pub fn open_config_wizard(&mut self, client_id: ClientId) {
+        let panel = ConfigPanelState::new_wizard(self.config.file.clone());
+        if let Some(c) = self.clients.get_mut(&client_id) {
+            c.mode = ClientMode::ConfigPanel(Box::new(panel));
+        }
+        self.dirty = true;
+    }
+
     pub fn set_client_toast(&mut self, client_id: ClientId, msg: String) {
         if let Some(c) = self.clients.get_mut(&client_id) {
             c.toast = Some(msg);
@@ -2270,10 +2531,13 @@ impl PaneoState {
 
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
-                let save = panel.dirty.then_some(panel.draft);
+                let is_wizard = panel.first_launch_wizard;
+                let save = (panel.dirty || is_wizard).then_some(panel.draft);
                 if let Some(c) = self.clients.get_mut(&client_id) {
                     c.mode = ClientMode::Normal;
-                    if save.is_some() {
+                    if is_wizard {
+                        c.toast = Some("Setup saved! Press Ctrl+Space for commands".to_string());
+                    } else if save.is_some() {
                         c.toast = Some("Config saved".to_string());
                     }
                 }
@@ -2320,6 +2584,16 @@ impl PaneoState {
                     Ok(eff) => {
                         effects.extend(eff);
                         effects.push(CoreEffect::SaveConfig(Box::new(panel.draft.clone())));
+                        if panel.first_launch_wizard {
+                            if let Some(c) = self.clients.get_mut(&client_id) {
+                                c.mode = ClientMode::Normal;
+                                c.toast = Some(
+                                    "Setup saved! Press Ctrl+Space for commands".to_string(),
+                                );
+                            }
+                            self.dirty = true;
+                            return effects;
+                        }
                         panel.original = panel.draft.clone();
                         panel.dirty = false;
                         panel.status = Some(("Saved to ~/.config/paneo/config.toml".into(), false));
@@ -2403,11 +2677,15 @@ impl PaneoState {
                     .panel_rect
                     .is_some_and(|r| !r.contains(ev.col, ev.row))
                 {
-                    // Click outside panel closes and auto-saves any unsaved changes.
-                    let save = panel.dirty.then_some(panel.draft);
+                    // Click outside panel closes and auto-saves any unsaved changes (or first-launch wizard).
+                    let is_wizard = panel.first_launch_wizard;
+                    let save = (panel.dirty || is_wizard).then_some(panel.draft);
                     if let Some(c) = self.clients.get_mut(&client_id) {
                         c.mode = ClientMode::Normal;
-                        if save.is_some() {
+                        if is_wizard {
+                            c.toast =
+                                Some("Setup saved! Press Ctrl+Space for commands".to_string());
+                        } else if save.is_some() {
                             c.toast = Some("Config saved".to_string());
                         }
                     }
@@ -2582,7 +2860,7 @@ impl PaneoState {
         effects
     }
 
-    fn close_pane_by_id(&mut self, pane_id: PaneId) -> Vec<CoreEffect> {
+    pub fn close_pane_by_id(&mut self, pane_id: PaneId) -> Vec<CoreEffect> {
         self.panes.remove(&pane_id);
         let mut effects = vec![CoreEffect::KillPane { pane_id }];
 
@@ -3077,20 +3355,20 @@ mod tests {
             .attach_client(Some("tight".into()), true, size, None)
             .unwrap();
 
-        // Single pane fills entire workspace (101 x 30 above status bar).
+        // Single pane fills entire workspace (101 x 30 below top status bar).
         let p1 = state.sessions[&sid].tabs[0].active_pane;
         assert_eq!(state.panes[&p1].backend.size(), Size { cols: 101, rows: 30 });
 
-        // Split right, then split the right pane down -> verify ├ junction at (50, 15).
+        // Split right, then split the right pane down -> verify top bar on row 0 and ├ junction at (50, 16).
         state.execute_action(cid, Action::SplitRight);
         state.execute_action(cid, Action::SplitDown);
         let frame = state.render_client(cid).unwrap();
-        let row0 = &frame.dirty_rows[0].cells;
-        assert_eq!(row0[50].ch, '│');
-        // Row 15 (top of horizontal divider between 15-row top and 14-row bottom).
-        let row15 = &frame.dirty_rows[15].cells;
-        assert_eq!(row15[50].ch, '├');
-        assert_eq!(row15[51].ch, '─');
+        let row1 = &frame.dirty_rows[1].cells;
+        assert_eq!(row1[50].ch, '│');
+        // Row 16 (workspace starts at row 1 below top status bar; horizontal divider after 15-row top pane).
+        let row16 = &frame.dirty_rows[16].cells;
+        assert_eq!(row16[50].ch, '├');
+        assert_eq!(row16[51].ch, '─');
     }
 
     #[test]
@@ -3103,13 +3381,13 @@ mod tests {
         let pid = state.sessions[&sid].tabs[0].active_pane;
         state.feed_pty_output(pid, b"hello modern multiplexer\r\n");
 
-        // Drag from col 6 ('m') to col 11 ('n') on row 0 -> "modern"
+        // Drag from col 6 ('m') to col 11 ('n') on screen row 1 (pane row 0 below top status bar) -> "modern"
         state.handle_mouse(
             cid,
             MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),
                 col: 6,
-                row: 0,
+                row: 1,
                 modifiers: KeyModifiers::NONE,
             },
         );
@@ -3118,7 +3396,7 @@ mod tests {
             MouseEvent {
                 kind: MouseEventKind::Drag(MouseButton::Left),
                 col: 11,
-                row: 0,
+                row: 1,
                 modifiers: KeyModifiers::NONE,
             },
         );
@@ -3127,7 +3405,7 @@ mod tests {
             MouseEvent {
                 kind: MouseEventKind::Up(MouseButton::Left),
                 col: 11,
-                row: 0,
+                row: 1,
                 modifiers: KeyModifiers::NONE,
             },
         );
@@ -3151,13 +3429,13 @@ mod tests {
         let pid = state.sessions[&sid].tabs[0].active_pane;
         state.feed_pty_output(pid, b"   first line   \r\n\t second line  \r\n");
 
-        // Drag from (0, 0) to (20, 1) covering both indented lines.
+        // Drag from (0, 1) to (20, 2) covering both indented lines (row 0 is top status bar).
         state.handle_mouse(
             cid,
             MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),
                 col: 0,
-                row: 0,
+                row: 1,
                 modifiers: KeyModifiers::NONE,
             },
         );
@@ -3166,7 +3444,7 @@ mod tests {
             MouseEvent {
                 kind: MouseEventKind::Drag(MouseButton::Left),
                 col: 20,
-                row: 1,
+                row: 2,
                 modifiers: KeyModifiers::NONE,
             },
         );
@@ -3175,7 +3453,7 @@ mod tests {
             MouseEvent {
                 kind: MouseEventKind::Up(MouseButton::Left),
                 col: 20,
-                row: 1,
+                row: 2,
                 modifiers: KeyModifiers::NONE,
             },
         );
@@ -3195,7 +3473,7 @@ mod tests {
             MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),
                 col: 0,
-                row: 0,
+                row: 1,
                 modifiers: KeyModifiers::NONE,
             },
         );
@@ -3204,7 +3482,7 @@ mod tests {
             MouseEvent {
                 kind: MouseEventKind::Drag(MouseButton::Left),
                 col: 20,
-                row: 0,
+                row: 1,
                 modifiers: KeyModifiers::NONE,
             },
         );
@@ -3213,7 +3491,7 @@ mod tests {
             MouseEvent {
                 kind: MouseEventKind::Up(MouseButton::Left),
                 col: 20,
-                row: 0,
+                row: 1,
                 modifiers: KeyModifiers::NONE,
             },
         );
@@ -3284,5 +3562,84 @@ mod tests {
         // First session & client remain completely untouched.
         assert!(state.sessions.contains_key(&s1));
         assert_eq!(state.clients[&c1].session_id, s1);
+    }
+
+    #[test]
+    fn first_launch_wizard_renders_welcome_and_saves_on_finish() {
+        let mut state = PaneoState::new(Config::default());
+        let (cid, _, _, _) = state
+            .attach_client(Some("welcome".into()), true, Size { cols: 100, rows: 30 }, None)
+            .unwrap();
+
+        state.open_config_wizard(cid);
+        let frame = state.render_client(cid).unwrap();
+        let all_text: String = frame
+            .dirty_rows
+            .iter()
+            .map(|r| r.cells.iter().map(|c| c.ch).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(all_text.contains("SETUP"));
+        assert!(all_text.contains("Welcome to paneo"));
+        assert!(all_text.contains("Pick your defaults"));
+
+        // Pressing Esc in wizard mode saves defaults so the wizard won't reopen next launch.
+        let esc_eff = state.handle_key(cid, parse_key("esc").unwrap());
+        assert!(matches!(state.clients[&cid].mode, ClientMode::Normal));
+        assert!(esc_eff.iter().any(|e| matches!(e, CoreEffect::SaveConfig(_))));
+
+        // Re-opening wizard, cycling theme, and pressing Ctrl+S saves and closes immediately.
+        state.open_config_wizard(cid);
+        state.handle_key(cid, parse_key("right").unwrap());
+        let save_eff = state.handle_key(cid, parse_key("ctrl+s").unwrap());
+        assert!(matches!(state.clients[&cid].mode, ClientMode::Normal));
+        assert!(save_eff.iter().any(|e| matches!(
+            e,
+            CoreEffect::SaveConfig(f) if f.theme.preset == "catppuccin-mocha"
+        )));
+    }
+
+    #[test]
+    fn adopt_pane_supports_new_session_split_and_tab_without_spawning_shell() {
+        let mut state = PaneoState::new(Config::default());
+        let viewport = Size { cols: 100, rows: 30 };
+
+        let (sid, sname, p1, _sz, eff) = state.create_adopted_pane(
+            AdoptTarget::NewSession { name: None },
+            viewport,
+            Some("python3".into()),
+            Some("/tmp".into()),
+        );
+        assert_eq!(sname, "python3");
+        assert!(eff.is_empty());
+        assert_eq!(state.session_name_for_pane(p1).as_deref(), Some("python3"));
+        assert_eq!(state.panes[&p1].title.as_deref(), Some("python3"));
+
+        let (_sid2, _sn2, p2, _sz2, eff2) = state.create_adopted_pane(
+            AdoptTarget::SplitSession {
+                session: sname.clone(),
+                axis: SplitAxis::Vertical,
+            },
+            viewport,
+            Some("htop".into()),
+            None,
+        );
+        assert!(!eff2.iter().any(|e| matches!(e, CoreEffect::SpawnPane { .. })));
+        assert_eq!(state.sessions[&sid].tabs[0].layout.pane_count(), 2);
+        assert_eq!(state.session_name_for_pane(p2).as_deref(), Some("python3"));
+
+        let (_sid3, _sn3, p3, _sz3, eff3) = state.create_adopted_pane(
+            AdoptTarget::NewTabInSession {
+                session: sname,
+                tab_name: Some("logs".into()),
+            },
+            viewport,
+            Some("tail".into()),
+            None,
+        );
+        assert!(eff3.is_empty());
+        assert_eq!(state.sessions[&sid].tabs.len(), 2);
+        assert_eq!(state.sessions[&sid].tabs[1].name, "logs");
+        assert_eq!(state.session_name_for_pane(p3).as_deref(), Some("python3"));
     }
 }
