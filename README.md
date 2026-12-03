@@ -47,7 +47,7 @@ cargo install --git https://github.com/jukefr/paneo.git --root ~/.local
 - **Built-in themes**: follows your terminal's ANSI colors by default (`adaptive`), or pick `dracula`, `catppuccin-mocha`, `tokyo-night`, `gruvbox-dark`, or `rose-pine`.
 - **Natural mouse selection and clipboard**: click to focus panes or switch tabs, drag split borders to resize, scroll wheel through history, and drag (or double-click a word, triple-click a line) to select text inside a single pane without crossing split dividers. Releasing the mouse copies automatically via OSC 52 and `wl-copy` / `xclip` / `xsel`, trimming stray whitespace per line by default.
 - **Grab an already-running process (`paneo grab`)**: forgot to start `paneo` before launching a long command or TUI in another terminal? Move the live process straight into a `paneo` pane without restarting it.
-- **Automatic zero-downtime updates**: when the `paneo` binary on disk is updated (via `paneo upgrade`, `cargo install`, or a package manager), the running background service automatically hot-reloads itself and your attached windows in place, keeping every shell, editor, and dev server alive.
+- **In-app release updates & zero-downtime reloads**: `paneo` checks GitHub for newer releases (enabled by default, toggleable in settings) and asks with a confirmation popup before downloading, verifying SHA-256, and installing. When updated, the running background service hot-reloads itself and your attached windows in place, keeping every shell, editor, and dev server alive.
 - **Smart session history**: switching sessions and pressing `Ctrl+D` returns you to the previous session you were on; pressing `Ctrl+D` in a fresh standalone window closes it cleanly.
 - **Scriptable CLI and JSON-RPC**: control layouts, tabs, and keystrokes from scripts via `paneo ctl` or newline-delimited JSON-RPC over the Unix socket.
 
@@ -117,6 +117,7 @@ status_bar = "top"             # "top", "bottom", or "hidden"
 pane_frames = "dividers"       # "dividers" (edge-to-edge), "boxes", or "none"
 border_style = "rounded"       # "rounded", "sharp", "double", or "minimal"
 trim_copied_whitespace = true  # trim leading and trailing whitespace per line on copy
+check_for_updates = true       # check GitHub releases and ask via popup before updating
 auto_reload_binary = true      # auto hot-reload when the paneo binary on disk is updated
 
 [theme]
@@ -154,9 +155,11 @@ sudo setcap cap_sys_ptrace=ep ~/.local/bin/paneo
 
 ## Automatic updates without killing sessions
 
-By default (`auto_reload_binary = true`), the `paneo` background service watches its own installed executable on disk. Whenever you reinstall or upgrade `paneo` (for example with `paneo upgrade`, `cargo install --path . --root ~/.local --force`, or a system package update), the running daemon automatically hands its live PTY file descriptors and listening socket across `execv` and seamlessly reattaches all open windows within a couple seconds, keeping every running shell and app alive.
+By default (`check_for_updates = true`), `paneo` checks GitHub releases on startup and periodically in the background. When a newer release is available for your architecture, it opens an in-app confirmation popup showing the version and release notes so you can choose **Update now**, **Later**, or **Skip version**. Confirming downloads the release tarball, verifies its `SHA256SUMS.txt` checksum, atomically replaces the installed binary, and hot-reloads all open windows in place without killing your shells or running programs.
 
-If you turn `auto_reload_binary = false` in config, `paneo` shows a status bar notification when a new binary is ready so you can reload manually via `paneo reload-server` or `Ctrl+Space` -> `Hot-reload paneo server`.
+You can trigger a check manually anytime from `Ctrl+Space` -> `Check for updates (GitHub)`, or disable automatic update checks by setting `check_for_updates = false` in `~/.config/paneo/config.toml` (or toggling **Check for updates** in `Alt+Shift+,`).
+
+`paneo` also watches its own installed executable on disk (`auto_reload_binary = true`). Whenever you reinstall or upgrade manually (via `install.sh`, `paneo upgrade`, `cargo install --path . --root ~/.local --force`, or a package manager), the running daemon hands its live PTY file descriptors and listening socket across `execv` and seamlessly reattaches all open windows within a couple seconds. If you set `auto_reload_binary = false`, `paneo` shows a status bar notification so you can reload manually via `paneo reload-server` or `Ctrl+Space` -> `Hot-reload paneo server`.
 
 ## Scripting and JSON-RPC control
 

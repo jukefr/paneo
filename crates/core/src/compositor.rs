@@ -10,7 +10,7 @@ use unicode_width::UnicodeWidthChar;
 use crate::layout::DividerHit;
 use crate::overlay::{
     ClientMode, ConfigField, ConfigPanelState, ConfigSection, CopyModeState, PaletteState,
-    RenameSessionState, SwitcherState,
+    RenameSessionState, SwitcherState, UpdatePromptPhase, UpdatePromptState,
 };
 
 pub struct PaneRenderInput<'a> {
@@ -427,6 +427,17 @@ pub fn compose_frame(ctx: ComposeContext<'_>) -> ComposedFrame {
                 border_chars,
                 &mut cursor,
                 &mut config_hitboxes,
+            );
+        }
+        ClientMode::UpdatePrompt(prompt) => {
+            draw_update_prompt(
+                &mut canvas,
+                work,
+                prompt,
+                theme,
+                border_chars,
+                &mut cursor,
+                &mut modal_hitboxes,
             );
         }
         _ => {}
@@ -900,7 +911,8 @@ fn draw_status_bar(
         ClientMode::CommandPalette(_)
         | ClientMode::SessionSwitcher(_)
         | ClientMode::RenameSession(_)
-        | ClientMode::ConfigPanel(_) => theme.accent,
+        | ClientMode::ConfigPanel(_)
+        | ClientMode::UpdatePrompt(_) => theme.accent,
     };
     let pill = format!(" {} ", mode.label());
     x += canvas.draw_text(
@@ -1901,6 +1913,379 @@ fn draw_config_panel(
             theme.overlay_bg,
             0,
         );
+    }
+}
+
+fn draw_update_prompt(
+    canvas: &mut Canvas,
+    work: Rect,
+    prompt: &UpdatePromptState,
+    theme: &ResolvedTheme,
+    border_chars: BorderChars,
+    cursor_out: &mut CursorState,
+    hitboxes: &mut ModalListHitboxes,
+) {
+    if work.cols < 28 || work.rows < 8 {
+        return;
+    }
+
+    let card_cols = (work.cols * 68 / 100).clamp(44, 66).min(work.cols);
+    let inner_cols = card_cols.saturating_sub(2);
+
+    let max_notes = match &prompt.phase {
+        UpdatePromptPhase::Confirm { .. } => {
+            if work.rows >= 18 {
+                prompt.info.notes.len().min(4)
+            } else if work.rows >= 14 {
+                prompt.info.notes.len().min(2)
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    };
+
+    let desired_inner_rows: u16 = match &prompt.phase {
+        UpdatePromptPhase::Confirm { .. } => {
+            // Summary + version row + optional notes + preserve hint + blank + divider + buttons + footer
+            let notes_block = if max_notes > 0 { 2 + max_notes as u16 } else { 0 };
+            7 + notes_block
+        }
+        UpdatePromptPhase::Installing => 7,
+        UpdatePromptPhase::Error { .. } => 8,
+    };
+    let card_rows = (desired_inner_rows + 2).min(work.rows).max(8.min(work.rows));
+
+    let x = work.x + work.cols.saturating_sub(card_cols) / 2;
+    let y = work.y + work.rows.saturating_sub(card_rows) / 2;
+    let rect = Rect {
+        x,
+        y,
+        cols: card_cols,
+        rows: card_rows,
+    };
+    hitboxes.panel_rect = Some(rect);
+
+    canvas.fill_rect(rect, theme.overlay_fg, theme.overlay_bg);
+    let (title, border_fg) = match &prompt.phase {
+        UpdatePromptPhase::Confirm { .. } => (" Update Available ", theme.accent),
+        UpdatePromptPhase::Installing => (" Updating paneo ", theme.accent),
+        UpdatePromptPhase::Error { .. } => (" Update Failed ", theme.mode_locked),
+    };
+    canvas.draw_box(
+        rect,
+        border_chars,
+        border_fg,
+        theme.overlay_bg,
+        Some(title),
+        border_fg,
+        true,
+    );
+
+    let inner = rect.inner(1);
+    if inner.rows < 5 || inner_cols < 16 {
+        return;
+    }
+
+    cursor_out.visible = false;
+
+    let pad_x = inner.x + 1;
+    let content_w = inner.cols.saturating_sub(2);
+    let mut row = inner.y;
+    let div_y = inner.y + inner.rows - 3;
+    let btn_y = inner.y + inner.rows - 2;
+    let foot_y = inner.y + inner.rows - 1;
+
+    match &prompt.phase {
+        UpdatePromptPhase::Confirm { selected_button } => {
+            canvas.draw_text(
+                pad_x,
+                row,
+                content_w,
+                "A new paneo release is available on GitHub.",
+                theme.overlay_fg,
+                theme.overlay_bg,
+                cell_flags::BOLD,
+            );
+            row += 1;
+
+            if row < div_y {
+                let mut vx = pad_x;
+                vx += canvas.draw_text(
+                    vx,
+                    row,
+                    content_w.saturating_sub(vx - pad_x),
+                    "Current: ",
+                    theme.status_muted,
+                    theme.overlay_bg,
+                    0,
+                );
+                vx += canvas.draw_text(
+                    vx,
+                    row,
+                    content_w.saturating_sub(vx - pad_x),
+                    &format!("v{}", prompt.info.current_version),
+                    theme.overlay_fg,
+                    theme.overlay_bg,
+                    0,
+                );
+                vx += canvas.draw_text(
+                    vx,
+                    row,
+                    content_w.saturating_sub(vx - pad_x),
+                    "  →  Latest: ",
+                    theme.status_muted,
+                    theme.overlay_bg,
+                    0,
+                );
+                canvas.draw_text(
+                    vx,
+                    row,
+                    content_w.saturating_sub(vx - pad_x),
+                    &format!("v{}", prompt.info.latest_version),
+                    theme.mode_copy,
+                    theme.overlay_bg,
+                    cell_flags::BOLD,
+                );
+                row += 1;
+            }
+
+            if max_notes > 0 && row + 2 < div_y {
+                row += 1; // blank spacer
+                canvas.draw_text(
+                    pad_x,
+                    row,
+                    content_w,
+                    "What's new:",
+                    theme.status_muted,
+                    theme.overlay_bg,
+                    cell_flags::BOLD,
+                );
+                row += 1;
+                for note in prompt.info.notes.iter().take(max_notes) {
+                    if row >= div_y.saturating_sub(1) {
+                        break;
+                    }
+                    let line = format!("• {}", truncate_str(note, content_w.saturating_sub(2) as usize));
+                    canvas.draw_text(
+                        pad_x,
+                        row,
+                        content_w,
+                        &line,
+                        theme.overlay_fg,
+                        theme.overlay_bg,
+                        0,
+                    );
+                    row += 1;
+                }
+            }
+
+            if row < div_y {
+                let info_y = div_y.saturating_sub(1);
+                canvas.draw_text(
+                    pad_x,
+                    info_y,
+                    content_w,
+                    "Running sessions and shells stay alive during update.",
+                    theme.status_muted,
+                    theme.overlay_bg,
+                    0,
+                );
+            }
+
+            draw_horizontal_divider(canvas, inner.x, div_y, inner.cols, theme);
+            draw_modal_buttons(
+                canvas,
+                inner.x,
+                btn_y,
+                inner.cols,
+                &["Update now", "Later", "Skip version"],
+                *selected_button,
+                theme,
+                hitboxes,
+            );
+            canvas.draw_text(
+                pad_x,
+                foot_y,
+                content_w,
+                "←→ choose · Enter/y update · Esc later · s skip",
+                theme.status_muted,
+                theme.overlay_bg,
+                0,
+            );
+        }
+        UpdatePromptPhase::Installing => {
+            canvas.draw_text(
+                pad_x,
+                row,
+                content_w,
+                &format!("Downloading & verifying v{}...", prompt.info.latest_version),
+                theme.accent,
+                theme.overlay_bg,
+                cell_flags::BOLD,
+            );
+            row += 1;
+            if row < div_y {
+                canvas.draw_text(
+                    pad_x,
+                    row,
+                    content_w,
+                    "Running sessions and shells will be preserved automatically.",
+                    theme.overlay_fg,
+                    theme.overlay_bg,
+                    0,
+                );
+                row += 1;
+            }
+            if row < div_y {
+                canvas.draw_text(
+                    pad_x,
+                    row,
+                    content_w,
+                    "Press Esc to hide while the update finishes in the background.",
+                    theme.status_muted,
+                    theme.overlay_bg,
+                    0,
+                );
+            }
+
+            draw_horizontal_divider(canvas, inner.x, div_y, inner.cols, theme);
+            draw_modal_buttons(
+                canvas,
+                inner.x,
+                btn_y,
+                inner.cols,
+                &["Hide to background"],
+                0,
+                theme,
+                hitboxes,
+            );
+            canvas.draw_text(
+                pad_x,
+                foot_y,
+                content_w,
+                "Esc hide · paneo will hot-reload automatically when ready",
+                theme.status_muted,
+                theme.overlay_bg,
+                0,
+            );
+        }
+        UpdatePromptPhase::Error {
+            message,
+            selected_button,
+        } => {
+            canvas.draw_text(
+                pad_x,
+                row,
+                content_w,
+                &format!("Could not install v{}:", prompt.info.latest_version),
+                theme.mode_locked,
+                theme.overlay_bg,
+                cell_flags::BOLD,
+            );
+            row += 1;
+
+            // Wrap error text across available lines cleanly.
+            let max_w = content_w.max(1) as usize;
+            let mut remaining = message.as_str();
+            while !remaining.is_empty() && row < div_y {
+                let take = remaining
+                    .char_indices()
+                    .nth(max_w)
+                    .map(|(i, _)| i)
+                    .unwrap_or(remaining.len());
+                let chunk = &remaining[..take];
+                canvas.draw_text(
+                    pad_x,
+                    row,
+                    content_w,
+                    chunk,
+                    theme.overlay_fg,
+                    theme.overlay_bg,
+                    0,
+                );
+                remaining = &remaining[take..];
+                row += 1;
+            }
+
+            draw_horizontal_divider(canvas, inner.x, div_y, inner.cols, theme);
+            draw_modal_buttons(
+                canvas,
+                inner.x,
+                btn_y,
+                inner.cols,
+                &["Retry", "Close"],
+                *selected_button,
+                theme,
+                hitboxes,
+            );
+            canvas.draw_text(
+                pad_x,
+                foot_y,
+                content_w,
+                "←→ choose · Enter confirm · Esc close",
+                theme.status_muted,
+                theme.overlay_bg,
+                0,
+            );
+        }
+    }
+}
+
+fn draw_horizontal_divider(canvas: &mut Canvas, x: u16, y: u16, cols: u16, theme: &ResolvedTheme) {
+    for dx in 0..cols {
+        canvas.set(
+            x + dx,
+            y,
+            Cell {
+                ch: '─',
+                fg: theme.border_inactive,
+                bg: theme.overlay_bg,
+                underline_color: None,
+                flags: 0,
+            },
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_modal_buttons(
+    canvas: &mut Canvas,
+    x: u16,
+    y: u16,
+    cols: u16,
+    labels: &[&str],
+    selected: usize,
+    theme: &ResolvedTheme,
+    hitboxes: &mut ModalListHitboxes,
+) {
+    let mut bx = x + 1;
+    let max_x = x + cols;
+    for (idx, label) in labels.iter().enumerate() {
+        let is_selected = idx == selected;
+        let text = if is_selected {
+            format!(" ▸ {label} ")
+        } else {
+            format!(" [ {label} ] ")
+        };
+        let (fg, bg, flags) = if is_selected {
+            (theme.accent_fg, theme.accent, cell_flags::BOLD)
+        } else {
+            (theme.overlay_fg, theme.overlay_bg, 0)
+        };
+        let avail = max_x.saturating_sub(bx);
+        if avail < 4 {
+            break;
+        }
+        let start = bx;
+        let drawn = canvas.draw_text(bx, y, avail, &text, fg, bg, flags);
+        hitboxes.rows.push(ModalRowHitbox {
+            item_index: idx,
+            row: y,
+            x_start: start,
+            x_end: start + drawn,
+        });
+        bx += drawn + 2;
     }
 }
 

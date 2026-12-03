@@ -1,0 +1,694 @@
+use std::cmp::Ordering;
+use std::fs::File;
+use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail};
+use paneo_core::UpdateInfo;
+use serde::Deserialize;
+use tokio::process::Command;
+
+const DEFAULT_RELEASES_API: &str = "https://api.github.com/repos/jukefr/paneo/releases";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SemVer {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+    pub pre: Vec<PreIdent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreIdent {
+    Num(u64),
+    Str(String),
+}
+
+impl Ord for PreIdent {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (PreIdent::Num(a), PreIdent::Num(b)) => a.cmp(b),
+            (PreIdent::Num(_), PreIdent::Str(_)) => Ordering::Less,
+            (PreIdent::Str(_), PreIdent::Num(_)) => Ordering::Greater,
+            (PreIdent::Str(a), PreIdent::Str(b)) => a.cmp(b),
+        }
+    }
+}
+
+impl PartialOrd for PreIdent {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SemVer {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.major
+            .cmp(&other.major)
+            .then_with(|| self.minor.cmp(&other.minor))
+            .then_with(|| self.patch.cmp(&other.patch))
+            .then_with(|| match (self.pre.is_empty(), other.pre.is_empty()) {
+                (true, true) => Ordering::Equal,
+                (true, false) => Ordering::Greater,
+                (false, true) => Ordering::Less,
+                (false, false) => self.pre.cmp(&other.pre),
+            })
+    }
+}
+
+impl PartialOrd for SemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl SemVer {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        let no_prefix = trimmed
+            .strip_prefix('v')
+            .or_else(|| trimmed.strip_prefix('V'))
+            .unwrap_or(trimmed);
+        // Strip optional build metadata (+...)
+        let no_build = no_prefix.split('+').next()?;
+        let (core, pre_str) = match no_build.split_once('-') {
+            Some((c, p)) => (c, Some(p)),
+            None => (no_build, None),
+        };
+        let mut parts = core.split('.');
+        let major = parts.next()?.parse::<u64>().ok()?;
+        let minor = parts.next()?.parse::<u64>().ok()?;
+        let patch = parts.next()?.parse::<u64>().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        let pre = match pre_str {
+            None => Vec::new(),
+            Some(p) => {
+                if p.is_empty() {
+                    return None;
+                }
+                let mut idents = Vec::new();
+                for ident in p.split('.') {
+                    if ident.is_empty() {
+                        return None;
+                    }
+                    if let Ok(n) = ident.parse::<u64>() {
+                        idents.push(PreIdent::Num(n));
+                    } else {
+                        idents.push(PreIdent::Str(ident.to_string()));
+                    }
+                }
+                idents
+            }
+        };
+        Some(Self {
+            major,
+            minor,
+            patch,
+            pre,
+        })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubRelease {
+    tag_name: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    html_url: String,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    assets: Vec<GitHubAsset>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubAsset {
+    name: String,
+    browser_download_url: String,
+}
+
+pub fn current_target_triple() -> Option<&'static str> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    match std::env::consts::ARCH {
+        "x86_64" => Some("x86_64-unknown-linux-gnu"),
+        "aarch64" => Some("aarch64-unknown-linux-gnu"),
+        _ => None,
+    }
+}
+
+pub fn select_newer_release(
+    releases_json: &str,
+    current_version: &str,
+    target_triple: &str,
+) -> Result<Option<UpdateInfo>> {
+    let current = SemVer::parse(current_version)
+        .with_context(|| format!("invalid current paneo version '{current_version}'"))?;
+    let releases: Vec<GitHubRelease> =
+        serde_json::from_str(releases_json).context("failed to parse GitHub releases JSON")?;
+
+    let asset_suffix = format!("{target_triple}.tar.gz");
+    let mut best: Option<(SemVer, UpdateInfo)> = None;
+
+    for rel in releases {
+        if rel.draft {
+            continue;
+        }
+        let Some(ver) = SemVer::parse(&rel.tag_name) else {
+            continue;
+        };
+        if ver <= current {
+            continue;
+        }
+        let Some(asset) = rel
+            .assets
+            .iter()
+            .find(|a| a.name.ends_with(&asset_suffix) && !a.browser_download_url.is_empty())
+        else {
+            continue;
+        };
+
+        let sha256_url = rel
+            .assets
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"))
+            .map(|a| a.browser_download_url.clone());
+
+        let latest_version = rel
+            .tag_name
+            .strip_prefix('v')
+            .or_else(|| rel.tag_name.strip_prefix('V'))
+            .unwrap_or(&rel.tag_name)
+            .to_string();
+
+        let notes = extract_release_notes(rel.body.as_deref().unwrap_or_default());
+        let info = UpdateInfo {
+            current_version: current_version.trim_start_matches(['v', 'V']).to_string(),
+            latest_version,
+            tag: rel.tag_name,
+            asset_url: asset.browser_download_url.clone(),
+            asset_name: asset.name.clone(),
+            sha256_url,
+            release_url: rel.html_url,
+            notes,
+        };
+
+        if best.as_ref().is_none_or(|(best_ver, _)| ver > *best_ver) {
+            best = Some((ver, info));
+        }
+    }
+
+    Ok(best.map(|(_, info)| info))
+}
+
+fn extract_release_notes(body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut in_code_block = false;
+    for raw_line in body.lines() {
+        let line = raw_line.trim();
+        if line.starts_with("```") {
+            in_code_block = !in_code_block;
+            continue;
+        }
+        if in_code_block || line.is_empty() || line.starts_with('#') || line.starts_with("---") {
+            continue;
+        }
+        if line.starts_with("> [!") || line.starts_with("curl ") {
+            continue;
+        }
+        let stripped = line
+            .strip_prefix("- ")
+            .or_else(|| line.strip_prefix("* "))
+            .or_else(|| line.strip_prefix("• "))
+            .unwrap_or(line)
+            .trim();
+        let cleaned = stripped
+            .replace("**", "")
+            .replace('`', "")
+            .trim()
+            .to_string();
+        if cleaned.is_empty() || cleaned.to_ascii_lowercase().starts_with("full changelog:") {
+            continue;
+        }
+        out.push(cleaned);
+        if out.len() >= 4 {
+            break;
+        }
+    }
+    out
+}
+
+pub async fn check_github_releases(current_version: &str) -> Result<Option<UpdateInfo>> {
+    let Some(target) = current_target_triple() else {
+        return Ok(None);
+    };
+    let url = std::env::var("PANEO_UPDATE_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_RELEASES_API.to_string());
+
+    let output = Command::new("curl")
+        .args([
+            "-fsSL",
+            "--connect-timeout",
+            "5",
+            "--max-time",
+            "12",
+            "-H",
+            "Accept: application/vnd.github+json",
+            "-H",
+            &format!("User-Agent: paneo/{current_version}"),
+            &url,
+        ])
+        .output()
+        .await
+        .context("failed to run curl to check GitHub releases")?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let msg = stderr.trim();
+        if msg.is_empty() {
+            bail!("GitHub release check exited with {}", output.status);
+        } else {
+            bail!("{msg}");
+        }
+    }
+
+    let body = String::from_utf8(output.stdout).context("GitHub API returned non-UTF-8 response")?;
+    select_newer_release(&body, current_version, target)
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+pub async fn download_and_install_update(info: &UpdateInfo, target_exe: &Path) -> Result<PathBuf> {
+    let target_dir = target_exe
+        .parent()
+        .context("cannot determine install directory of running paneo binary")?;
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let work_dir = std::env::temp_dir().join(format!("paneo-update-{}-{stamp}", std::process::id()));
+    std::fs::create_dir_all(&work_dir)
+        .with_context(|| format!("failed to create temp dir {}", work_dir.display()))?;
+    let _guard = TempDirGuard(work_dir.clone());
+
+    let tarball_path = work_dir.join(&info.asset_name);
+    curl_download(&info.asset_url, &tarball_path).await?;
+
+    if let Some(sums_url) = &info.sha256_url {
+        let sums_path = work_dir.join("SHA256SUMS.txt");
+        curl_download(sums_url, &sums_path).await?;
+        verify_sha256(&tarball_path, &sums_path, &info.asset_name).await?;
+    }
+
+    let extract_dir = work_dir.join("extract");
+    std::fs::create_dir_all(&extract_dir)?;
+    let tar_out = Command::new("tar")
+        .arg("-xzf")
+        .arg(&tarball_path)
+        .arg("-C")
+        .arg(&extract_dir)
+        .output()
+        .await
+        .context("failed to run tar to unpack release archive")?;
+    if !tar_out.status.success() {
+        let stderr = String::from_utf8_lossy(&tar_out.stderr);
+        bail!("failed to extract release archive: {}", stderr.trim());
+    }
+
+    let extracted_bin = find_extracted_binary(&extract_dir)
+        .context("paneo executable not found inside downloaded release archive")?;
+    verify_elf_executable(&extracted_bin)?;
+    std::fs::set_permissions(&extracted_bin, std::fs::Permissions::from_mode(0o755))?;
+
+    // Smoke-test the downloaded binary before replacing the installed executable.
+    let smoke = Command::new(&extracted_bin)
+        .arg("--version")
+        .output()
+        .await
+        .context("failed to verify downloaded paneo executable")?;
+    if !smoke.status.success() {
+        bail!(
+            "downloaded paneo binary failed --version check (status {})",
+            smoke.status
+        );
+    }
+
+    // Atomic replacement via sibling temp file inside the install directory avoids ETXTBSY.
+    let staged_path = target_dir.join(format!(".paneo.update.{}.{stamp}", std::process::id()));
+    if let Err(e) = std::fs::copy(&extracted_bin, &staged_path) {
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            bail!(
+                "Cannot write to {} (permission denied)",
+                target_dir.display()
+            );
+        }
+        return Err(e).with_context(|| {
+            format!("failed to stage updated binary in {}", target_dir.display())
+        });
+    }
+    if let Err(e) = std::fs::set_permissions(&staged_path, std::fs::Permissions::from_mode(0o755)) {
+        let _ = std::fs::remove_file(&staged_path);
+        return Err(e.into());
+    }
+    if let Err(e) = std::fs::rename(&staged_path, target_exe) {
+        let _ = std::fs::remove_file(&staged_path);
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            bail!(
+                "Cannot overwrite {} (permission denied)",
+                target_exe.display()
+            );
+        }
+        return Err(e).with_context(|| {
+            format!("failed to replace {}", target_exe.display())
+        });
+    }
+
+    Ok(target_exe.to_path_buf())
+}
+
+async fn curl_download(url: &str, dest: &Path) -> Result<()> {
+    let out = Command::new("curl")
+        .args([
+            "-fsSL",
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            "120",
+            "-H",
+            &format!("User-Agent: paneo/{}", env!("CARGO_PKG_VERSION")),
+            url,
+            "-o",
+        ])
+        .arg(dest)
+        .output()
+        .await
+        .with_context(|| format!("failed to run curl for {url}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let msg = stderr.trim();
+        if msg.is_empty() {
+            bail!("download failed ({})", out.status);
+        } else {
+            bail!("download failed: {msg}");
+        }
+    }
+    Ok(())
+}
+
+async fn verify_sha256(tarball_path: &Path, sums_path: &Path, asset_name: &str) -> Result<()> {
+    let sums_raw = std::fs::read_to_string(sums_path).context("failed to read SHA256SUMS.txt")?;
+    let expected = sums_raw.lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        let digest = parts.next()?;
+        let name = parts.next()?.trim_start_matches('*');
+        if name == asset_name {
+            Some(digest.to_ascii_lowercase())
+        } else {
+            None
+        }
+    });
+    let Some(expected_digest) = expected else {
+        bail!("SHA256SUMS.txt does not contain checksum for {asset_name}");
+    };
+
+    let out = Command::new("sha256sum")
+        .arg(tarball_path)
+        .output()
+        .await
+        .context("failed to run sha256sum to verify downloaded archive")?;
+    if !out.status.success() {
+        bail!("sha256sum failed with status {}", out.status);
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let actual_digest = stdout
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if actual_digest != expected_digest {
+        bail!("SHA-256 checksum mismatch for {asset_name}");
+    }
+    Ok(())
+}
+
+fn find_extracted_binary(dir: &Path) -> Option<PathBuf> {
+    let direct = dir.join("paneo");
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            let nested = path.join("paneo");
+            if nested.is_file() {
+                return Some(nested);
+            }
+        }
+    }
+    None
+}
+
+fn verify_elf_executable(path: &Path) -> Result<()> {
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_file() || meta.len() < 64 {
+        bail!("downloaded paneo binary is incomplete or invalid");
+    }
+    let mut magic = [0u8; 4];
+    let mut f = File::open(path)?;
+    f.read_exact(&mut magic)?;
+    if &magic != b"\x7fELF" {
+        bail!("downloaded paneo file is not a Linux ELF executable");
+    }
+    Ok(())
+}
+
+fn skipped_version_path() -> Option<PathBuf> {
+    dirs::state_dir()
+        .or_else(dirs::cache_dir)
+        .map(|d| d.join("paneo").join("skipped-update"))
+}
+
+pub fn load_skipped_version() -> Option<String> {
+    let path = skipped_version_path()?;
+    let raw = std::fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+pub fn save_skipped_version(tag: &str) -> Result<()> {
+    let Some(path) = skipped_version_path() else {
+        return Ok(());
+    };
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&path, format!("{}\n", tag.trim()))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semver_ordering_handles_alphas_betas_and_stable() {
+        let a1 = SemVer::parse("v0.1.0-alpha.1").unwrap();
+        let a2 = SemVer::parse("0.1.0-alpha.2").unwrap();
+        let a10 = SemVer::parse("v0.1.0-alpha.10").unwrap();
+        let b1 = SemVer::parse("v0.1.0-beta.1").unwrap();
+        let stable = SemVer::parse("v0.1.0").unwrap();
+        let next = SemVer::parse("v0.2.0-alpha.1").unwrap();
+
+        assert!(a1 < a2);
+        assert!(a2 < a10);
+        assert!(a10 < b1);
+        assert!(b1 < stable);
+        assert!(stable < next);
+        assert_eq!(SemVer::parse("v0.1.0-alpha.2+build.9"), Some(a2));
+    }
+
+    #[test]
+    fn select_newer_release_picks_highest_matching_asset_and_skips_drafts() {
+        let json = r###"[
+          {
+            "tag_name": "v0.1.0-alpha.9",
+            "draft": true,
+            "html_url": "https://github.com/jukefr/paneo/releases/tag/v0.1.0-alpha.9",
+            "body": "- Draft change",
+            "assets": [
+              {
+                "name": "paneo-v0.1.0-alpha.9-x86_64-unknown-linux-gnu.tar.gz",
+                "browser_download_url": "https://example.invalid/draft.tar.gz"
+              }
+            ]
+          },
+          {
+            "tag_name": "v0.1.0-alpha.1",
+            "draft": false,
+            "html_url": "https://github.com/jukefr/paneo/releases/tag/v0.1.0-alpha.1",
+            "body": "- Initial release",
+            "assets": [
+              {
+                "name": "paneo-v0.1.0-alpha.1-x86_64-unknown-linux-gnu.tar.gz",
+                "browser_download_url": "https://example.invalid/a1.tar.gz"
+              }
+            ]
+          },
+          {
+            "tag_name": "v0.1.0-alpha.2",
+            "draft": false,
+            "html_url": "https://github.com/jukefr/paneo/releases/tag/v0.1.0-alpha.2",
+            "body": "## What's changed\n- **Fix Tab bell** jumping focus\n- Replace single pane on `paneo grab`\n- Add in-app update popup\n",
+            "assets": [
+              {
+                "name": "paneo-v0.1.0-alpha.2-x86_64-unknown-linux-gnu.tar.gz",
+                "browser_download_url": "https://example.invalid/a2.tar.gz"
+              },
+              {
+                "name": "SHA256SUMS.txt",
+                "browser_download_url": "https://example.invalid/SHA256SUMS.txt"
+              }
+            ]
+          }
+        ]"###;
+
+        let found = select_newer_release(json, "0.1.0-alpha.1", "x86_64-unknown-linux-gnu")
+            .unwrap()
+            .expect("should detect v0.1.0-alpha.2");
+        assert_eq!(found.tag, "v0.1.0-alpha.2");
+        assert_eq!(found.latest_version, "0.1.0-alpha.2");
+        assert_eq!(found.current_version, "0.1.0-alpha.1");
+        assert_eq!(found.asset_url, "https://example.invalid/a2.tar.gz");
+        assert_eq!(
+            found.sha256_url.as_deref(),
+            Some("https://example.invalid/SHA256SUMS.txt")
+        );
+        assert_eq!(
+            found.notes,
+            vec![
+                "Fix Tab bell jumping focus",
+                "Replace single pane on paneo grab",
+                "Add in-app update popup",
+            ]
+        );
+
+        // Already on alpha.2 -> returns None.
+        let none =
+            select_newer_release(json, "0.1.0-alpha.2", "x86_64-unknown-linux-gnu").unwrap();
+        assert!(none.is_none());
+
+        // Unsupported arch without matching asset -> returns None.
+        let missing_arch =
+            select_newer_release(json, "0.1.0-alpha.1", "aarch64-unknown-linux-gnu").unwrap();
+        assert!(missing_arch.is_none());
+    }
+
+    #[tokio::test]
+    async fn download_and_install_verifies_sha256_and_atomically_replaces_binary() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("paneo-upd-e2e-{}-{stamp}", std::process::id()));
+        let _guard = TempDirGuard(root.clone());
+        let src_dir = root.join("src");
+        let dist_dir = root.join("dist");
+        let install_dir = root.join("bin");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dist_dir).unwrap();
+        std::fs::create_dir_all(&install_dir).unwrap();
+
+        // Use /bin/true (real Linux ELF executable that accepts --version and exits 0) as payload.
+        let true_bin = Path::new("/usr/bin/true");
+        if !true_bin.is_file() {
+            return;
+        }
+        std::fs::copy(true_bin, src_dir.join("paneo")).unwrap();
+        std::fs::set_permissions(src_dir.join("paneo"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+
+        let asset_name = "paneo-v9.9.9-x86_64-unknown-linux-gnu.tar.gz";
+        let tarball = dist_dir.join(asset_name);
+        let tar_status = Command::new("tar")
+            .arg("-czf")
+            .arg(&tarball)
+            .arg("-C")
+            .arg(&src_dir)
+            .arg("paneo")
+            .status()
+            .await
+            .unwrap();
+        assert!(tar_status.success());
+
+        // Compute real SHA256SUMS.txt.
+        let sum_out = Command::new("sha256sum")
+            .arg(&tarball)
+            .output()
+            .await
+            .unwrap();
+        assert!(sum_out.status.success());
+        let digest = String::from_utf8_lossy(&sum_out.stdout)
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_string();
+        let sums_file = dist_dir.join("SHA256SUMS.txt");
+        std::fs::write(&sums_file, format!("{digest}  {asset_name}\n")).unwrap();
+
+        // Pre-populate an old placeholder binary at install_dir/paneo.
+        let target_exe = install_dir.join("paneo");
+        std::fs::write(&target_exe, b"old-binary-bytes").unwrap();
+
+        let info = UpdateInfo {
+            current_version: "0.1.0-alpha.1".into(),
+            latest_version: "9.9.9".into(),
+            tag: "v9.9.9".into(),
+            asset_url: format!("file://{}", tarball.display()),
+            asset_name: asset_name.into(),
+            sha256_url: Some(format!("file://{}", sums_file.display())),
+            release_url: "https://example.invalid/release".into(),
+            notes: vec!["Test update".into()],
+        };
+
+        let installed = download_and_install_update(&info, &target_exe)
+            .await
+            .expect("update install should succeed");
+        assert_eq!(installed, target_exe);
+        let bytes = std::fs::read(&target_exe).unwrap();
+        assert_eq!(&bytes[..4], b"\x7fELF");
+
+        // Tampered checksum must fail and leave target_exe intact.
+        std::fs::write(
+            &sums_file,
+            format!("0000000000000000000000000000000000000000000000000000000000000000  {asset_name}\n"),
+        )
+        .unwrap();
+        let err = download_and_install_update(&info, &target_exe)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("checksum mismatch"),
+            "unexpected error: {err}"
+        );
+    }
+}

@@ -558,6 +558,7 @@ pub const ALL_ACTION_NAMES: &[&str] = &[
     "yank_last_output",
     "reload_config",
     "reload_server",
+    "check_for_updates",
     "detach",
     "quit_server",
 ];
@@ -606,6 +607,7 @@ pub fn parse_action(raw: &str) -> Result<Action, ConfigError> {
         "yank_last_output" | "yank_last_command_output" => Action::YankLastCommandOutput,
         "reload_config" => Action::ReloadConfig,
         "reload_server" | "hot_reload" | "upgrade_server" => Action::ReloadServer,
+        "check_for_updates" | "check_updates" | "update" => Action::CheckForUpdates,
         "quit_server" => Action::QuitServer,
         "noop" | "none" | "unbind" => Action::Noop,
         other if other.starts_with("tab_") => {

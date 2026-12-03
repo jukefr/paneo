@@ -1,4 +1,5 @@
 mod pty;
+mod updater;
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -14,7 +15,7 @@ use anyhow::{Context, Result, bail};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use paneo_config::{Config, parse_action};
 use paneo_core::snapshot::PaneoSnapshot;
-use paneo_core::{AdoptTarget, CoreEffect, PaneoState};
+use paneo_core::{AdoptTarget, CoreEffect, PaneoState, UpdateInfo};
 use paneo_protocol::{
     Action, CLIENT_MAGIC, ClientId, ClientMessage, JsonRpcRequest, JsonRpcResponse, PaneId,
     ServerMessage, Size, SplitAxis, read_frame, write_frame, write_json_line,
@@ -105,6 +106,12 @@ fn stat_executable_elf(path: &Path) -> Option<BinaryStamp> {
     })
 }
 
+struct UpdateRuntime {
+    check_in_flight: bool,
+    install_in_flight: bool,
+    skipped_tag: Option<String>,
+}
+
 enum LoopControl {
     Continue,
     Shutdown,
@@ -139,6 +146,15 @@ pub(crate) enum ServerEvent {
         reply: oneshot::Sender<JsonRpcResponse>,
     },
     ConfigChanged,
+    UpdateCheckResult {
+        manual: bool,
+        client_id: Option<ClientId>,
+        result: Result<Option<UpdateInfo>, String>,
+    },
+    UpdateInstallResult {
+        version: String,
+        result: Result<PathBuf, String>,
+    },
 }
 
 pub async fn run_server(socket_path: PathBuf, restore_path: Option<PathBuf>) -> Result<()> {
@@ -193,6 +209,21 @@ pub async fn run_server(socket_path: PathBuf, restore_path: Option<PathBuf>) -> 
     let mut binary_check_interval = tokio::time::interval(Duration::from_secs(1));
     binary_check_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    let mut update_rt = UpdateRuntime {
+        check_in_flight: false,
+        install_in_flight: false,
+        skipped_tag: updater::load_skipped_version(),
+    };
+    let auto_check_allowed = !cfg!(test) && std::env::var_os("PANEO_NO_UPDATE_CHECK").is_none();
+    let mut initial_update_check_done = is_restore || !auto_check_allowed;
+    let initial_update_sleep = tokio::time::sleep(Duration::from_secs(3));
+    tokio::pin!(initial_update_sleep);
+    let mut update_check_interval = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(6 * 3600),
+        Duration::from_secs(6 * 3600),
+    );
+    update_check_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
     let mut pending_reload: Option<(Option<String>, bool)> = None;
 
     loop {
@@ -222,13 +253,18 @@ pub async fn run_server(socket_path: PathBuf, restore_path: Option<PathBuf>) -> 
                                 if let Some(banner) = pending_reload_banner.take() {
                                     state.set_client_toast(cid, banner);
                                 }
+                                let mut wizard_opened = false;
                                 if first_launch_wizard_pending {
                                     first_launch_wizard_pending = false;
                                     let config_missing = state.config.source_path.is_none()
                                         && Config::default_path().is_none_or(|p| !p.exists());
                                     if force_wizard || config_missing {
                                         state.open_config_wizard(cid);
+                                        wizard_opened = true;
                                     }
+                                }
+                                if !wizard_opened && state.config.general.check_for_updates {
+                                    state.maybe_show_pending_update(cid);
                                 }
                                 control = apply_effects(
                                     effects,
@@ -239,6 +275,7 @@ pub async fn run_server(socket_path: PathBuf, restore_path: Option<PathBuf>) -> 
                                     &event_tx,
                                     &mut watcher,
                                     &mut last_self_save,
+                                    &mut update_rt,
                                 );
                                 let _ = reply.send(Ok(cid));
                                 flush_renders(&mut state, &client_senders);
@@ -274,6 +311,7 @@ pub async fn run_server(socket_path: PathBuf, restore_path: Option<PathBuf>) -> 
                             &event_tx,
                             &mut watcher,
                             &mut last_self_save,
+                            &mut update_rt,
                         );
                         if state.take_dirty() {
                             flush_renders(&mut state, &client_senders);
@@ -294,6 +332,7 @@ pub async fn run_server(socket_path: PathBuf, restore_path: Option<PathBuf>) -> 
                             &event_tx,
                             &mut watcher,
                             &mut last_self_save,
+                            &mut update_rt,
                         );
                     }
                     ServerEvent::PtyExited { pane_id } => {
@@ -308,6 +347,7 @@ pub async fn run_server(socket_path: PathBuf, restore_path: Option<PathBuf>) -> 
                             &event_tx,
                             &mut watcher,
                             &mut last_self_save,
+                            &mut update_rt,
                         );
                         flush_renders(&mut state, &client_senders);
                     }
@@ -331,6 +371,7 @@ pub async fn run_server(socket_path: PathBuf, restore_path: Option<PathBuf>) -> 
                             &event_tx,
                             &mut watcher,
                             &mut last_self_save,
+                            &mut update_rt,
                         );
                         if state.take_dirty() {
                             flush_renders(&mut state, &client_senders);
@@ -354,6 +395,7 @@ pub async fn run_server(socket_path: PathBuf, restore_path: Option<PathBuf>) -> 
                                     &event_tx,
                                     &mut watcher,
                                     &mut last_self_save,
+                                    &mut update_rt,
                                 );
                                 state.broadcast_toast("Config reloaded");
                                 flush_renders(&mut state, &client_senders);
@@ -361,6 +403,68 @@ pub async fn run_server(socket_path: PathBuf, restore_path: Option<PathBuf>) -> 
                             Err(e) => {
                                 warn!("config reload failed: {e}");
                                 state.broadcast_toast(&format!("Config error: {e}"));
+                                flush_renders(&mut state, &client_senders);
+                            }
+                        }
+                    }
+                    ServerEvent::UpdateCheckResult {
+                        manual,
+                        client_id,
+                        result,
+                    } => {
+                        update_rt.check_in_flight = false;
+                        match result {
+                            Ok(Some(info)) => {
+                                let skipped = !manual
+                                    && update_rt.skipped_tag.as_deref() == Some(info.tag.as_str());
+                                let disabled = !manual && !state.config.general.check_for_updates;
+                                if !skipped && !disabled {
+                                    info!(
+                                        "GitHub release update available: v{} -> v{}",
+                                        info.current_version, info.latest_version
+                                    );
+                                    state.notify_update_available(info, manual, client_id);
+                                    flush_renders(&mut state, &client_senders);
+                                }
+                            }
+                            Ok(None) => {
+                                if manual {
+                                    state.notify_up_to_date(client_id, env!("CARGO_PKG_VERSION"));
+                                    flush_renders(&mut state, &client_senders);
+                                }
+                            }
+                            Err(err) => {
+                                if manual {
+                                    let msg = format!("Update check failed: {err}");
+                                    if let Some(cid) = client_id {
+                                        state.set_client_toast(cid, msg);
+                                    } else {
+                                        state.broadcast_toast(&msg);
+                                    }
+                                    flush_renders(&mut state, &client_senders);
+                                } else {
+                                    debug!("background GitHub update check failed: {err}");
+                                }
+                            }
+                        }
+                    }
+                    ServerEvent::UpdateInstallResult { version, result } => {
+                        update_rt.install_in_flight = false;
+                        match result {
+                            Ok(bin_path) => {
+                                info!(
+                                    "installed paneo v{version} to {}, hot-reloading daemon in place",
+                                    bin_path.display()
+                                );
+                                pending_reload = Some((
+                                    Some(bin_path.to_string_lossy().into_owned()),
+                                    true,
+                                ));
+                                break;
+                            }
+                            Err(err) => {
+                                warn!("failed to install paneo v{version}: {err}");
+                                state.notify_update_error(err);
                                 flush_renders(&mut state, &client_senders);
                             }
                         }
@@ -384,7 +488,8 @@ pub async fn run_server(socket_path: PathBuf, restore_path: Option<PathBuf>) -> 
                 }
             }
             _ = binary_check_interval.tick() => {
-                if let (Some(exe_path), Some(initial)) = (watched_exe.as_deref(), startup_stamp)
+                if !update_rt.install_in_flight
+                    && let (Some(exe_path), Some(initial)) = (watched_exe.as_deref(), startup_stamp)
                     && let Some(current) = stat_executable_elf(exe_path)
                 {
                     if current != initial {
@@ -413,6 +518,25 @@ pub async fn run_server(socket_path: PathBuf, restore_path: Option<PathBuf>) -> 
                     } else {
                         seen_new_stamp = None;
                     }
+                }
+            }
+            () = &mut initial_update_sleep, if !initial_update_check_done => {
+                initial_update_check_done = true;
+                if state.config.general.check_for_updates
+                    && !update_rt.check_in_flight
+                    && !update_rt.install_in_flight
+                {
+                    update_rt.check_in_flight = true;
+                    spawn_update_check(event_tx.clone(), false, None);
+                }
+            }
+            _ = update_check_interval.tick(), if auto_check_allowed => {
+                if state.config.general.check_for_updates
+                    && !update_rt.check_in_flight
+                    && !update_rt.install_in_flight
+                {
+                    update_rt.check_in_flight = true;
+                    spawn_update_check(event_tx.clone(), false, None);
                 }
             }
             _ = tokio::signal::ctrl_c() => {
@@ -644,6 +768,7 @@ fn apply_effects(
     event_tx: &mpsc::Sender<ServerEvent>,
     watcher: &mut Option<RecommendedWatcher>,
     last_self_save: &mut Option<Instant>,
+    update_rt: &mut UpdateRuntime,
 ) -> LoopControl {
     let mut control = LoopControl::Continue;
     for eff in effects {
@@ -730,12 +855,72 @@ fn apply_effects(
             CoreEffect::ReloadServer { binary_path } => {
                 control = LoopControl::HotReload { binary_path };
             }
+            CoreEffect::CheckForUpdates { client_id, manual } => {
+                if !update_rt.check_in_flight && !update_rt.install_in_flight {
+                    update_rt.check_in_flight = true;
+                    spawn_update_check(event_tx.clone(), manual, client_id);
+                }
+            }
+            CoreEffect::InstallUpdate { info } => {
+                if !update_rt.install_in_flight {
+                    match resolve_reload_binary(None) {
+                        Ok(target_exe) => {
+                            update_rt.install_in_flight = true;
+                            spawn_update_install(event_tx.clone(), *info, target_exe);
+                        }
+                        Err(e) => {
+                            state.notify_update_error(e.to_string());
+                        }
+                    }
+                }
+            }
+            CoreEffect::SkipUpdateVersion { tag } => {
+                update_rt.skipped_tag = Some(tag.clone());
+                if let Err(e) = updater::save_skipped_version(&tag) {
+                    warn!("failed to save skipped update version '{tag}': {e}");
+                }
+            }
             CoreEffect::ShutdownServer => {
                 control = LoopControl::Shutdown;
             }
         }
     }
     control
+}
+
+fn spawn_update_check(
+    event_tx: mpsc::Sender<ServerEvent>,
+    manual: bool,
+    client_id: Option<ClientId>,
+) {
+    tokio::spawn(async move {
+        let result = updater::check_github_releases(env!("CARGO_PKG_VERSION"))
+            .await
+            .map_err(|e| e.to_string());
+        let _ = event_tx
+            .send(ServerEvent::UpdateCheckResult {
+                manual,
+                client_id,
+                result,
+            })
+            .await;
+    });
+}
+
+fn spawn_update_install(
+    event_tx: mpsc::Sender<ServerEvent>,
+    info: UpdateInfo,
+    target_exe: PathBuf,
+) {
+    tokio::spawn(async move {
+        let version = info.latest_version.clone();
+        let result = updater::download_and_install_update(&info, &target_exe)
+            .await
+            .map_err(|e| e.to_string());
+        let _ = event_tx
+            .send(ServerEvent::UpdateInstallResult { version, result })
+            .await;
+    });
 }
 
 fn flush_renders(

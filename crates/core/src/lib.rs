@@ -25,7 +25,9 @@ use crate::compositor::{
 use crate::layout::{DividerHit, LayoutNode, centered_float_rect, positioned_float_rect};
 use crate::overlay::{
     ClientMode, ConfigPanelState, CopyModeState, PaletteState, RenameSessionState, SwitcherState,
+    UpdatePromptPhase, UpdatePromptState,
 };
+pub use crate::overlay::UpdateInfo;
 use crate::snapshot::{PaneSnapshot, PaneoSnapshot, SessionSnapshot, TabSnapshot};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +75,16 @@ pub enum CoreEffect {
     SaveConfig(Box<ConfigFile>),
     ReloadServer {
         binary_path: Option<String>,
+    },
+    CheckForUpdates {
+        client_id: Option<ClientId>,
+        manual: bool,
+    },
+    InstallUpdate {
+        info: Box<UpdateInfo>,
+    },
+    SkipUpdateVersion {
+        tag: String,
     },
     ShutdownServer,
 }
@@ -206,6 +218,9 @@ pub struct PaneoState {
     pub panes: HashMap<PaneId, Pane>,
     pub clients: HashMap<ClientId, ClientView>,
     last_active_client: Option<ClientId>,
+    available_update: Option<UpdateInfo>,
+    prompted_update_tag: Option<String>,
+    update_installing: bool,
     dirty: bool,
 }
 
@@ -222,6 +237,9 @@ impl PaneoState {
             panes: HashMap::new(),
             clients: HashMap::new(),
             last_active_client: None,
+            available_update: None,
+            prompted_update_tag: None,
+            update_installing: false,
             dirty: true,
         }
     }
@@ -343,6 +361,9 @@ impl PaneoState {
             panes,
             clients: HashMap::new(),
             last_active_client: None,
+            available_update: None,
+            prompted_update_tag: None,
+            update_installing: false,
             dirty: true,
         }
     }
@@ -1111,7 +1132,7 @@ impl PaneoState {
                 }
                 Vec::new()
             }
-            ClientMode::CopyMode(_) => Vec::new(),
+            ClientMode::CopyMode(_) | ClientMode::UpdatePrompt(_) => Vec::new(),
             ClientMode::Normal | ClientMode::Leader | ClientMode::PassthroughLocked => {
                 client.mode = if matches!(client.mode, ClientMode::PassthroughLocked) {
                     ClientMode::PassthroughLocked
@@ -1186,6 +1207,9 @@ impl PaneoState {
             ClientMode::ConfigPanel(panel) => {
                 self.handle_config_panel_key(client_id, *panel, key)
             }
+            ClientMode::UpdatePrompt(prompt) => {
+                self.handle_update_prompt_key(client_id, *prompt, key)
+            }
             ClientMode::CopyMode(cm) => self.handle_copy_mode_key(client_id, cm, key),
             ClientMode::Normal => {
                 if self.config.keys.is_leader(&key) {
@@ -1231,6 +1255,9 @@ impl PaneoState {
         match mode {
             ClientMode::ConfigPanel(panel) => {
                 return self.handle_config_panel_mouse(client_id, *panel, ev);
+            }
+            ClientMode::UpdatePrompt(prompt) => {
+                return self.handle_update_prompt_mouse(client_id, *prompt, ev);
             }
             ClientMode::CommandPalette(palette) => {
                 return self.handle_palette_mouse(client_id, palette, ev);
@@ -2130,6 +2157,16 @@ impl PaneoState {
             Action::ReloadServer => {
                 effects.push(CoreEffect::ReloadServer { binary_path: None });
             }
+            Action::CheckForUpdates => {
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.toast = Some("Checking GitHub for updates...".to_string());
+                }
+                self.dirty = true;
+                effects.push(CoreEffect::CheckForUpdates {
+                    client_id: Some(client_id),
+                    manual: true,
+                });
+            }
             Action::QuitServer => {
                 effects.push(CoreEffect::ShutdownServer);
             }
@@ -2244,6 +2281,10 @@ impl PaneoState {
             }
             Action::ReloadConfig => Ok(vec![CoreEffect::ReloadConfig]),
             Action::ReloadServer => Ok(vec![CoreEffect::ReloadServer { binary_path: None }]),
+            Action::CheckForUpdates => Ok(vec![CoreEffect::CheckForUpdates {
+                client_id: None,
+                manual: true,
+            }]),
             Action::QuitServer => Ok(vec![CoreEffect::ShutdownServer]),
             other => Err(format!(
                 "action '{}' requires an attached client",
@@ -2471,6 +2512,314 @@ impl PaneoState {
             c.mode = ClientMode::ConfigPanel(Box::new(panel));
         }
         self.dirty = true;
+    }
+
+    /// Record a newly discovered GitHub release and open the confirmation popup on the active
+    /// client if it is free (or always when `force_prompt` is true, such as a manual check).
+    pub fn notify_update_available(
+        &mut self,
+        info: UpdateInfo,
+        force_prompt: bool,
+        target_client: Option<ClientId>,
+    ) -> bool {
+        let tag = info.tag.clone();
+        self.available_update = Some(info.clone());
+
+        if !force_prompt && self.prompted_update_tag.as_deref() == Some(tag.as_str()) {
+            return false;
+        }
+
+        let candidate = target_client
+            .filter(|cid| self.clients.contains_key(cid))
+            .or_else(|| {
+                self.last_active_client
+                    .filter(|cid| self.clients.contains_key(cid))
+            })
+            .or_else(|| self.clients.keys().copied().min());
+
+        let Some(cid) = candidate else {
+            return false;
+        };
+
+        let is_eligible = self.clients.get(&cid).is_some_and(|c| {
+            force_prompt
+                || (matches!(c.mode, ClientMode::Normal)
+                    && c.drag.is_none()
+                    && c.selection.is_none())
+        });
+        if !is_eligible {
+            return false;
+        }
+
+        let prompt = if self.update_installing {
+            UpdatePromptState::new_installing(info)
+        } else {
+            UpdatePromptState::new(info)
+        };
+        if let Some(c) = self.clients.get_mut(&cid) {
+            c.mode = ClientMode::UpdatePrompt(Box::new(prompt));
+            c.toast = None;
+        }
+        self.prompted_update_tag = Some(tag);
+        self.dirty = true;
+        true
+    }
+
+    /// Show a previously discovered update popup to a newly attached client if it has not been
+    /// shown for this release yet.
+    pub fn maybe_show_pending_update(&mut self, client_id: ClientId) -> bool {
+        let Some(info) = self.available_update.clone() else {
+            return false;
+        };
+        if self.prompted_update_tag.as_deref() == Some(info.tag.as_str()) {
+            return false;
+        }
+        self.notify_update_available(info, false, Some(client_id))
+    }
+
+    pub fn notify_update_error(&mut self, message: String) {
+        self.update_installing = false;
+        let mut updated_prompt = false;
+        for c in self.clients.values_mut() {
+            if let ClientMode::UpdatePrompt(prompt) = &mut c.mode {
+                prompt.phase = UpdatePromptPhase::Error {
+                    message: message.clone(),
+                    selected_button: 0,
+                };
+                updated_prompt = true;
+            }
+        }
+        if !updated_prompt {
+            self.broadcast_toast(&format!("Update failed: {message}"));
+        }
+        self.dirty = true;
+    }
+
+    pub fn notify_up_to_date(&mut self, client_id: Option<ClientId>, current_version: &str) {
+        let msg = format!("paneo v{current_version} is up to date");
+        if let Some(cid) = client_id {
+            self.set_client_toast(cid, msg);
+        } else {
+            self.broadcast_toast(&msg);
+        }
+    }
+
+    fn handle_update_prompt_key(
+        &mut self,
+        client_id: ClientId,
+        mut prompt: UpdatePromptState,
+        key: KeyEvent,
+    ) -> Vec<CoreEffect> {
+        let plain = !key.modifiers.ctrl && !key.modifiers.alt;
+        match &mut prompt.phase {
+            UpdatePromptPhase::Confirm { selected_button } => match key.code {
+                KeyCode::Esc => {
+                    return self.activate_update_prompt_button(client_id, prompt, 1);
+                }
+                KeyCode::Char('c') if key.modifiers.ctrl => {
+                    return self.activate_update_prompt_button(client_id, prompt, 1);
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') if plain => {
+                    return self.activate_update_prompt_button(client_id, prompt, 1);
+                }
+                KeyCode::Char('y') | KeyCode::Char('Y') if plain => {
+                    return self.activate_update_prompt_button(client_id, prompt, 0);
+                }
+                KeyCode::Char('s') | KeyCode::Char('S') if plain => {
+                    return self.activate_update_prompt_button(client_id, prompt, 2);
+                }
+                KeyCode::Left | KeyCode::BackTab => {
+                    *selected_button = (*selected_button + 2) % 3;
+                }
+                KeyCode::Char('h') if plain => {
+                    *selected_button = (*selected_button + 2) % 3;
+                }
+                KeyCode::Right | KeyCode::Tab => {
+                    *selected_button = (*selected_button + 1) % 3;
+                }
+                KeyCode::Char('l') if plain => {
+                    *selected_button = (*selected_button + 1) % 3;
+                }
+                KeyCode::Enter if plain => {
+                    let chosen = *selected_button;
+                    return self.activate_update_prompt_button(client_id, prompt, chosen);
+                }
+                _ => {}
+            },
+            UpdatePromptPhase::Installing => {
+                if matches!(key.code, KeyCode::Esc | KeyCode::Enter)
+                    || (key.code == KeyCode::Char('c') && key.modifiers.ctrl)
+                {
+                    if let Some(c) = self.clients.get_mut(&client_id) {
+                        c.mode = ClientMode::Normal;
+                        c.toast = Some(format!(
+                            "Updating to v{} in background...",
+                            prompt.info.latest_version
+                        ));
+                    }
+                    self.dirty = true;
+                    return Vec::new();
+                }
+            }
+            UpdatePromptPhase::Error {
+                selected_button, ..
+            } => match key.code {
+                KeyCode::Esc => {
+                    return self.activate_update_prompt_button(client_id, prompt, 1);
+                }
+                KeyCode::Char('c') if key.modifiers.ctrl => {
+                    return self.activate_update_prompt_button(client_id, prompt, 1);
+                }
+                KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab => {
+                    *selected_button = 1 - (*selected_button).min(1);
+                }
+                KeyCode::Char('h') | KeyCode::Char('l') if plain => {
+                    *selected_button = 1 - (*selected_button).min(1);
+                }
+                KeyCode::Char('r') | KeyCode::Char('R') if plain => {
+                    return self.activate_update_prompt_button(client_id, prompt, 0);
+                }
+                KeyCode::Enter if plain => {
+                    let chosen = *selected_button;
+                    return self.activate_update_prompt_button(client_id, prompt, chosen);
+                }
+                _ => {}
+            },
+        }
+
+        if let Some(c) = self.clients.get_mut(&client_id) {
+            c.mode = ClientMode::UpdatePrompt(Box::new(prompt));
+        }
+        self.dirty = true;
+        Vec::new()
+    }
+
+    fn handle_update_prompt_mouse(
+        &mut self,
+        client_id: ClientId,
+        prompt: UpdatePromptState,
+        ev: MouseEvent,
+    ) -> Vec<CoreEffect> {
+        let hitboxes = self
+            .clients
+            .get(&client_id)
+            .map(|c| c.modal_hitboxes.clone())
+            .unwrap_or_default();
+        if matches!(ev.kind, MouseEventKind::Down(MouseButton::Left)) {
+            if let Some(hit) = hitboxes
+                .rows
+                .iter()
+                .find(|r| ev.row == r.row && ev.col >= r.x_start && ev.col < r.x_end)
+            {
+                return self.activate_update_prompt_button(client_id, prompt, hit.item_index);
+            }
+            if hitboxes
+                .panel_rect
+                .is_some_and(|r| !r.contains(ev.col, ev.row))
+            {
+                return match prompt.phase {
+                    UpdatePromptPhase::Confirm { .. } => {
+                        self.activate_update_prompt_button(client_id, prompt, 1)
+                    }
+                    UpdatePromptPhase::Installing => {
+                        if let Some(c) = self.clients.get_mut(&client_id) {
+                            c.mode = ClientMode::Normal;
+                            c.toast = Some(format!(
+                                "Updating to v{} in background...",
+                                prompt.info.latest_version
+                            ));
+                        }
+                        self.dirty = true;
+                        Vec::new()
+                    }
+                    UpdatePromptPhase::Error { .. } => {
+                        self.activate_update_prompt_button(client_id, prompt, 1)
+                    }
+                };
+            }
+        }
+        Vec::new()
+    }
+
+    fn activate_update_prompt_button(
+        &mut self,
+        client_id: ClientId,
+        mut prompt: UpdatePromptState,
+        button_index: usize,
+    ) -> Vec<CoreEffect> {
+        match prompt.phase {
+            UpdatePromptPhase::Confirm { .. } => match button_index {
+                // 0 = Update now
+                0 => {
+                    let info = prompt.info.clone();
+                    prompt.phase = UpdatePromptPhase::Installing;
+                    self.update_installing = true;
+                    if let Some(c) = self.clients.get_mut(&client_id) {
+                        c.mode = ClientMode::UpdatePrompt(Box::new(prompt));
+                    }
+                    self.dirty = true;
+                    vec![CoreEffect::InstallUpdate {
+                        info: Box::new(info),
+                    }]
+                }
+                // 1 = Later
+                1 => {
+                    if let Some(c) = self.clients.get_mut(&client_id) {
+                        c.mode = ClientMode::Normal;
+                        c.toast = Some(format!(
+                            "Update v{} deferred · Ctrl+Space → Check for updates",
+                            prompt.info.latest_version
+                        ));
+                    }
+                    self.dirty = true;
+                    Vec::new()
+                }
+                // 2 = Skip this version
+                _ => {
+                    let tag = prompt.info.tag.clone();
+                    if let Some(c) = self.clients.get_mut(&client_id) {
+                        c.mode = ClientMode::Normal;
+                        c.toast = Some(format!("Skipped update {tag}"));
+                    }
+                    self.dirty = true;
+                    vec![CoreEffect::SkipUpdateVersion { tag }]
+                }
+            },
+            UpdatePromptPhase::Installing => {
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.mode = ClientMode::Normal;
+                    c.toast = Some(format!(
+                        "Updating to v{} in background...",
+                        prompt.info.latest_version
+                    ));
+                }
+                self.dirty = true;
+                Vec::new()
+            }
+            UpdatePromptPhase::Error { .. } => match button_index {
+                // 0 = Retry
+                0 => {
+                    let info = prompt.info.clone();
+                    prompt.phase = UpdatePromptPhase::Installing;
+                    self.update_installing = true;
+                    if let Some(c) = self.clients.get_mut(&client_id) {
+                        c.mode = ClientMode::UpdatePrompt(Box::new(prompt));
+                    }
+                    self.dirty = true;
+                    vec![CoreEffect::InstallUpdate {
+                        info: Box::new(info),
+                    }]
+                }
+                // 1 = Close
+                _ => {
+                    if let Some(c) = self.clients.get_mut(&client_id) {
+                        c.mode = ClientMode::Normal;
+                    }
+                    self.dirty = true;
+                    Vec::new()
+                }
+            },
+        }
     }
 
     pub fn set_client_toast(&mut self, client_id: ClientId, msg: String) {
@@ -4434,5 +4783,124 @@ mod tests {
             .collect();
         assert_eq!(bell_clients, vec![c1]);
         assert!(!bell_clients.contains(&c2));
+    }
+
+    #[test]
+    fn update_prompt_confirms_defers_skips_and_handles_mouse_and_errors() {
+        use paneo_protocol::KeyModifiers;
+
+        let mut state = PaneoState::new(Config::default());
+        let size = Size { cols: 100, rows: 30 };
+        let (cid, _, _, _) = state
+            .attach_client(Some("main".into()), true, size, None)
+            .unwrap();
+
+        let info = UpdateInfo {
+            current_version: "0.1.0-alpha.1".into(),
+            latest_version: "0.1.0-alpha.2".into(),
+            tag: "v0.1.0-alpha.2".into(),
+            asset_url: "https://example.invalid/paneo.tar.gz".into(),
+            asset_name: "paneo-v0.1.0-alpha.2-x86_64-unknown-linux-gnu.tar.gz".into(),
+            sha256_url: Some("https://example.invalid/SHA256SUMS.txt".into()),
+            release_url: "https://github.com/jukefr/paneo/releases/tag/v0.1.0-alpha.2".into(),
+            notes: vec!["Fix Tab bell focus steal".into(), "Add update popup".into()],
+        };
+
+        // Never interrupt an active modal (like first-launch wizard) on background checks.
+        state.open_config_wizard(cid);
+        assert!(!state.notify_update_available(info.clone(), false, None));
+        assert!(matches!(state.clients[&cid].mode, ClientMode::ConfigPanel(_)));
+
+        // Close wizard -> now notify_update_available opens the confirmation popup.
+        let _ = state.handle_key(
+            cid,
+            KeyEvent {
+                code: KeyCode::Esc,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert!(state.notify_update_available(info.clone(), false, None));
+        assert!(matches!(state.clients[&cid].mode, ClientMode::UpdatePrompt(_)));
+
+        // Render popup and verify text + 3 clickable buttons (Update now / Later / Skip version).
+        let frame = state.render_client(cid).expect("frame");
+        let rendered: String = frame
+            .dirty_rows
+            .iter()
+            .map(|r| r.cells.iter().map(|c| c.ch).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("Update Available"));
+        assert!(rendered.contains("v0.1.0-alpha.2"));
+        assert!(rendered.contains("Fix Tab bell focus steal"));
+        assert_eq!(state.clients[&cid].modal_hitboxes.rows.len(), 3);
+
+        // Esc defers ("Later"), and duplicate background notifications for same tag do not nag.
+        let defer_eff = state.handle_key(
+            cid,
+            KeyEvent {
+                code: KeyCode::Esc,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert!(defer_eff.is_empty());
+        assert!(matches!(state.clients[&cid].mode, ClientMode::Normal));
+        assert!(!state.notify_update_available(info.clone(), false, None));
+
+        // Manual check (force_prompt = true) reopens popup; clicking "Skip version" emits SkipUpdateVersion.
+        assert!(state.notify_update_available(info.clone(), true, Some(cid)));
+        let _ = state.render_client(cid);
+        let skip_btn = state.clients[&cid].modal_hitboxes.rows[2];
+        let skip_eff = state.handle_mouse(
+            cid,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                col: skip_btn.x_start,
+                row: skip_btn.row,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert!(skip_eff.iter().any(|e| matches!(
+            e,
+            CoreEffect::SkipUpdateVersion { tag } if tag == "v0.1.0-alpha.2"
+        )));
+        assert!(matches!(state.clients[&cid].mode, ClientMode::Normal));
+
+        // Confirming with Enter starts install and emits CoreEffect::InstallUpdate.
+        assert!(state.notify_update_available(info.clone(), true, Some(cid)));
+        let install_eff = state.handle_key(
+            cid,
+            KeyEvent {
+                code: KeyCode::Enter,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert!(install_eff.iter().any(|e| matches!(
+            e,
+            CoreEffect::InstallUpdate { info: i } if i.tag == "v0.1.0-alpha.2"
+        )));
+        assert!(matches!(
+            &state.clients[&cid].mode,
+            ClientMode::UpdatePrompt(p) if matches!(p.phase, UpdatePromptPhase::Installing)
+        ));
+
+        // Install error shows Retry / Close buttons; Enter retries cleanly.
+        state.notify_update_error("network timeout".into());
+        assert!(matches!(
+            &state.clients[&cid].mode,
+            ClientMode::UpdatePrompt(p)
+                if matches!(&p.phase, UpdatePromptPhase::Error { message, .. } if message == "network timeout")
+        ));
+        let retry_eff = state.handle_key(
+            cid,
+            KeyEvent {
+                code: KeyCode::Enter,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert!(retry_eff.iter().any(|e| matches!(
+            e,
+            CoreEffect::InstallUpdate { info: i } if i.tag == "v0.1.0-alpha.2"
+        )));
     }
 }

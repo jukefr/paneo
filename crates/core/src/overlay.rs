@@ -81,6 +81,7 @@ impl PaletteState {
             (Action::TogglePassthroughLock, false, "lock unlock passthrough nested ssh keys f12"),
             (Action::ReloadConfig, false, "reload refresh config toml"),
             (Action::ReloadServer, false, "hot reload upgrade update server daemon restart keep sessions"),
+            (Action::CheckForUpdates, false, "check updates upgrade release github version latest download"),
             (Action::QuitServer, false, "quit stop kill shutdown server daemon all"),
         ];
 
@@ -270,6 +271,7 @@ pub enum ConfigField {
     FloatHeight,
     Mouse,
     TrimCopiedWhitespace,
+    CheckForUpdates,
     AutoReloadBinary,
     ScrollbackLines,
     Shell,
@@ -282,7 +284,7 @@ pub enum ConfigField {
 }
 
 impl ConfigField {
-    pub const ALL: [ConfigField; 17] = [
+    pub const ALL: [ConfigField; 18] = [
         ConfigField::ThemePreset,
         ConfigField::PaneFrames,
         ConfigField::BorderStyle,
@@ -291,6 +293,7 @@ impl ConfigField {
         ConfigField::FloatHeight,
         ConfigField::Mouse,
         ConfigField::TrimCopiedWhitespace,
+        ConfigField::CheckForUpdates,
         ConfigField::AutoReloadBinary,
         ConfigField::ScrollbackLines,
         ConfigField::Shell,
@@ -312,6 +315,7 @@ impl ConfigField {
             | ConfigField::FloatHeight => ConfigSection::Appearance,
             ConfigField::Mouse
             | ConfigField::TrimCopiedWhitespace
+            | ConfigField::CheckForUpdates
             | ConfigField::AutoReloadBinary
             | ConfigField::ScrollbackLines
             | ConfigField::Shell => ConfigSection::Behavior,
@@ -334,6 +338,7 @@ impl ConfigField {
             ConfigField::FloatHeight => "Float height",
             ConfigField::Mouse => "Mouse support",
             ConfigField::TrimCopiedWhitespace => "Trim copied whitespace",
+            ConfigField::CheckForUpdates => "Check for updates",
             ConfigField::AutoReloadBinary => "Auto-reload on update",
             ConfigField::ScrollbackLines => "Scrollback lines",
             ConfigField::Shell => "Default shell",
@@ -358,6 +363,7 @@ impl ConfigField {
             self,
             ConfigField::Mouse
                 | ConfigField::TrimCopiedWhitespace
+                | ConfigField::CheckForUpdates
                 | ConfigField::AutoReloadBinary
                 | ConfigField::LeaderOpensPalette
                 | ConfigField::DirectChords
@@ -527,6 +533,9 @@ impl ConfigPanelState {
                 self.draft.general.trim_copied_whitespace =
                     !self.draft.general.trim_copied_whitespace;
             }
+            ConfigField::CheckForUpdates => {
+                self.draft.general.check_for_updates = !self.draft.general.check_for_updates;
+            }
             ConfigField::AutoReloadBinary => {
                 self.draft.general.auto_reload_binary = !self.draft.general.auto_reload_binary;
             }
@@ -611,6 +620,7 @@ impl ConfigPanelState {
             ConfigField::TrimCopiedWhitespace => {
                 bool_badge(self.draft.general.trim_copied_whitespace)
             }
+            ConfigField::CheckForUpdates => bool_badge(self.draft.general.check_for_updates),
             ConfigField::AutoReloadBinary => bool_badge(self.draft.general.auto_reload_binary),
             ConfigField::ScrollbackLines => self.draft.general.scrollback_lines.to_string(),
             ConfigField::Shell => {
@@ -657,6 +667,47 @@ impl RenameSessionState {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateInfo {
+    pub current_version: String,
+    pub latest_version: String,
+    pub tag: String,
+    pub asset_url: String,
+    pub asset_name: String,
+    pub sha256_url: Option<String>,
+    pub release_url: String,
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdatePromptPhase {
+    Confirm { selected_button: usize },
+    Installing,
+    Error { message: String, selected_button: usize },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdatePromptState {
+    pub info: UpdateInfo,
+    pub phase: UpdatePromptPhase,
+}
+
+impl UpdatePromptState {
+    pub fn new(info: UpdateInfo) -> Self {
+        Self {
+            info,
+            phase: UpdatePromptPhase::Confirm { selected_button: 0 },
+        }
+    }
+
+    pub fn new_installing(info: UpdateInfo) -> Self {
+        Self {
+            info,
+            phase: UpdatePromptPhase::Installing,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum ClientMode {
     Normal,
@@ -666,6 +717,7 @@ pub enum ClientMode {
     SessionSwitcher(SwitcherState),
     RenameSession(RenameSessionState),
     ConfigPanel(Box<ConfigPanelState>),
+    UpdatePrompt(Box<UpdatePromptState>),
     CopyMode(CopyModeState),
 }
 
@@ -680,6 +732,7 @@ impl ClientMode {
             ClientMode::RenameSession(_) => "RENAME",
             ClientMode::ConfigPanel(p) if p.first_launch_wizard => "SETUP",
             ClientMode::ConfigPanel(_) => "CONFIG",
+            ClientMode::UpdatePrompt(_) => "UPDATE",
             ClientMode::CopyMode(_) => "COPY",
         }
     }

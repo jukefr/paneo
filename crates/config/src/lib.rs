@@ -56,6 +56,8 @@ pub struct GeneralConfig {
     pub mouse: bool,
     /// Trim leading and trailing whitespace on each line when copying text.
     pub trim_copied_whitespace: bool,
+    /// Check GitHub releases for newer versions and prompt with a confirmation popup before updating.
+    pub check_for_updates: bool,
     /// Automatically hot-reload the daemon in place when the installed paneo binary changes.
     pub auto_reload_binary: bool,
     pub status_bar: StatusBarPosition,
@@ -74,6 +76,7 @@ impl Default for GeneralConfig {
             scrollback_lines: 10_000,
             mouse: true,
             trim_copied_whitespace: true,
+            check_for_updates: true,
             auto_reload_binary: true,
             status_bar: StatusBarPosition::Top,
             pane_frames: PaneFrames::Dividers,
@@ -228,6 +231,8 @@ scrollback_lines = 10000
 mouse = true
 # Trim leading and trailing whitespace on each line when copying
 trim_copied_whitespace = true
+# Check GitHub releases for newer versions and ask via popup before updating
+check_for_updates = true
 # Automatically hot-reload in place when the paneo binary on disk is updated (keeps sessions alive)
 auto_reload_binary = true
 # "top", "bottom", or "hidden"
@@ -303,6 +308,8 @@ mod tests {
         let cfg = Config::from_toml_str(default_config_toml()).unwrap();
         assert_eq!(cfg.general.scrollback_lines, 10_000);
         assert_eq!(cfg.general.status_bar, StatusBarPosition::Top);
+        assert!(cfg.general.check_for_updates);
+        assert!(Config::default().general.check_for_updates);
         assert_eq!(Config::default().general.status_bar, StatusBarPosition::Top);
         assert!(cfg.keys.direct_chords_enabled);
     }
@@ -424,6 +431,7 @@ direct_chords = true
         file.theme.preset = "tokyo-night".into();
         file.general.pane_frames = PaneFrames::Boxes;
         file.general.trim_copied_whitespace = false;
+        file.general.check_for_updates = false;
 
         let saved = Config::save_file(&file, Some(&tmp)).unwrap();
         let loaded = Config::load_from_path(&saved).unwrap();
@@ -432,5 +440,6 @@ direct_chords = true
         assert_eq!(loaded.file.theme.preset, "tokyo-night");
         assert_eq!(loaded.general.pane_frames, PaneFrames::Boxes);
         assert!(!loaded.general.trim_copied_whitespace);
+        assert!(!loaded.general.check_for_updates);
     }
 }
