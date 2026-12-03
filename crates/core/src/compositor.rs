@@ -1703,8 +1703,7 @@ fn draw_cwd_modal(
     }
 
     let card_cols = (work.cols * 65 / 100).clamp(44, 74).min(work.cols);
-    let desired_list_rows = cwd_state.suggestions.len().clamp(1, 8) as u16;
-    let card_rows = (desired_list_rows + 6).min(work.rows);
+    let card_rows = (work.rows * 6 / 10).clamp(10, 14).min(work.rows);
     let x = work.x + work.cols.saturating_sub(card_cols) / 2;
     let y = work.y + work.rows.saturating_sub(card_rows) / 2;
     let rect = Rect {

@@ -6264,6 +6264,10 @@ mod tests {
 
         // Render modal and confirm inline ghost text + suggestion rows appear with hitboxes.
         let frame = state.render_client(cid).expect("frame");
+        let rect_with_two = state.clients[&cid]
+            .modal_hitboxes
+            .panel_rect
+            .expect("cwd modal panel rect");
         let rendered: String = frame
             .dirty_rows
             .iter()
@@ -6273,6 +6277,30 @@ mod tests {
         assert!(rendered.contains("/srv/work/paneo-cli/"));
         assert!(rendered.contains("session · core"));
         assert_eq!(state.clients[&cid].modal_hitboxes.rows.len(), 2);
+
+        // Modal position and size must stay completely stationary regardless of suggestion count.
+        state.set_cwd_suggestions(cid, "/srv/work/", Vec::new());
+        let _ = state.render_client(cid);
+        assert_eq!(
+            state.clients[&cid].modal_hitboxes.panel_rect,
+            Some(rect_with_two)
+        );
+        state.set_cwd_suggestions(
+            cid,
+            "/srv/work/",
+            vec![
+                CwdSuggestion {
+                    path: "/srv/work/paneo-cli/".into(),
+                    kind: CwdSuggestionKind::Dir,
+                    detail: None,
+                },
+                CwdSuggestion {
+                    path: "/srv/work/paneo-core/".into(),
+                    kind: CwdSuggestionKind::Session,
+                    detail: Some("core".into()),
+                },
+            ],
+        );
 
         // First Tab completes to longest common prefix `/srv/work/paneo-c`.
         let lcp_eff = state.handle_key(
