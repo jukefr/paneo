@@ -4300,13 +4300,11 @@ fn shorten_path(path: &str) -> String {
         if rest.is_empty() {
             return "~".to_string();
         }
-        return format!("~{rest}");
+        if rest.starts_with('/') {
+            return format!("~{rest}");
+        }
     }
-    Path::new(path)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(path)
-        .to_string()
+    path.to_string()
 }
 
 fn jump_to_search_match(pane: &mut Pane, cm: &mut CopyModeState, query: &str, backward: bool) {
@@ -5509,6 +5507,35 @@ mod tests {
         assert_eq!(
             state.resolve_new_session_cwd(Some("/home/user".into())),
             Some("/home/user/Projects/paneo".into())
+        );
+
+        // Long path on wide status bar renders completely untruncated when space permits.
+        let active_p = state.sessions[&s1].tabs[0].active_pane;
+        let long_path = "/srv/workspaces/acme/platform/services/billing-worker";
+        let _ = state.resize_client(c1, Size { cols: 120, rows: 30 });
+        let _ = state.set_pane_cwd(active_p, long_path.into());
+        let wide_frame = state.render_client(c1).expect("frame");
+        let top_bar: String = wide_frame.dirty_rows[0]
+            .cells
+            .iter()
+            .map(|c| c.ch)
+            .collect();
+        assert!(
+            top_bar.contains(long_path),
+            "expected full path on 120-col bar, got: {top_bar}"
+        );
+
+        // On a narrow bar, tail-truncation keeps the current folder name visible.
+        let _ = state.resize_client(c1, Size { cols: 72, rows: 20 });
+        let narrow_frame = state.render_client(c1).expect("narrow frame");
+        let narrow_bar: String = narrow_frame.dirty_rows[0]
+            .cells
+            .iter()
+            .map(|c| c.ch)
+            .collect();
+        assert!(
+            narrow_bar.contains("billing-worker"),
+            "expected trailing folder to stay visible when truncated, got: {narrow_bar}"
         );
     }
 }

@@ -981,33 +981,21 @@ fn draw_status_bar(
         0,
     );
 
-    // Right-hand section (toast, active pane label, or compact help hint).
-    let right_text = if let Some(msg) = toast {
-        format!(" {msg} ")
+    // Draw tabs first, reserving a minimum right-hand lane so toasts and the command hint stay
+    // visible even with many tabs, while giving the right-hand path/label all unused bar width.
+    let min_right_reserve: u16 = if toast.is_some() {
+        (cols / 2).min(48)
     } else {
-        match mode {
-            ClientMode::PassthroughLocked => " LOCKED · F12 to unlock ".to_string(),
-            ClientMode::CopyMode(_) => {
-                " ↑↓←→ move · Space select · Enter copy · / search · Esc exit ".to_string()
-            }
-            _ => {
-                let cmd_word = if leader_opens_palette {
-                    "commands"
-                } else {
-                    "menu"
-                };
-                if let Some(label) = active_pane_label {
-                    format!(" {} · {leader_label} {cmd_word} ", truncate_str(label, 28))
-                } else {
-                    format!(" {leader_label} {cmd_word} ")
-                }
-            }
-        }
+        let cmd_word = if leader_opens_palette {
+            "commands"
+        } else {
+            "menu"
+        };
+        let hint_w = format!(" {leader_label} {cmd_word} ").chars().count() as u16;
+        hint_w.min(cols / 2)
     };
-    let right_w = right_text.chars().count().min(cols as usize / 2) as u16;
-    let tab_budget = cols.saturating_sub(right_w + 1);
+    let tab_budget = cols.saturating_sub(min_right_reserve + 1);
 
-    // Tabs.
     for tab in tabs {
         if x >= tab_budget {
             break;
@@ -1039,8 +1027,45 @@ fn draw_status_bar(
         );
     }
 
+    // Right-hand section uses all remaining space after the tabs (no arbitrary 28-char cap).
+    let avail_right = cols.saturating_sub(x.saturating_add(1)) as usize;
+    let right_text = if let Some(msg) = toast {
+        let full = format!(" {msg} ");
+        if full.chars().count() <= avail_right {
+            full
+        } else {
+            format!(" {} ", truncate_str(msg, avail_right.saturating_sub(2)))
+        }
+    } else {
+        match mode {
+            ClientMode::PassthroughLocked => " LOCKED · F12 to unlock ".to_string(),
+            ClientMode::CopyMode(_) => {
+                " ↑↓←→ move · Space select · Enter copy · / search · Esc exit ".to_string()
+            }
+            _ => {
+                let cmd_word = if leader_opens_palette {
+                    "commands"
+                } else {
+                    "menu"
+                };
+                let suffix = format!(" · {leader_label} {cmd_word} ");
+                let suffix_w = suffix.chars().count();
+                if let Some(label) = active_pane_label
+                    && avail_right > suffix_w + 5
+                {
+                    let label_budget = avail_right - suffix_w - 1;
+                    let shown = truncate_status_label(label, label_budget);
+                    format!(" {shown}{suffix}")
+                } else {
+                    format!(" {leader_label} {cmd_word} ")
+                }
+            }
+        }
+    };
+    let right_w = right_text.chars().count().min(avail_right) as u16;
+
     // Draw right text.
-    if cols > right_w {
+    if right_w > 0 && cols >= right_w {
         let rx = cols - right_w;
         let (rfg, rbg, rflags) = if toast.is_some() {
             (theme.accent_fg, theme.mode_leader, cell_flags::BOLD)
@@ -2368,6 +2393,30 @@ fn condense_changelog_item(s: &str, max_chars: usize) -> String {
     } else {
         format!("{clean}…")
     }
+}
+
+/// Truncate a status bar label only when it exceeds available width; for paths (or titles
+/// containing paths), preserve the trailing directory segments so the current folder stays visible.
+fn truncate_status_label(s: &str, max_chars: usize) -> String {
+    let total = s.chars().count();
+    if total <= max_chars {
+        return s.to_string();
+    }
+    if max_chars <= 1 {
+        return "…".to_string();
+    }
+    if s.contains('/') {
+        let tail: String = s
+            .chars()
+            .rev()
+            .take(max_chars - 1)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        return format!("…{tail}");
+    }
+    truncate_str(s, max_chars)
 }
 
 fn truncate_str(s: &str, max_chars: usize) -> String {
