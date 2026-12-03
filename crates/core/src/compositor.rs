@@ -9,8 +9,8 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::layout::DividerHit;
 use crate::overlay::{
-    ClientMode, ConfigField, ConfigPanelState, ConfigSection, CopyModeState, PaletteState,
-    SwitcherState, UpdatePromptPhase, UpdatePromptState,
+    ClientMode, ConfigField, ConfigPanelState, ConfigSection, CopyModeState, CwdSuggestionKind,
+    PaletteState, SetCwdState, SwitcherState, UpdatePromptPhase, UpdatePromptState,
 };
 
 pub struct PaneRenderInput<'a> {
@@ -441,14 +441,10 @@ pub fn compose_frame(ctx: ComposeContext<'_>) -> ComposedFrame {
             );
         }
         ClientMode::SetCwd(cwd_state) => {
-            draw_rename_modal(
+            draw_cwd_modal(
                 &mut canvas,
                 work,
-                " Set Working Directory ",
-                "◈ ",
-                &cwd_state.input,
-                cwd_state.error.as_deref(),
-                "Enter apply · Ctrl+U clear · Esc cancel",
+                cwd_state,
                 theme,
                 border_chars,
                 &mut cursor,
@@ -1678,6 +1674,255 @@ fn draw_rename_modal(
     canvas.draw_text(
         inner.x + 1,
         inner.y + 2,
+        inner.cols.saturating_sub(2),
+        foot_text,
+        foot_fg,
+        theme.overlay_bg,
+        foot_flags,
+    );
+
+    *cursor_out = CursorState {
+        x: (inner.x + prompt_w + input_w).min(inner.x + inner.cols - 1),
+        y: inner.y,
+        shape: CursorShape::Beam,
+        visible: true,
+    };
+}
+
+fn draw_cwd_modal(
+    canvas: &mut Canvas,
+    work: Rect,
+    cwd_state: &SetCwdState,
+    theme: &ResolvedTheme,
+    border_chars: BorderChars,
+    cursor_out: &mut CursorState,
+    hitboxes: &mut ModalListHitboxes,
+) {
+    if work.cols < 24 || work.rows < 7 {
+        return;
+    }
+
+    let card_cols = (work.cols * 65 / 100).clamp(44, 74).min(work.cols);
+    let desired_list_rows = cwd_state.suggestions.len().clamp(1, 8) as u16;
+    let card_rows = (desired_list_rows + 6).min(work.rows);
+    let x = work.x + work.cols.saturating_sub(card_cols) / 2;
+    let y = work.y + work.rows.saturating_sub(card_rows) / 2;
+    let rect = Rect {
+        x,
+        y,
+        cols: card_cols,
+        rows: card_rows,
+    };
+    hitboxes.panel_rect = Some(rect);
+
+    canvas.fill_rect(rect, theme.overlay_fg, theme.overlay_bg);
+    canvas.draw_box(
+        rect,
+        border_chars,
+        theme.accent,
+        theme.overlay_bg,
+        Some(" Set Working Directory "),
+        theme.accent,
+        true,
+    );
+
+    let inner = rect.inner(1);
+    if inner.rows < 5 || inner.cols < 12 {
+        return;
+    }
+
+    let prompt_w = canvas.draw_text(
+        inner.x,
+        inner.y,
+        inner.cols,
+        "◈ ",
+        theme.accent,
+        theme.overlay_bg,
+        cell_flags::BOLD,
+    );
+    let input_budget = inner.cols.saturating_sub(prompt_w + 1) as usize;
+    let input_len = cwd_state.input.chars().count();
+    let (visible_input, show_ghost) = if input_len > input_budget && input_budget > 1 {
+        let tail: String = cwd_state
+            .input
+            .chars()
+            .rev()
+            .take(input_budget - 1)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        (format!("…{tail}"), false)
+    } else {
+        (cwd_state.input.clone(), true)
+    };
+    let input_w = canvas.draw_text(
+        inner.x + prompt_w,
+        inner.y,
+        inner.cols.saturating_sub(prompt_w),
+        &visible_input,
+        theme.overlay_fg,
+        theme.overlay_bg,
+        cell_flags::BOLD,
+    );
+    if show_ghost
+        && let Some(ghost) = cwd_state.ghost_suffix()
+    {
+        let ghost_x = inner.x + prompt_w + input_w;
+        let ghost_avail = inner.cols.saturating_sub(prompt_w + input_w);
+        if ghost_avail > 0 {
+            let ghost_text = truncate_str(ghost, ghost_avail as usize);
+            canvas.draw_text(
+                ghost_x,
+                inner.y,
+                ghost_avail,
+                &ghost_text,
+                theme.status_muted,
+                theme.overlay_bg,
+                0,
+            );
+        }
+    }
+
+    for dx in 0..inner.cols {
+        canvas.set(
+            inner.x + dx,
+            inner.y + 1,
+            Cell {
+                ch: '─',
+                fg: theme.border_inactive,
+                bg: theme.overlay_bg,
+                underline_color: None,
+                flags: 0,
+            },
+        );
+    }
+
+    let list_rows = inner.rows.saturating_sub(4) as usize;
+    if cwd_state.suggestions.is_empty() {
+        canvas.draw_text(
+            inner.x + 2,
+            inner.y + 2,
+            inner.cols.saturating_sub(3),
+            "No matching directories",
+            theme.status_muted,
+            theme.overlay_bg,
+            0,
+        );
+    } else {
+        let focus_idx = cwd_state.selected.unwrap_or(0);
+        let scroll_start = if focus_idx >= list_rows {
+            focus_idx + 1 - list_rows
+        } else {
+            0
+        };
+        for (row_offset, item) in cwd_state
+            .suggestions
+            .iter()
+            .skip(scroll_start)
+            .take(list_rows)
+            .enumerate()
+        {
+            let idx = scroll_start + row_offset;
+            let ry = inner.y + 2 + row_offset as u16;
+            let is_selected = cwd_state.selected == Some(idx);
+            let is_top_hint = cwd_state.selected.is_none() && idx == 0;
+            let (fg, bg, flags, prefix_fg, meta_fg) = if is_selected {
+                (
+                    theme.overlay_select_fg,
+                    theme.overlay_select_bg,
+                    cell_flags::BOLD,
+                    theme.overlay_select_accent,
+                    theme.overlay_select_muted,
+                )
+            } else {
+                (
+                    theme.overlay_fg,
+                    theme.overlay_bg,
+                    0,
+                    theme.accent,
+                    theme.status_muted,
+                )
+            };
+            canvas.fill_rect(
+                Rect {
+                    x: inner.x,
+                    y: ry,
+                    cols: inner.cols,
+                    rows: 1,
+                },
+                fg,
+                bg,
+            );
+            let prefix = if is_selected {
+                "▸ "
+            } else if is_top_hint {
+                "› "
+            } else {
+                "  "
+            };
+            let pw = canvas.draw_text(inner.x, ry, inner.cols, prefix, prefix_fg, bg, flags);
+            let meta = match item.kind {
+                CwdSuggestionKind::Dir => "dir".to_string(),
+                CwdSuggestionKind::Session => match item.detail.as_deref() {
+                    Some(name) if !name.is_empty() => {
+                        format!("session · {}", truncate_str(name, 14))
+                    }
+                    _ => "session".to_string(),
+                },
+            };
+            let meta_w = meta.chars().count() as u16;
+            let path_budget = inner.cols.saturating_sub(pw + meta_w + 3);
+            let display_path = truncate_status_label(&item.path, path_budget as usize);
+            canvas.draw_text(
+                inner.x + pw,
+                ry,
+                path_budget,
+                &display_path,
+                fg,
+                bg,
+                flags,
+            );
+            if inner.cols > meta_w + 2 {
+                let mx = inner.x + inner.cols - meta_w - 1;
+                canvas.draw_text(mx, ry, meta_w, &meta, meta_fg, bg, 0);
+            }
+            hitboxes.rows.push(ModalRowHitbox {
+                item_index: idx,
+                row: ry,
+                x_start: inner.x,
+                x_end: inner.x + inner.cols,
+            });
+        }
+    }
+
+    let bottom_sep_y = inner.y + inner.rows - 2;
+    for dx in 0..inner.cols {
+        canvas.set(
+            inner.x + dx,
+            bottom_sep_y,
+            Cell {
+                ch: '─',
+                fg: theme.border_inactive,
+                bg: theme.overlay_bg,
+                underline_color: None,
+                flags: 0,
+            },
+        );
+    }
+
+    let (foot_text, foot_fg, foot_flags) = if let Some(err) = cwd_state.error.as_deref() {
+        (err, theme.mode_locked, cell_flags::BOLD)
+    } else {
+        (
+            "Tab complete · ↑↓ pick · Enter apply · Ctrl+U clear",
+            theme.status_muted,
+            0,
+        )
+    };
+    canvas.draw_text(
+        inner.x + 1,
+        inner.y + inner.rows - 1,
         inner.cols.saturating_sub(2),
         foot_text,
         foot_fg,

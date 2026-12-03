@@ -726,10 +726,25 @@ impl UpdatePromptState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CwdSuggestionKind {
+    Dir,
+    Session,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CwdSuggestion {
+    pub path: String,
+    pub kind: CwdSuggestionKind,
+    pub detail: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct SetCwdState {
     pub input: String,
     pub error: Option<String>,
+    pub suggestions: Vec<CwdSuggestion>,
+    pub selected: Option<usize>,
 }
 
 impl SetCwdState {
@@ -737,8 +752,117 @@ impl SetCwdState {
         Self {
             input: current_cwd,
             error: None,
+            suggestions: Vec::new(),
+            selected: None,
         }
     }
+
+    /// Inline ghost autosuggestion suffix extending `self.input`, if any.
+    pub fn ghost_suffix(&self) -> Option<&str> {
+        if self.input.is_empty() {
+            return None;
+        }
+        let candidate = self
+            .selected
+            .and_then(|i| self.suggestions.get(i))
+            .or_else(|| self.suggestions.first())?;
+        let rest = candidate.path.strip_prefix(&self.input)?;
+        if rest.is_empty() {
+            return None;
+        }
+        // Avoid showing a child path like `/tools/` as inline ghost text when the user hasn't
+        // typed a trailing `/` or navigated into the list yet.
+        if self.selected.is_none() && rest.starts_with('/') {
+            return None;
+        }
+        Some(rest)
+    }
+
+    pub fn ghost_full_path(&self) -> Option<String> {
+        self.ghost_suffix()
+            .map(|rest| format!("{}{rest}", self.input))
+    }
+
+    /// Compute the next input string when the user presses `Tab`.
+    pub fn tab_completion(&self) -> Option<String> {
+        if let Some(idx) = self.selected
+            && let Some(item) = self.suggestions.get(idx)
+        {
+            return Some(item.path.clone());
+        }
+        if self.suggestions.is_empty() {
+            return None;
+        }
+        let prefix_matches: Vec<&str> = self
+            .suggestions
+            .iter()
+            .map(|s| s.path.as_str())
+            .filter(|p| p.starts_with(&self.input))
+            .collect();
+        if prefix_matches.len() >= 2 {
+            let lcp = longest_common_prefix(&prefix_matches);
+            if lcp.len() > self.input.len() {
+                return Some(lcp);
+            }
+            return Some(prefix_matches[0].to_string());
+        }
+        if let Some(&only) = prefix_matches.first() {
+            return Some(only.to_string());
+        }
+        Some(self.suggestions[0].path.clone())
+    }
+
+    pub fn move_selection(&mut self, delta: isize) {
+        let len = self.suggestions.len();
+        if len == 0 {
+            self.selected = None;
+            return;
+        }
+        if delta > 0 {
+            self.selected = Some(match self.selected {
+                None => 0,
+                Some(i) => (i + 1) % len,
+            });
+        } else if delta < 0 {
+            self.selected = Some(match self.selected {
+                None => len - 1,
+                Some(0) => len - 1,
+                Some(i) => i - 1,
+            });
+        }
+    }
+
+    pub fn clamp_selection(&mut self) {
+        if self.suggestions.is_empty() {
+            self.selected = None;
+        } else if let Some(idx) = self.selected
+            && idx >= self.suggestions.len()
+        {
+            self.selected = Some(self.suggestions.len() - 1);
+        }
+    }
+}
+
+fn longest_common_prefix(paths: &[&str]) -> String {
+    let Some((first, rest)) = paths.split_first() else {
+        return String::new();
+    };
+    let mut prefix: Vec<char> = first.chars().collect();
+    for p in rest {
+        let mut common = 0;
+        for (a, b) in prefix.iter().zip(p.chars()) {
+            if *a == b {
+                common += 1;
+            } else {
+                break;
+            }
+        }
+        prefix.truncate(common);
+        if prefix.is_empty() {
+            break;
+        }
+    }
+    prefix.into_iter().collect()
 }
 
 #[derive(Debug, Clone)]

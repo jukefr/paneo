@@ -1,7 +1,7 @@
 mod pty;
 mod updater;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
@@ -15,7 +15,9 @@ use anyhow::{Context, Result, bail};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use paneo_config::{Config, parse_action};
 use paneo_core::snapshot::PaneoSnapshot;
-use paneo_core::{AdoptTarget, CoreEffect, PaneoState, UpdateInfo};
+use paneo_core::{
+    AdoptTarget, CoreEffect, CwdSuggestion, CwdSuggestionKind, PaneoState, UpdateInfo,
+};
 use paneo_protocol::{
     Action, CLIENT_MAGIC, ClientId, ClientMessage, JsonRpcRequest, JsonRpcResponse, PaneId,
     ServerMessage, Size, SplitAxis, read_frame, write_frame, write_json_line,
@@ -943,6 +945,17 @@ fn apply_effects(
                     }
                 }
             }
+            CoreEffect::QueryCwdSuggestions {
+                client_id,
+                pane_id,
+                input,
+            } => {
+                let base_dir = state.panes.get(&pane_id).and_then(|p| p.cwd.clone());
+                let session_cwds = state.known_session_cwds();
+                let suggestions =
+                    compute_cwd_suggestions(&input, base_dir.as_deref(), &session_cwds);
+                state.set_cwd_suggestions(client_id, &input, suggestions);
+            }
             CoreEffect::ShutdownServer => {
                 control = LoopControl::Shutdown;
             }
@@ -1040,6 +1053,324 @@ fn resolve_directory_path(raw: &str, base_dir: Option<&str>) -> Result<String, S
         }
         Err(e) => Err(format!("Cannot access directory: {e}")),
     }
+}
+
+fn expand_dir_for_fs(dir_part: &str, base_dir: Option<&str>, home: Option<&Path>) -> Option<PathBuf> {
+    if dir_part == "~" {
+        home.map(Path::to_path_buf)
+    } else if let Some(rest) = dir_part.strip_prefix("~/") {
+        home.map(|h| h.join(rest))
+    } else if dir_part.starts_with('/') {
+        Some(PathBuf::from(dir_part))
+    } else if dir_part.is_empty() {
+        base_dir
+            .filter(|b| !b.trim().is_empty())
+            .map(PathBuf::from)
+            .or_else(|| home.map(Path::to_path_buf))
+    } else {
+        base_dir
+            .filter(|b| !b.trim().is_empty())
+            .map(PathBuf::from)
+            .or_else(|| home.map(Path::to_path_buf))
+            .map(|b| b.join(dir_part))
+    }
+}
+
+fn shorten_home_for_display(path: &Path, home: Option<&Path>) -> String {
+    if let Some(h) = home
+        && let Ok(rel) = path.strip_prefix(h)
+    {
+        if rel.as_os_str().is_empty() {
+            return "~".to_string();
+        }
+        return format!("~/{}", rel.to_string_lossy());
+    }
+    path.to_string_lossy().into_owned()
+}
+
+fn format_dir_suggestion(dir_prefix: &str, name: &str) -> String {
+    if dir_prefix.is_empty() {
+        format!("{name}/")
+    } else if dir_prefix.ends_with('/') {
+        format!("{dir_prefix}{name}/")
+    } else {
+        format!("{dir_prefix}/{name}/")
+    }
+}
+
+fn is_dir_entry(entry: &std::fs::DirEntry) -> bool {
+    match entry.file_type() {
+        Ok(ft) if ft.is_dir() => true,
+        Ok(ft) if ft.is_symlink() => entry.path().is_dir(),
+        _ => false,
+    }
+}
+
+fn is_subsequence(needle: &str, haystack: &str) -> bool {
+    let mut chars = needle.chars();
+    let Some(mut target) = chars.next() else {
+        return true;
+    };
+    for ch in haystack.chars() {
+        if ch == target {
+            match chars.next() {
+                Some(next) => target = next,
+                None => return true,
+            }
+        }
+    }
+    false
+}
+
+fn scan_subdirectories(dir: &Path, include_hidden: bool, max_scan: usize) -> Vec<(String, PathBuf)> {
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut dirs = Vec::new();
+    for entry in read_dir.take(max_scan).flatten() {
+        if !is_dir_entry(&entry) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !include_hidden && name.starts_with('.') {
+            continue;
+        }
+        dirs.push((name, entry.path()));
+    }
+    dirs
+}
+
+fn compute_cwd_suggestions(
+    raw_input: &str,
+    base_dir: Option<&str>,
+    session_cwds: &[(String, String)],
+) -> Vec<CwdSuggestion> {
+    const MAX_SCAN: usize = 512;
+    const MAX_SUGGESTIONS: usize = 30;
+
+    let home = dirs::home_dir();
+    let input = raw_input;
+    let mut scored: Vec<(u8, String, PathBuf, CwdSuggestion)> = Vec::new();
+
+    if input.is_empty() {
+        // Show active session CWDs first, then subdirectories of the current working directory.
+        for (sess_name, sess_cwd) in session_cwds {
+            let fs_path = PathBuf::from(sess_cwd);
+            if !fs_path.is_dir() {
+                continue;
+            }
+            let short = shorten_home_for_display(&fs_path, home.as_deref());
+            let display = if short.ends_with('/') {
+                short
+            } else {
+                format!("{short}/")
+            };
+            scored.push((
+                1,
+                display.to_ascii_lowercase(),
+                fs_path,
+                CwdSuggestion {
+                    path: display,
+                    kind: CwdSuggestionKind::Session,
+                    detail: Some(sess_name.clone()),
+                },
+            ));
+        }
+
+        if let Some(root) = expand_dir_for_fs("", base_dir, home.as_deref()) {
+            let root_prefix = shorten_home_for_display(&root, home.as_deref());
+            for (name, child_path) in scan_subdirectories(&root, false, MAX_SCAN) {
+                let display = format_dir_suggestion(&root_prefix, &name);
+                scored.push((
+                    2,
+                    name.to_ascii_lowercase(),
+                    child_path,
+                    CwdSuggestion {
+                        path: display,
+                        kind: CwdSuggestionKind::Dir,
+                        detail: None,
+                    },
+                ));
+            }
+        }
+    } else if input == "~" {
+        if let Some(h) = home.as_deref() {
+            for (name, child_path) in scan_subdirectories(h, false, MAX_SCAN) {
+                let display = format!("~/{name}/");
+                scored.push((
+                    0,
+                    name.to_ascii_lowercase(),
+                    child_path,
+                    CwdSuggestion {
+                        path: display,
+                        kind: CwdSuggestionKind::Dir,
+                        detail: None,
+                    },
+                ));
+            }
+        }
+    } else if input.ends_with('/') {
+        if let Some(fs_dir) = expand_dir_for_fs(input, base_dir, home.as_deref()) {
+            for (name, child_path) in scan_subdirectories(&fs_dir, false, MAX_SCAN) {
+                let display = format_dir_suggestion(input, &name);
+                scored.push((
+                    0,
+                    name.to_ascii_lowercase(),
+                    child_path,
+                    CwdSuggestion {
+                        path: display,
+                        kind: CwdSuggestionKind::Dir,
+                        detail: None,
+                    },
+                ));
+            }
+        }
+    } else {
+        let (dir_part, stem) = match input.rfind('/') {
+            Some(idx) => (&input[..=idx], &input[idx + 1..]),
+            None => ("", input),
+        };
+        let stem_lower = stem.to_ascii_lowercase();
+        let include_hidden = stem.starts_with('.');
+
+        let fs_exact = expand_dir_for_fs(input, base_dir, home.as_deref()).filter(|p| p.is_dir());
+        let exact_children = fs_exact
+            .as_deref()
+            .map(|p| scan_subdirectories(p, false, MAX_SCAN))
+            .unwrap_or_default();
+        let exact_canon = fs_exact
+            .as_deref()
+            .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+
+        // 1. Sibling subdirectories in `dir_part` matching `stem`.
+        if let Some(fs_parent) = expand_dir_for_fs(dir_part, base_dir, home.as_deref()) {
+            for (name, child_path) in scan_subdirectories(&fs_parent, include_hidden, MAX_SCAN) {
+                // If `input` is already an exact directory that has children, skip echoing the
+                // exact same directory row so children and longer siblings take priority.
+                if !exact_children.is_empty()
+                    && exact_canon.as_deref()
+                        == Some(
+                            std::fs::canonicalize(&child_path)
+                                .unwrap_or_else(|_| child_path.clone())
+                                .as_path(),
+                        )
+                {
+                    continue;
+                }
+                let name_lower = name.to_ascii_lowercase();
+                let tier = if name.starts_with(stem) {
+                    0
+                } else if name_lower.starts_with(&stem_lower) {
+                    1
+                } else if name_lower.contains(&stem_lower) {
+                    4
+                } else if is_subsequence(&stem_lower, &name_lower) {
+                    5
+                } else {
+                    continue;
+                };
+                let display = format_dir_suggestion(dir_part, &name);
+                scored.push((
+                    tier,
+                    name_lower,
+                    child_path,
+                    CwdSuggestion {
+                        path: display,
+                        kind: CwdSuggestionKind::Dir,
+                        detail: None,
+                    },
+                ));
+            }
+        }
+
+        // 2. Children of `input` itself when `input` already names an existing directory.
+        for (child_name, child_path) in exact_children {
+            let display = format_dir_suggestion(input, &child_name);
+            scored.push((
+                3,
+                child_name.to_ascii_lowercase(),
+                child_path,
+                CwdSuggestion {
+                    path: display,
+                    kind: CwdSuggestionKind::Dir,
+                    detail: None,
+                },
+            ));
+        }
+
+        // 3. Matching CWDs from other live paneo sessions.
+        let input_lower = input.to_ascii_lowercase();
+        for (sess_name, sess_cwd) in session_cwds {
+            let fs_path = PathBuf::from(sess_cwd);
+            if !fs_path.is_dir() {
+                continue;
+            }
+            if exact_canon.as_deref()
+                == Some(
+                    std::fs::canonicalize(&fs_path)
+                        .unwrap_or_else(|_| fs_path.clone())
+                        .as_path(),
+                )
+            {
+                continue;
+            }
+            let short = shorten_home_for_display(&fs_path, home.as_deref());
+            let display = if short.ends_with('/') {
+                short
+            } else {
+                format!("{short}/")
+            };
+            let display_lower = display.to_ascii_lowercase();
+            let folder_lower = fs_path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            let sess_lower = sess_name.to_ascii_lowercase();
+
+            let tier = if display.starts_with(input)
+                || display_lower.starts_with(&input_lower)
+                || (dir_part.is_empty()
+                    && (folder_lower.starts_with(&stem_lower)
+                        || sess_lower.starts_with(&stem_lower)))
+            {
+                2
+            } else if display_lower.contains(&input_lower)
+                || (dir_part.is_empty() && sess_lower.contains(&stem_lower))
+            {
+                6
+            } else {
+                continue;
+            };
+
+            scored.push((
+                tier,
+                display_lower,
+                fs_path,
+                CwdSuggestion {
+                    path: display,
+                    kind: CwdSuggestionKind::Session,
+                    detail: Some(sess_name.clone()),
+                },
+            ));
+        }
+    }
+
+    scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut seen_canon: HashSet<PathBuf> = HashSet::new();
+    let mut seen_display: HashSet<String> = HashSet::new();
+    let mut results = Vec::new();
+    for (_, _, fs_path, item) in scored {
+        let canon = std::fs::canonicalize(&fs_path).unwrap_or(fs_path);
+        if !seen_canon.insert(canon) || !seen_display.insert(item.path.clone()) {
+            continue;
+        }
+        results.push(item);
+        if results.len() >= MAX_SUGGESTIONS {
+            break;
+        }
+    }
+    results
 }
 
 fn flush_renders(
@@ -1937,6 +2268,80 @@ mod tests {
                 .unwrap_err()
                 .contains("cannot be empty")
         );
+        assert_eq!(
+            resolve_directory_path(&format!("{}/", nested.display()), None).unwrap(),
+            expected_nested
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compute_cwd_suggestions_handles_prefixes_hidden_exact_dirs_and_sessions() {
+        let root = std::env::temp_dir().join(format!(
+            "paneo-cwd-suggest-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let alpha = root.join("alpha");
+        let alpha_two = root.join("alpha-two");
+        let beta = root.join("beta");
+        let hidden = root.join(".secret");
+        let child1 = alpha.join("child1");
+        let child2 = alpha.join("child2");
+        let session_dir = root.join("other-proj");
+        std::fs::create_dir_all(&child1).unwrap();
+        std::fs::create_dir_all(&child2).unwrap();
+        std::fs::create_dir_all(&alpha_two).unwrap();
+        std::fs::create_dir_all(&beta).unwrap();
+        std::fs::create_dir_all(&hidden).unwrap();
+        std::fs::create_dir_all(&session_dir).unwrap();
+        std::fs::write(root.join("alpha-file.txt"), "not a dir").unwrap();
+
+        let root_str = root.to_string_lossy().into_owned();
+        let sessions = vec![("special".to_string(), session_dir.to_string_lossy().into_owned())];
+
+        // Trailing slash lists non-hidden dirs only (no plain files, no hidden dirs).
+        let slash = compute_cwd_suggestions(&format!("{root_str}/"), None, &sessions);
+        let slash_paths: Vec<&str> = slash.iter().map(|s| s.path.as_str()).collect();
+        assert!(slash_paths.contains(&format!("{root_str}/alpha/").as_str()));
+        assert!(slash_paths.contains(&format!("{root_str}/alpha-two/").as_str()));
+        assert!(slash_paths.contains(&format!("{root_str}/beta/").as_str()));
+        assert!(!slash_paths.iter().any(|p| p.contains(".secret")));
+        assert!(!slash_paths.iter().any(|p| p.contains("alpha-file.txt")));
+
+        // Prefix matches both `alpha/` and `alpha-two/` first.
+        let pref = compute_cwd_suggestions(&format!("{root_str}/al"), None, &sessions);
+        let pref_paths: Vec<&str> = pref.iter().map(|s| s.path.as_str()).collect();
+        assert_eq!(
+            &pref_paths[..2],
+            &[
+                format!("{root_str}/alpha/").as_str(),
+                format!("{root_str}/alpha-two/").as_str()
+            ]
+        );
+
+        // Dot prefix includes hidden directories.
+        let dot = compute_cwd_suggestions(&format!("{root_str}/."), None, &sessions);
+        assert!(dot.iter().any(|s| s.path == format!("{root_str}/.secret/")));
+
+        // Exact directory input shows longer siblings AND child directories (not duplicate self).
+        let exact = compute_cwd_suggestions(&format!("{root_str}/alpha"), None, &sessions);
+        let exact_paths: Vec<&str> = exact.iter().map(|s| s.path.as_str()).collect();
+        assert!(exact_paths.contains(&format!("{root_str}/alpha-two/").as_str()));
+        assert!(exact_paths.contains(&format!("{root_str}/alpha/child1/").as_str()));
+        assert!(exact_paths.contains(&format!("{root_str}/alpha/child2/").as_str()));
+        assert!(!exact_paths.contains(&format!("{root_str}/alpha/").as_str()));
+
+        // Typing a session name/folder without slashes suggests that session's CWD.
+        let sess_match = compute_cwd_suggestions("spec", Some(&root_str), &sessions);
+        assert!(sess_match.iter().any(|s| {
+            s.kind == CwdSuggestionKind::Session
+                && s.detail.as_deref() == Some("special")
+                && s.path.contains("other-proj")
+        }));
 
         let _ = std::fs::remove_dir_all(&root);
     }

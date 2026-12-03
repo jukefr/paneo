@@ -27,7 +27,7 @@ use crate::overlay::{
     ClientMode, ConfigPanelState, CopyModeState, PaletteState, RenameSessionState, RenameTabState,
     SetCwdState, SwitcherState, UpdatePromptPhase, UpdatePromptState,
 };
-pub use crate::overlay::UpdateInfo;
+pub use crate::overlay::{CwdSuggestion, CwdSuggestionKind, UpdateInfo};
 use crate::snapshot::{PaneSnapshot, PaneoSnapshot, SessionSnapshot, TabSnapshot};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,6 +90,11 @@ pub enum CoreEffect {
         client_id: ClientId,
         pane_id: PaneId,
         path: String,
+    },
+    QueryCwdSuggestions {
+        client_id: ClientId,
+        pane_id: PaneId,
+        input: String,
     },
     ShutdownServer,
 }
@@ -1261,6 +1266,50 @@ impl PaneoState {
         }
     }
 
+    /// Populate autocomplete/autosuggestion candidates for an open `Set Working Directory` modal.
+    pub fn set_cwd_suggestions(
+        &mut self,
+        client_id: ClientId,
+        for_input: &str,
+        suggestions: Vec<CwdSuggestion>,
+    ) {
+        if let Some(c) = self.clients.get_mut(&client_id)
+            && let ClientMode::SetCwd(prompt) = &mut c.mode
+            && prompt.input == for_input
+        {
+            prompt.suggestions = suggestions;
+            prompt.clamp_selection();
+            self.dirty = true;
+        }
+    }
+
+    /// Return `(session_name, cwd)` pairs for active panes across all sessions (for CWD suggestions).
+    pub fn known_session_cwds(&self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for &sid in &self.session_order {
+            if let Some(s) = self.sessions.get(&sid) {
+                if let Some(tab) = s.tabs.get(s.active_tab)
+                    && let Some(cwd) = self
+                        .panes
+                        .get(&tab.focused_pane())
+                        .and_then(|p| p.cwd.clone())
+                {
+                    out.push((s.name.clone(), cwd));
+                }
+                for tab in &s.tabs {
+                    for pid in tab.all_pane_ids() {
+                        if let Some(cwd) = self.panes.get(&pid).and_then(|p| p.cwd.clone())
+                            && !out.iter().any(|(_, existing)| existing == &cwd)
+                        {
+                            out.push((s.name.clone(), cwd));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// Resolve a target pane for external CLI / JSON-RPC commands (`pane.set_cwd`, `pane.get_cwd`).
     pub fn resolve_pane_for_ctl(
         &self,
@@ -1491,9 +1540,19 @@ impl PaneoState {
             }
             ClientMode::SetCwd(prompt) => {
                 prompt.input.push_str(text.trim_matches(['\r', '\n']));
+                prompt.selected = None;
                 prompt.error = None;
+                let updated = prompt.input.clone();
                 self.dirty = true;
-                Vec::new()
+                if let Some(pane_id) = self.focused_pane_for_client(client_id) {
+                    vec![CoreEffect::QueryCwdSuggestions {
+                        client_id,
+                        pane_id,
+                        input: updated,
+                    }]
+                } else {
+                    Vec::new()
+                }
             }
             ClientMode::ConfigPanel(panel) => {
                 if let Some(buf) = &mut panel.editing_text {
@@ -1640,7 +1699,10 @@ impl PaneoState {
             ClientMode::SessionSwitcher(switcher) => {
                 return self.handle_switcher_mouse(client_id, switcher, ev);
             }
-            ClientMode::RenameSession(_) | ClientMode::RenameTab(_) | ClientMode::SetCwd(_) => {
+            ClientMode::SetCwd(prompt) => {
+                return self.handle_set_cwd_mouse(client_id, prompt, ev);
+            }
+            ClientMode::RenameSession(_) | ClientMode::RenameTab(_) => {
                 if matches!(ev.kind, MouseEventKind::Down(MouseButton::Left))
                     && self
                         .clients
@@ -2465,14 +2527,21 @@ impl PaneoState {
                 self.dirty = true;
             }
             Action::SetCwdPrompt => {
-                let prefill = self
-                    .focused_pane_for_client(client_id)
+                let focused_pane = self.focused_pane_for_client(client_id);
+                let prefill = focused_pane
                     .and_then(|pid| self.panes.get(&pid))
                     .and_then(|p| p.cwd.as_deref())
                     .map(shorten_path)
                     .unwrap_or_default();
                 if let Some(c) = self.clients.get_mut(&client_id) {
-                    c.mode = ClientMode::SetCwd(SetCwdState::new(prefill));
+                    c.mode = ClientMode::SetCwd(SetCwdState::new(prefill.clone()));
+                }
+                if let Some(pane_id) = focused_pane {
+                    effects.push(CoreEffect::QueryCwdSuggestions {
+                        client_id,
+                        pane_id,
+                        input: prefill,
+                    });
                 }
                 self.dirty = true;
             }
@@ -3605,6 +3674,7 @@ impl PaneoState {
         mut prompt: SetCwdState,
         key: KeyEvent,
     ) -> Vec<CoreEffect> {
+        let mut input_changed = false;
         match key.code {
             KeyCode::Esc => {
                 if let Some(c) = self.clients.get_mut(&client_id) {
@@ -3620,9 +3690,41 @@ impl PaneoState {
                 self.dirty = true;
                 return Vec::new();
             }
+            KeyCode::Up | KeyCode::BackTab => {
+                prompt.move_selection(-1);
+            }
+            KeyCode::Down => {
+                prompt.move_selection(1);
+            }
+            KeyCode::Char('p') if key.modifiers.ctrl => {
+                prompt.move_selection(-1);
+            }
+            KeyCode::Char('n') if key.modifiers.ctrl => {
+                prompt.move_selection(1);
+            }
+            KeyCode::Tab => {
+                if let Some(completed) = prompt.tab_completion() {
+                    prompt.input = completed;
+                    prompt.selected = None;
+                    prompt.error = None;
+                    input_changed = true;
+                }
+            }
+            KeyCode::Right => {
+                if let Some(full) = prompt.ghost_full_path() {
+                    prompt.input = full;
+                    prompt.selected = None;
+                    prompt.error = None;
+                    input_changed = true;
+                }
+            }
             KeyCode::Enter => {
-                let trimmed = prompt.input.trim().to_string();
-                if trimmed.is_empty() {
+                let chosen = prompt
+                    .selected
+                    .and_then(|i| prompt.suggestions.get(i))
+                    .map(|s| s.path.clone())
+                    .unwrap_or_else(|| prompt.input.trim().to_string());
+                if chosen.is_empty() {
                     prompt.error = Some("Directory path cannot be empty".to_string());
                 } else if let Some(pane_id) = self.focused_pane_for_client(client_id) {
                     prompt.error = None;
@@ -3633,7 +3735,7 @@ impl PaneoState {
                     return vec![CoreEffect::SetPaneCwd {
                         client_id,
                         pane_id,
-                        path: trimmed,
+                        path: chosen,
                     }];
                 } else {
                     if let Some(c) = self.clients.get_mut(&client_id) {
@@ -3644,14 +3746,22 @@ impl PaneoState {
                 }
             }
             KeyCode::Backspace => {
-                prompt.input.pop();
+                if prompt.input.pop().is_some() {
+                    input_changed = true;
+                }
+                prompt.selected = None;
                 prompt.error = None;
             }
             KeyCode::Char('u') if key.modifiers.ctrl => {
-                prompt.input.clear();
+                if !prompt.input.is_empty() {
+                    prompt.input.clear();
+                    input_changed = true;
+                }
+                prompt.selected = None;
                 prompt.error = None;
             }
             KeyCode::Char('w') if key.modifiers.ctrl => {
+                let prev_len = prompt.input.len();
                 while prompt.input.ends_with('/') {
                     prompt.input.pop();
                 }
@@ -3661,6 +3771,10 @@ impl PaneoState {
                     }
                     prompt.input.pop();
                 }
+                if prompt.input.len() != prev_len {
+                    input_changed = true;
+                }
+                prompt.selected = None;
                 prompt.error = None;
             }
             KeyCode::Char(ch) if !key.modifiers.ctrl && !key.modifiers.alt => {
@@ -3670,15 +3784,91 @@ impl PaneoState {
                     ch
                 };
                 prompt.input.push(c_out);
+                prompt.selected = None;
                 prompt.error = None;
+                input_changed = true;
             }
             _ => {}
         }
 
+        let updated_input = prompt.input.clone();
         if let Some(c) = self.clients.get_mut(&client_id) {
             c.mode = ClientMode::SetCwd(prompt);
         }
         self.dirty = true;
+        if input_changed
+            && let Some(pane_id) = self.focused_pane_for_client(client_id)
+        {
+            return vec![CoreEffect::QueryCwdSuggestions {
+                client_id,
+                pane_id,
+                input: updated_input,
+            }];
+        }
+        Vec::new()
+    }
+
+    fn handle_set_cwd_mouse(
+        &mut self,
+        client_id: ClientId,
+        mut prompt: SetCwdState,
+        ev: MouseEvent,
+    ) -> Vec<CoreEffect> {
+        let hitboxes = self
+            .clients
+            .get(&client_id)
+            .map(|c| c.modal_hitboxes.clone())
+            .unwrap_or_default();
+        match ev.kind {
+            MouseEventKind::ScrollUp => {
+                prompt.move_selection(-1);
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.mode = ClientMode::SetCwd(prompt);
+                }
+                self.dirty = true;
+            }
+            MouseEventKind::ScrollDown => {
+                prompt.move_selection(1);
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.mode = ClientMode::SetCwd(prompt);
+                }
+                self.dirty = true;
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let Some(hit) = hitboxes
+                    .rows
+                    .iter()
+                    .find(|r| ev.row == r.row && ev.col >= r.x_start && ev.col < r.x_end)
+                {
+                    if let Some(item) = prompt.suggestions.get(hit.item_index)
+                        && let Some(pane_id) = self.focused_pane_for_client(client_id)
+                    {
+                        let chosen = item.path.clone();
+                        prompt.input = chosen.clone();
+                        prompt.selected = None;
+                        prompt.error = None;
+                        if let Some(c) = self.clients.get_mut(&client_id) {
+                            c.mode = ClientMode::SetCwd(prompt);
+                        }
+                        self.dirty = true;
+                        return vec![CoreEffect::SetPaneCwd {
+                            client_id,
+                            pane_id,
+                            path: chosen,
+                        }];
+                    }
+                } else if hitboxes
+                    .panel_rect
+                    .is_some_and(|r| !r.contains(ev.col, ev.row))
+                {
+                    if let Some(c) = self.clients.get_mut(&client_id) {
+                        c.mode = ClientMode::Normal;
+                    }
+                    self.dirty = true;
+                }
+            }
+            _ => {}
+        }
         Vec::new()
     }
 
@@ -5989,5 +6179,201 @@ mod tests {
             Ok(state.sessions[&sid].tabs[0].active_pane)
         );
         assert!(state.resolve_pane_for_ctl(Some("missing"), None).is_err());
+    }
+
+    #[test]
+    fn cwd_modal_autocomplete_ghost_suggestions_and_navigation() {
+        use paneo_protocol::KeyModifiers;
+        let mut state = PaneoState::new(Config::default());
+        let size = Size { cols: 100, rows: 30 };
+
+        let (cid, sid, _, _) = state
+            .attach_client(Some("dev".into()), true, size, Some("/srv/work".into()))
+            .unwrap();
+        let p1 = state.sessions[&sid].tabs[0].active_pane;
+
+        // Opening modal immediately requests suggestions for the prefilled path.
+        let open_eff = state.execute_action(cid, Action::SetCwdPrompt);
+        assert!(open_eff.iter().any(|e| matches!(
+            e,
+            CoreEffect::QueryCwdSuggestions {
+                client_id,
+                pane_id,
+                input,
+            } if *client_id == cid && *pane_id == p1 && input == "/srv/work"
+        )));
+
+        // When input is exact dir without trailing `/`, child suggestions don't show inline ghost.
+        state.set_cwd_suggestions(
+            cid,
+            "/srv/work",
+            vec![
+                CwdSuggestion {
+                    path: "/srv/work/api/".into(),
+                    kind: CwdSuggestionKind::Dir,
+                    detail: None,
+                },
+                CwdSuggestion {
+                    path: "/srv/work/web/".into(),
+                    kind: CwdSuggestionKind::Dir,
+                    detail: None,
+                },
+            ],
+        );
+        if let ClientMode::SetCwd(ref prompt) = state.clients[&cid].mode {
+            assert_eq!(prompt.ghost_suffix(), None);
+        } else {
+            panic!("expected SetCwd mode");
+        }
+
+        // Pressing Tab on `/srv/work` appends the shared `/` prefix (`LCP`).
+        let tab_eff = state.handle_key(
+            cid,
+            KeyEvent {
+                code: KeyCode::Tab,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert!(tab_eff.iter().any(|e| matches!(
+            e,
+            CoreEffect::QueryCwdSuggestions { input, .. } if input == "/srv/work/"
+        )));
+
+        // Feed suggestions with shared prefix `paneo-` to verify LCP Tab completion and ghost text.
+        state.set_cwd_suggestions(
+            cid,
+            "/srv/work/",
+            vec![
+                CwdSuggestion {
+                    path: "/srv/work/paneo-cli/".into(),
+                    kind: CwdSuggestionKind::Dir,
+                    detail: None,
+                },
+                CwdSuggestion {
+                    path: "/srv/work/paneo-core/".into(),
+                    kind: CwdSuggestionKind::Session,
+                    detail: Some("core".into()),
+                },
+            ],
+        );
+        if let ClientMode::SetCwd(ref prompt) = state.clients[&cid].mode {
+            assert_eq!(prompt.ghost_suffix(), Some("paneo-cli/"));
+        } else {
+            panic!("expected SetCwd mode");
+        }
+
+        // Render modal and confirm inline ghost text + suggestion rows appear with hitboxes.
+        let frame = state.render_client(cid).expect("frame");
+        let rendered: String = frame
+            .dirty_rows
+            .iter()
+            .map(|r| r.cells.iter().map(|c| c.ch).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("/srv/work/paneo-cli/"));
+        assert!(rendered.contains("session · core"));
+        assert_eq!(state.clients[&cid].modal_hitboxes.rows.len(), 2);
+
+        // First Tab completes to longest common prefix `/srv/work/paneo-c`.
+        let lcp_eff = state.handle_key(
+            cid,
+            KeyEvent {
+                code: KeyCode::Tab,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert!(lcp_eff.iter().any(|e| matches!(
+            e,
+            CoreEffect::QueryCwdSuggestions { input, .. } if input == "/srv/work/paneo-c"
+        )));
+
+        // Populate matching suggestions for `/srv/work/paneo-c`; Right accepts inline ghost text.
+        state.set_cwd_suggestions(
+            cid,
+            "/srv/work/paneo-c",
+            vec![
+                CwdSuggestion {
+                    path: "/srv/work/paneo-cli/".into(),
+                    kind: CwdSuggestionKind::Dir,
+                    detail: None,
+                },
+                CwdSuggestion {
+                    path: "/srv/work/paneo-core/".into(),
+                    kind: CwdSuggestionKind::Dir,
+                    detail: None,
+                },
+            ],
+        );
+        let right_eff = state.handle_key(
+            cid,
+            KeyEvent {
+                code: KeyCode::Right,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert!(right_eff.iter().any(|e| matches!(
+            e,
+            CoreEffect::QueryCwdSuggestions { input, .. } if input == "/srv/work/paneo-cli/"
+        )));
+
+        // Arrow down selects suggestion 1 (`paneo-core/`) and Enter submits that picked suggestion.
+        state.set_cwd_suggestions(
+            cid,
+            "/srv/work/paneo-cli/",
+            vec![
+                CwdSuggestion {
+                    path: "/srv/work/paneo-cli/src/".into(),
+                    kind: CwdSuggestionKind::Dir,
+                    detail: None,
+                },
+                CwdSuggestion {
+                    path: "/srv/work/paneo-cli/tests/".into(),
+                    kind: CwdSuggestionKind::Dir,
+                    detail: None,
+                },
+            ],
+        );
+        let _ = state.handle_key(
+            cid,
+            KeyEvent {
+                code: KeyCode::Down,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        let _ = state.handle_key(
+            cid,
+            KeyEvent {
+                code: KeyCode::Down,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        let enter_eff = state.handle_key(
+            cid,
+            KeyEvent {
+                code: KeyCode::Enter,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert!(enter_eff.iter().any(|e| matches!(
+            e,
+            CoreEffect::SetPaneCwd { path, .. } if path == "/srv/work/paneo-cli/tests/"
+        )));
+
+        // Clicking a suggestion row directly emits SetPaneCwd for that row.
+        let _ = state.render_client(cid);
+        let row0 = state.clients[&cid].modal_hitboxes.rows[0];
+        let click_eff = state.handle_mouse(
+            cid,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                col: row0.x_start + 2,
+                row: row0.row,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert!(click_eff.iter().any(|e| matches!(
+            e,
+            CoreEffect::SetPaneCwd { path, .. } if path == "/srv/work/paneo-cli/src/"
+        )));
     }
 }
