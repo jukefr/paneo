@@ -3,7 +3,7 @@ mod pty;
 use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -80,7 +80,8 @@ pub async fn run_server(socket_path: PathBuf) -> Result<()> {
     let (event_tx, mut event_rx) = mpsc::channel::<ServerEvent>(1024);
 
     // Watch config directory for live hot-reload.
-    let _watcher = spawn_config_watcher(event_tx.clone());
+    let mut watcher = spawn_config_watcher(event_tx.clone());
+    let mut last_self_save: Option<Instant> = None;
 
     // Accept loop for both interactive MessagePack clients and JSON-RPC control connections.
     let accept_tx = event_tx.clone();
@@ -141,6 +142,8 @@ pub async fn run_server(socket_path: PathBuf) -> Result<()> {
                                     &mut client_senders,
                                     &socket_path,
                                     &event_tx,
+                                    &mut watcher,
+                                    &mut last_self_save,
                                 );
                                 let _ = reply.send(Ok(cid));
                                 flush_renders(&mut state, &client_senders);
@@ -174,6 +177,8 @@ pub async fn run_server(socket_path: PathBuf) -> Result<()> {
                             &mut client_senders,
                             &socket_path,
                             &event_tx,
+                            &mut watcher,
+                            &mut last_self_save,
                         );
                         // Immediate render on interactive client input for minimal perceived latency.
                         if state.take_dirty() {
@@ -193,6 +198,8 @@ pub async fn run_server(socket_path: PathBuf) -> Result<()> {
                             &mut client_senders,
                             &socket_path,
                             &event_tx,
+                            &mut watcher,
+                            &mut last_self_save,
                         );
                     }
                     ServerEvent::PtyExited { pane_id } => {
@@ -205,6 +212,8 @@ pub async fn run_server(socket_path: PathBuf) -> Result<()> {
                             &mut client_senders,
                             &socket_path,
                             &event_tx,
+                            &mut watcher,
+                            &mut last_self_save,
                         );
                         flush_renders(&mut state, &client_senders);
                     }
@@ -217,6 +226,8 @@ pub async fn run_server(socket_path: PathBuf) -> Result<()> {
                             &mut client_senders,
                             &socket_path,
                             &event_tx,
+                            &mut watcher,
+                            &mut last_self_save,
                         );
                         let _ = reply.send(resp);
                         if state.take_dirty() {
@@ -224,6 +235,12 @@ pub async fn run_server(socket_path: PathBuf) -> Result<()> {
                         }
                     }
                     ServerEvent::ConfigChanged => {
+                        // Skip redundant reload toast immediately after saving via the config panel.
+                        if last_self_save
+                            .is_some_and(|t| t.elapsed() < Duration::from_millis(400))
+                        {
+                            continue;
+                        }
                         match Config::load_default() {
                             Ok(new_cfg) => {
                                 let eff = state.update_config(new_cfg);
@@ -234,6 +251,8 @@ pub async fn run_server(socket_path: PathBuf) -> Result<()> {
                                     &mut client_senders,
                                     &socket_path,
                                     &event_tx,
+                                    &mut watcher,
+                                    &mut last_self_save,
                                 );
                                 state.broadcast_toast("Config reloaded");
                                 flush_renders(&mut state, &client_senders);
@@ -278,6 +297,7 @@ pub async fn run_server(socket_path: PathBuf) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_effects(
     effects: Vec<CoreEffect>,
     state: &mut PaneoState,
@@ -285,6 +305,8 @@ fn apply_effects(
     client_senders: &mut HashMap<ClientId, mpsc::Sender<ServerMessage>>,
     socket_path: &Path,
     event_tx: &mpsc::Sender<ServerEvent>,
+    watcher: &mut Option<RecommendedWatcher>,
+    last_self_save: &mut Option<Instant>,
 ) -> bool {
     let mut shutdown = false;
     for eff in effects {
@@ -353,6 +375,21 @@ fn apply_effects(
                     state.broadcast_toast(&format!("Config error: {e}"));
                 }
             },
+            CoreEffect::SaveConfig(file) => {
+                *last_self_save = Some(Instant::now());
+                match Config::save_file(&file, state.config.source_path.as_deref()) {
+                    Ok(saved_path) => {
+                        state.config.source_path = Some(saved_path);
+                        if watcher.is_none() {
+                            *watcher = spawn_config_watcher(event_tx.clone());
+                        }
+                    }
+                    Err(e) => {
+                        warn!("failed to save config: {e}");
+                        state.broadcast_toast(&format!("Save failed: {e}"));
+                    }
+                }
+            }
             CoreEffect::ShutdownServer => {
                 shutdown = true;
             }

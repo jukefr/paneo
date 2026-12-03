@@ -75,6 +75,7 @@ impl KeyBindings {
                 ("alt+shift+f", Action::ToggleFloat),
                 ("alt+shift+p", Action::ToggleCommandPalette),
                 ("alt+shift+s", Action::ToggleSessionSwitcher),
+                ("alt+shift+,", Action::ToggleConfigPanel),
                 ("alt+shift+t", Action::NewTab),
                 ("alt+shift+w", Action::ClosePane),
                 ("alt+shift+z", Action::ToggleZoom),
@@ -106,6 +107,7 @@ impl KeyBindings {
                 ("p", Action::PrevTab),
                 ("s", Action::ToggleSessionSwitcher),
                 (":", Action::ToggleCommandPalette),
+                (",", Action::ToggleConfigPanel),
                 ("[", Action::EnterCopyMode),
                 ("y", Action::YankLastCommandOutput),
                 ("g", Action::TogglePassthroughLock),
@@ -170,6 +172,7 @@ impl KeyBindings {
                 ("b", Action::PrevTab),
                 ("p", Action::ToggleCommandPalette),
                 ("w", Action::ToggleSessionSwitcher),
+                (",", Action::ToggleConfigPanel),
                 ("[", Action::EnterCopyMode),
                 ("y", Action::YankLastCommandOutput),
                 ("g", Action::TogglePassthroughLock),
@@ -303,6 +306,10 @@ pub fn normalize_key(key: &KeyEvent) -> KeyEvent {
         KeyCode::Char('|') if modifiers.alt => {
             modifiers.shift = true;
             KeyCode::Char('\\')
+        }
+        KeyCode::Char('<') if modifiers.alt => {
+            modifiers.shift = true;
+            KeyCode::Char(',')
         }
         other => other,
     };
@@ -474,6 +481,7 @@ pub fn parse_action(raw: &str) -> Result<Action, ConfigError> {
         "detach" => Action::Detach,
         "command_palette" | "toggle_command_palette" => Action::ToggleCommandPalette,
         "session_switcher" | "toggle_session_switcher" => Action::ToggleSessionSwitcher,
+        "config_panel" | "settings" | "toggle_config_panel" => Action::ToggleConfigPanel,
         "copy_mode" | "enter_copy_mode" => Action::EnterCopyMode,
         "toggle_lock" | "toggle_passthrough_lock" | "lock" => Action::TogglePassthroughLock,
         "yank_last_output" | "yank_last_command_output" => Action::YankLastCommandOutput,

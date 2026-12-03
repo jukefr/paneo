@@ -13,7 +13,7 @@ A terminal multiplexer written in Rust with persistent sessions, edge-to-edge sp
 
 - Edge-to-edge tiled splits separated by a single shared 1-cell divider with connected junctions and active-pane edge highlighting, plus optional full pane boxes or borderless mode.
 - Per-tab centered floating scratchpad panes for temporary shells or tools.
-- Built-in fuzzy command palette, session switcher, and a floating Which-Key popup when you press the leader key.
+- Built-in fuzzy command palette, session switcher, interactive config panel with live preview, and a floating Which-Key popup when you press the leader key.
 - Pane-aware mouse support: click to focus panes or switch tabs, drag split borders to resize, scroll wheel for history, and click-and-drag (or double-click a word, triple-click a line) to select text inside a pane without crossing split dividers.
 - Automatic copy on selection release via OSC 52 (for SSH and supporting terminals) and local `wl-copy` / `xclip` / `xsel` sync, with per-line leading and trailing whitespace trimming enabled by default.
 - Keyboard copy and scrollback mode with vi movement, incremental `/` search, visual selection, and OSC 133 last-command output capture.
@@ -66,6 +66,7 @@ The default `paneo` preset separates bindings from desktop, terminal, and editor
 | --- | --- | --- |
 | Open command palette | `p` | `Alt+Shift+P` |
 | Open session switcher | `w` | `Alt+Shift+S` |
+| Open config panel | `,` | `Alt+Shift+,` |
 | Split pane right | `v` or `\|` | `Alt+Shift+Enter` |
 | Split pane down | `s` or `-` | `Alt+Shift+\` |
 | Toggle floating pane | `f` | `Alt+Shift+F` |
@@ -84,7 +85,9 @@ Pressing the leader key twice sends a literal `Ctrl+Space` to the active pane. I
 
 ## Configuration
 
-Generate a commented starter file at `~/.config/paneo/config.toml`:
+Press `Ctrl+Space ,` (or `Alt+Shift+,`, or open "Open config panel" from the command palette) to edit appearance, behavior, and keybinding settings directly inside `paneo` with live preview. Use arrow keys or `hjkl` to change values, `Enter` to edit text fields, `s` to save, `u` to undo, and `Esc` to save and close.
+
+You can also generate a commented starter file at `~/.config/paneo/config.toml`:
 
 ```bash
 paneo config init

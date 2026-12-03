@@ -8,7 +8,10 @@ use paneo_vt::TerminalSnapshot;
 use unicode_width::UnicodeWidthChar;
 
 use crate::layout::DividerHit;
-use crate::overlay::{ClientMode, CopyModeState, PaletteState, SwitcherState};
+use crate::overlay::{
+    ClientMode, ConfigField, ConfigPanelState, ConfigSection, CopyModeState, PaletteState,
+    SwitcherState,
+};
 
 pub struct PaneRenderInput<'a> {
     pub id: PaneId,
@@ -41,6 +44,20 @@ pub struct TabHitbox {
     pub row: u16,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct ConfigRowHitbox {
+    pub field_index: usize,
+    pub row: u16,
+    pub x_start: u16,
+    pub x_end: u16,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ConfigPanelHitboxes {
+    pub panel_rect: Option<Rect>,
+    pub rows: Vec<ConfigRowHitbox>,
+}
+
 pub struct ComposeContext<'a> {
     pub screen_size: Size,
     pub config: &'a Config,
@@ -64,6 +81,7 @@ pub struct ComposedFrame {
     pub title: Option<String>,
     pub mouse_tracking: bool,
     pub tab_hitboxes: Vec<TabHitbox>,
+    pub config_hitboxes: ConfigPanelHitboxes,
 }
 
 pub fn workspace_rect(screen: Size, status_bar: StatusBarPosition) -> Rect {
@@ -315,8 +333,9 @@ pub fn compose_frame(ctx: ComposeContext<'_>) -> ComposedFrame {
         );
     }
 
-    // 5. Draw mode overlays (Which-Key, Command Palette, Session Switcher).
+    // 5. Draw mode overlays (Which-Key, Command Palette, Session Switcher, Config Panel).
     let work = workspace_rect(ctx.screen_size, ctx.config.general.status_bar);
+    let mut config_hitboxes = ConfigPanelHitboxes::default();
     match ctx.mode {
         ClientMode::Leader if ctx.config.keys.which_key_popup => {
             draw_which_key(&mut canvas, work, ctx.config, border_chars);
@@ -326,6 +345,17 @@ pub fn compose_frame(ctx: ComposeContext<'_>) -> ComposedFrame {
         }
         ClientMode::SessionSwitcher(switcher) => {
             draw_session_switcher(&mut canvas, work, switcher, theme, border_chars, &mut cursor);
+        }
+        ClientMode::ConfigPanel(panel) => {
+            draw_config_panel(
+                &mut canvas,
+                work,
+                panel,
+                theme,
+                border_chars,
+                &mut cursor,
+                &mut config_hitboxes,
+            );
         }
         _ => {}
     }
@@ -338,6 +368,7 @@ pub fn compose_frame(ctx: ComposeContext<'_>) -> ComposedFrame {
         title: ctx.active_title,
         mouse_tracking: ctx.mouse_tracking,
         tab_hitboxes,
+        config_hitboxes,
     }
 }
 
@@ -729,7 +760,9 @@ fn draw_status_bar(
         ClientMode::Leader => theme.mode_leader,
         ClientMode::CopyMode(_) => theme.mode_copy,
         ClientMode::PassthroughLocked => theme.mode_locked,
-        ClientMode::CommandPalette(_) | ClientMode::SessionSwitcher(_) => theme.accent,
+        ClientMode::CommandPalette(_)
+        | ClientMode::SessionSwitcher(_)
+        | ClientMode::ConfigPanel(_) => theme.accent,
     };
     let pill = format!(" {} ", mode.label());
     x += canvas.draw_text(
@@ -849,8 +882,8 @@ fn draw_which_key(
         ("z", "zoom pane"),
         ("p", "palette"),
         ("w", "sessions"),
+        (",", "config"),
         ("t", "new tab"),
-        ("n/b", "next/prev tab"),
         ("[", "copy mode"),
         ("y", "yank last cmd"),
         ("g", "lock keys"),
@@ -1194,6 +1227,258 @@ fn draw_session_switcher(
         shape: CursorShape::Beam,
         visible: true,
     };
+}
+
+enum PanelRow {
+    Section(ConfigSection),
+    Field(usize, ConfigField),
+}
+
+fn draw_config_panel(
+    canvas: &mut Canvas,
+    work: Rect,
+    panel: &ConfigPanelState,
+    theme: &ResolvedTheme,
+    border_chars: BorderChars,
+    cursor_out: &mut CursorState,
+    hitboxes: &mut ConfigPanelHitboxes,
+) {
+    if work.cols < 28 || work.rows < 9 {
+        return;
+    }
+
+    let card_cols = (work.cols * 7 / 10).clamp(48, 70).min(work.cols);
+    let card_rows = (work.rows * 85 / 100).clamp(11, 24).min(work.rows);
+    let x = work.x + work.cols.saturating_sub(card_cols) / 2;
+    let y = work.y + work.rows.saturating_sub(card_rows) / 2;
+    let rect = Rect {
+        x,
+        y,
+        cols: card_cols,
+        rows: card_rows,
+    };
+    hitboxes.panel_rect = Some(rect);
+
+    canvas.fill_rect(rect, theme.overlay_fg, theme.overlay_bg);
+    let title = if panel.dirty {
+        " Config · ~/.config/paneo/config.toml ● unsaved "
+    } else {
+        " Config · ~/.config/paneo/config.toml "
+    };
+    canvas.draw_box(
+        rect,
+        border_chars,
+        theme.accent,
+        theme.overlay_bg,
+        Some(title),
+        theme.accent,
+        true,
+    );
+
+    let inner = rect.inner(1);
+    if inner.rows < 4 || inner.cols < 16 {
+        return;
+    }
+
+    // Build flat display rows with section headers.
+    let mut rows: Vec<PanelRow> = Vec::with_capacity(ConfigField::ALL.len() + 3);
+    let mut last_section: Option<ConfigSection> = None;
+    let mut selected_display_row = 0usize;
+    for (idx, &field) in ConfigField::ALL.iter().enumerate() {
+        let sec = field.section();
+        if last_section != Some(sec) {
+            rows.push(PanelRow::Section(sec));
+            last_section = Some(sec);
+        }
+        if idx == panel.selected {
+            selected_display_row = rows.len();
+        }
+        rows.push(PanelRow::Field(idx, field));
+    }
+
+    // Reserve bottom 2 rows inside panel: divider + footer/status.
+    let list_rows = inner.rows.saturating_sub(2) as usize;
+    let scroll_start = if selected_display_row >= list_rows {
+        selected_display_row + 1 - list_rows
+    } else {
+        0
+    };
+
+    cursor_out.visible = false;
+
+    for (vis_idx, entry) in rows
+        .iter()
+        .skip(scroll_start)
+        .take(list_rows)
+        .enumerate()
+    {
+        let ry = inner.y + vis_idx as u16;
+        match entry {
+            PanelRow::Section(sec) => {
+                canvas.draw_text(
+                    inner.x + 1,
+                    ry,
+                    inner.cols.saturating_sub(2),
+                    sec.title(),
+                    theme.status_muted,
+                    theme.overlay_bg,
+                    cell_flags::BOLD,
+                );
+            }
+            PanelRow::Field(field_idx, field) => {
+                let is_sel = *field_idx == panel.selected;
+                let (row_fg, row_bg, label_flags) = if is_sel {
+                    (theme.overlay_fg, theme.overlay_select_bg, cell_flags::BOLD)
+                } else {
+                    (theme.overlay_fg, theme.overlay_bg, 0)
+                };
+
+                canvas.fill_rect(
+                    Rect {
+                        x: inner.x,
+                        y: ry,
+                        cols: inner.cols,
+                        rows: 1,
+                    },
+                    row_fg,
+                    row_bg,
+                );
+
+                let prefix = if is_sel { "▸ " } else { "  " };
+                let pw = canvas.draw_text(
+                    inner.x,
+                    ry,
+                    inner.cols,
+                    prefix,
+                    theme.accent,
+                    row_bg,
+                    label_flags,
+                );
+
+                // Format right-hand interactive value pill/control.
+                let is_editing = is_sel && panel.editing_text.is_some();
+                let value_text = if let Some(buf) = panel.editing_text.as_ref().filter(|_| is_sel) {
+                    format!(" {buf} ")
+                } else if field.is_bool() || field.is_text() {
+                    panel.format_value(*field)
+                } else if is_sel {
+                    format!("‹ {} ›", panel.format_value(*field))
+                } else {
+                    panel.format_value(*field)
+                };
+
+                let val_fg = if is_editing {
+                    theme.accent_fg
+                } else if field.is_bool() {
+                    if panel.format_value(*field).starts_with('●') {
+                        theme.mode_copy
+                    } else {
+                        theme.status_muted
+                    }
+                } else if is_sel {
+                    theme.accent
+                } else {
+                    theme.overlay_fg
+                };
+                let val_bg = if is_editing { theme.accent } else { row_bg };
+                let val_flags = if is_sel || is_editing {
+                    cell_flags::BOLD
+                } else {
+                    0
+                };
+
+                let val_w = value_text.chars().count().min((inner.cols / 2) as usize) as u16;
+                let label_budget = inner.cols.saturating_sub(pw + val_w + 3);
+                canvas.draw_text(
+                    inner.x + pw,
+                    ry,
+                    label_budget,
+                    field.label(),
+                    row_fg,
+                    row_bg,
+                    label_flags,
+                );
+
+                let vx = inner.x + inner.cols.saturating_sub(val_w + 1);
+                let drawn_val_w = canvas.draw_text(
+                    vx,
+                    ry,
+                    val_w,
+                    &value_text,
+                    val_fg,
+                    val_bg,
+                    val_flags,
+                );
+
+                if is_editing {
+                    *cursor_out = CursorState {
+                        x: (vx + drawn_val_w.saturating_sub(1)).min(inner.x + inner.cols - 1),
+                        y: ry,
+                        shape: CursorShape::Beam,
+                        visible: true,
+                    };
+                }
+
+                hitboxes.rows.push(ConfigRowHitbox {
+                    field_index: *field_idx,
+                    row: ry,
+                    x_start: inner.x,
+                    x_end: inner.x + inner.cols,
+                });
+            }
+        }
+    }
+
+    // Bottom divider + footer hints (or inline status/error).
+    let div_y = inner.y + inner.rows - 2;
+    for dx in 0..inner.cols {
+        canvas.set(
+            inner.x + dx,
+            div_y,
+            Cell {
+                ch: '─',
+                fg: theme.border_inactive,
+                bg: theme.overlay_bg,
+                underline_color: None,
+                flags: 0,
+            },
+        );
+    }
+
+    let foot_y = inner.y + inner.rows - 1;
+    if let Some((msg, is_err)) = &panel.status {
+        let fg = if *is_err {
+            theme.mode_locked
+        } else {
+            theme.mode_copy
+        };
+        canvas.draw_text(
+            inner.x + 1,
+            foot_y,
+            inner.cols.saturating_sub(2),
+            msg,
+            fg,
+            theme.overlay_bg,
+            cell_flags::BOLD,
+        );
+    } else {
+        let hint = if panel.editing_text.is_some() {
+            "Enter apply · Esc cancel edit"
+        } else if panel.current_field().is_text() {
+            "↑↓ move · Enter edit text · s save · u undo · Esc close"
+        } else {
+            "↑↓ move · ←→/Space change · s save · u undo · Esc close"
+        };
+        canvas.draw_text(
+            inner.x + 1,
+            foot_y,
+            inner.cols.saturating_sub(2),
+            hint,
+            theme.status_muted,
+            theme.overlay_bg,
+            0,
+        );
+    }
 }
 
 fn truncate_str(s: &str, max_chars: usize) -> String {

@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use paneo_config::{Config, PaneFrames};
+use paneo_config::{Config, ConfigFile, PaneFrames};
 use paneo_protocol::{
     Action, Cell, ClientId, DirtyRow, KeyCode, KeyEvent, MouseButton, MouseEvent,
     MouseEventKind, PaneId, PassthroughEvent, Rect, RenderFrame, SessionId, SessionSummary, Size,
@@ -18,10 +18,11 @@ use paneo_vt::{
 };
 
 use crate::compositor::{
-    ComposeContext, PaneRenderInput, TabBarItem, TabHitbox, compose_frame, workspace_rect,
+    ComposeContext, ConfigPanelHitboxes, PaneRenderInput, TabBarItem, TabHitbox, compose_frame,
+    workspace_rect,
 };
 use crate::layout::{DividerHit, LayoutNode, centered_float_rect};
-use crate::overlay::{ClientMode, CopyModeState, PaletteState, SwitcherState};
+use crate::overlay::{ClientMode, ConfigPanelState, CopyModeState, PaletteState, SwitcherState};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoreEffect {
@@ -50,6 +51,7 @@ pub enum CoreEffect {
         reason: String,
     },
     ReloadConfig,
+    SaveConfig(Box<ConfigFile>),
     ShutdownServer,
 }
 
@@ -147,6 +149,7 @@ pub struct ClientView {
     prev_size: Size,
     prev_cells: Vec<Cell>,
     tab_hitboxes: Vec<TabHitbox>,
+    config_hitboxes: ConfigPanelHitboxes,
     drag: Option<DragState>,
     selection: Option<MouseSelection>,
     last_click: Option<ClickTracker>,
@@ -443,6 +446,7 @@ impl PaneoState {
                 prev_size: Size::default(),
                 prev_cells: Vec::new(),
                 tab_hitboxes: Vec::new(),
+                config_hitboxes: ConfigPanelHitboxes::default(),
                 drag: None,
                 selection: None,
                 last_click: None,
@@ -540,6 +544,13 @@ impl PaneoState {
                 self.dirty = true;
                 Vec::new()
             }
+            ClientMode::ConfigPanel(panel) => {
+                if let Some(buf) = &mut panel.editing_text {
+                    buf.push_str(&text);
+                    self.dirty = true;
+                }
+                Vec::new()
+            }
             ClientMode::CopyMode(_) => Vec::new(),
             ClientMode::Normal | ClientMode::Leader | ClientMode::PassthroughLocked => {
                 client.mode = if matches!(client.mode, ClientMode::PassthroughLocked) {
@@ -604,6 +615,9 @@ impl PaneoState {
             ClientMode::SessionSwitcher(switcher) => {
                 self.handle_switcher_key(client_id, switcher, key)
             }
+            ClientMode::ConfigPanel(panel) => {
+                self.handle_config_panel_key(client_id, *panel, key)
+            }
             ClientMode::CopyMode(cm) => self.handle_copy_mode_key(client_id, cm, key),
             ClientMode::Normal => {
                 if self.config.keys.is_leader(&key) {
@@ -639,7 +653,12 @@ impl PaneoState {
             return Vec::new();
         };
 
-        // Ignore mouse while modal overlays are open (click outside closes).
+        // Handle mouse inside Config Panel (click row to select/toggle, scroll wheel, click outside to close & save).
+        if let ClientMode::ConfigPanel(panel) = mode {
+            return self.handle_config_panel_mouse(client_id, *panel, ev);
+        }
+
+        // Ignore mouse while other modal overlays are open (click outside closes).
         if matches!(
             mode,
             ClientMode::CommandPalette(_) | ClientMode::SessionSwitcher(_)
@@ -1281,6 +1300,29 @@ impl PaneoState {
                 }
                 self.dirty = true;
             }
+            Action::ToggleConfigPanel => {
+                let existing_dirty = self.clients.get(&client_id).and_then(|c| match &c.mode {
+                    ClientMode::ConfigPanel(p) => Some((p.dirty, p.draft.clone())),
+                    _ => None,
+                });
+                if let Some((dirty, draft)) = existing_dirty {
+                    if let Some(c) = self.clients.get_mut(&client_id) {
+                        c.mode = ClientMode::Normal;
+                        if dirty {
+                            c.toast = Some("Config saved".to_string());
+                        }
+                    }
+                    if dirty {
+                        effects.push(CoreEffect::SaveConfig(Box::new(draft)));
+                    }
+                } else {
+                    let panel = ConfigPanelState::new(self.config.file.clone());
+                    if let Some(c) = self.clients.get_mut(&client_id) {
+                        c.mode = ClientMode::ConfigPanel(Box::new(panel));
+                    }
+                }
+                self.dirty = true;
+            }
             Action::EnterCopyMode => {
                 if let Some(pid) = self.focused_pane_for_client(client_id)
                     && let Some(pane) = self.panes.get(&pid)
@@ -1593,6 +1635,7 @@ impl PaneoState {
 
         let client = self.clients.get_mut(&client_id)?;
         client.tab_hitboxes = composed.tab_hitboxes;
+        client.config_hitboxes = composed.config_hitboxes;
 
         let new_size = Size {
             cols: composed.cols,
@@ -1859,6 +1902,215 @@ impl PaneoState {
             }
             _ => Vec::new(),
         }
+    }
+
+    fn apply_config_draft(&mut self, draft: &ConfigFile) -> Result<Vec<CoreEffect>, String> {
+        let new_cfg = Config::from_file(draft.clone(), self.config.source_path.clone())
+            .map_err(|e| e.to_string())?;
+        Ok(self.update_config(new_cfg))
+    }
+
+    fn handle_config_panel_key(
+        &mut self,
+        client_id: ClientId,
+        mut panel: ConfigPanelState,
+        key: KeyEvent,
+    ) -> Vec<CoreEffect> {
+        let mut effects = Vec::new();
+
+        // Inline text input mode for Shell / LeaderKey / PassthroughLock.
+        if panel.editing_text.is_some() {
+            match key.code {
+                KeyCode::Esc => {
+                    panel.editing_text = None;
+                    panel.status = None;
+                }
+                KeyCode::Enter => match panel.commit_text_edit() {
+                    Ok(true) => match self.apply_config_draft(&panel.draft) {
+                        Ok(eff) => effects.extend(eff),
+                        Err(msg) => panel.status = Some((msg, true)),
+                    },
+                    Ok(false) => {}
+                    Err(msg) => {
+                        panel.status = Some((msg, true));
+                    }
+                },
+                KeyCode::Backspace => {
+                    if let Some(buf) = &mut panel.editing_text {
+                        buf.pop();
+                    }
+                }
+                KeyCode::Char(ch) if !key.modifiers.ctrl && !key.modifiers.alt => {
+                    let c_out = if key.modifiers.shift {
+                        ch.to_ascii_uppercase()
+                    } else {
+                        ch
+                    };
+                    if let Some(buf) = &mut panel.editing_text {
+                        buf.push(c_out);
+                    }
+                }
+                _ => {}
+            }
+            if let Some(c) = self.clients.get_mut(&client_id) {
+                c.mode = ClientMode::ConfigPanel(Box::new(panel));
+            }
+            self.dirty = true;
+            return effects;
+        }
+
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                let save = panel.dirty.then_some(panel.draft);
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.mode = ClientMode::Normal;
+                    if save.is_some() {
+                        c.toast = Some("Config saved".to_string());
+                    }
+                }
+                if let Some(file) = save {
+                    effects.push(CoreEffect::SaveConfig(Box::new(file)));
+                }
+                self.dirty = true;
+                return effects;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                panel.move_selection(-1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                panel.move_selection(1);
+            }
+            KeyCode::Left | KeyCode::Char('h') => {
+                if panel.step_field(-1) {
+                    match self.apply_config_draft(&panel.draft) {
+                        Ok(eff) => effects.extend(eff),
+                        Err(msg) => panel.status = Some((msg, true)),
+                    }
+                }
+            }
+            KeyCode::Right | KeyCode::Char('l') | KeyCode::Char(' ') => {
+                if panel.step_field(1) {
+                    match self.apply_config_draft(&panel.draft) {
+                        Ok(eff) => effects.extend(eff),
+                        Err(msg) => panel.status = Some((msg, true)),
+                    }
+                }
+            }
+            KeyCode::Enter => {
+                if panel.current_field().is_text() {
+                    panel.begin_text_edit();
+                } else if panel.step_field(1) {
+                    match self.apply_config_draft(&panel.draft) {
+                        Ok(eff) => effects.extend(eff),
+                        Err(msg) => panel.status = Some((msg, true)),
+                    }
+                }
+            }
+            KeyCode::Char('s') => {
+                match self.apply_config_draft(&panel.draft) {
+                    Ok(eff) => {
+                        effects.extend(eff);
+                        effects.push(CoreEffect::SaveConfig(Box::new(panel.draft.clone())));
+                        panel.original = panel.draft.clone();
+                        panel.dirty = false;
+                        panel.status = Some(("Saved to ~/.config/paneo/config.toml".into(), false));
+                    }
+                    Err(msg) => {
+                        panel.status = Some((msg, true));
+                    }
+                }
+            }
+            KeyCode::Char('u') | KeyCode::Char('r') => {
+                panel.draft = panel.original.clone();
+                panel.dirty = false;
+                if let Ok(eff) = self.apply_config_draft(&panel.draft) {
+                    effects.extend(eff);
+                }
+                panel.status = Some(("Reverted unsaved changes".into(), false));
+            }
+            _ => {}
+        }
+
+        if let Some(c) = self.clients.get_mut(&client_id) {
+            c.mode = ClientMode::ConfigPanel(Box::new(panel));
+        }
+        self.dirty = true;
+        effects
+    }
+
+    fn handle_config_panel_mouse(
+        &mut self,
+        client_id: ClientId,
+        mut panel: ConfigPanelState,
+        ev: MouseEvent,
+    ) -> Vec<CoreEffect> {
+        let hitboxes = self
+            .clients
+            .get(&client_id)
+            .map(|c| c.config_hitboxes.clone())
+            .unwrap_or_default();
+        let mut effects = Vec::new();
+
+        match ev.kind {
+            MouseEventKind::ScrollUp => {
+                panel.editing_text = None;
+                panel.move_selection(-1);
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.mode = ClientMode::ConfigPanel(Box::new(panel));
+                }
+                self.dirty = true;
+            }
+            MouseEventKind::ScrollDown => {
+                panel.editing_text = None;
+                panel.move_selection(1);
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.mode = ClientMode::ConfigPanel(Box::new(panel));
+                }
+                self.dirty = true;
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let Some(row_hit) = hitboxes
+                    .rows
+                    .iter()
+                    .find(|r| ev.row == r.row && ev.col >= r.x_start && ev.col < r.x_end)
+                {
+                    let was_selected = panel.selected == row_hit.field_index;
+                    panel.editing_text = None;
+                    panel.selected = row_hit.field_index;
+                    if panel.current_field().is_text() {
+                        if was_selected {
+                            panel.begin_text_edit();
+                        }
+                    } else if panel.step_field(1)
+                        && let Ok(eff) = self.apply_config_draft(&panel.draft)
+                    {
+                        effects.extend(eff);
+                    }
+                    if let Some(c) = self.clients.get_mut(&client_id) {
+                        c.mode = ClientMode::ConfigPanel(Box::new(panel));
+                    }
+                    self.dirty = true;
+                } else if hitboxes
+                    .panel_rect
+                    .is_some_and(|r| !r.contains(ev.col, ev.row))
+                {
+                    // Click outside panel closes and auto-saves any unsaved changes.
+                    let save = panel.dirty.then_some(panel.draft);
+                    if let Some(c) = self.clients.get_mut(&client_id) {
+                        c.mode = ClientMode::Normal;
+                        if save.is_some() {
+                            c.toast = Some("Config saved".to_string());
+                        }
+                    }
+                    if let Some(file) = save {
+                        effects.push(CoreEffect::SaveConfig(Box::new(file)));
+                    }
+                    self.dirty = true;
+                }
+            }
+            _ => {}
+        }
+        effects
     }
 
     fn handle_copy_mode_key(
@@ -2606,6 +2858,43 @@ mod tests {
                 event: PassthroughEvent::Osc52Clipboard { data_base64, .. },
                 ..
             } if data_base64 == &base64_encode(b"   first line")
+        )));
+    }
+
+    #[test]
+    fn config_panel_live_previews_reverts_and_saves() {
+        let mut state = PaneoState::new(Config::default());
+        let (cid, _, _, _) = state
+            .attach_client(Some("cfg".into()), true, Size { cols: 100, rows: 30 }, None)
+            .unwrap();
+
+        // Open via Ctrl+Space then ','.
+        state.handle_key(cid, parse_key("ctrl+space").unwrap());
+        state.handle_key(cid, parse_key(",").unwrap());
+        assert!(matches!(state.clients[&cid].mode, ClientMode::ConfigPanel(_)));
+
+        // Cycle theme preset (field 0): "adaptive" -> "catppuccin-mocha" live!
+        state.handle_key(cid, parse_key("right").unwrap());
+        assert_eq!(state.config.file.theme.preset, "catppuccin-mocha");
+
+        // Move down to PaneFrames (field 1) and switch to "boxes" -> triggers PTY resize!
+        state.handle_key(cid, parse_key("down").unwrap());
+        let eff = state.handle_key(cid, parse_key("right").unwrap());
+        assert_eq!(state.config.general.pane_frames, PaneFrames::Boxes);
+        assert!(eff.iter().any(|e| matches!(e, CoreEffect::ResizePty { .. })));
+
+        // Undo reverts both settings live.
+        state.handle_key(cid, parse_key("u").unwrap());
+        assert_eq!(state.config.file.theme.preset, "adaptive");
+        assert_eq!(state.config.general.pane_frames, PaneFrames::Dividers);
+
+        // Change again and press Esc -> closes panel and emits SaveConfig.
+        state.handle_key(cid, parse_key("right").unwrap());
+        let close_eff = state.handle_key(cid, parse_key("esc").unwrap());
+        assert!(matches!(state.clients[&cid].mode, ClientMode::Normal));
+        assert!(close_eff.iter().any(|e| matches!(
+            e,
+            CoreEffect::SaveConfig(f) if f.general.pane_frames == PaneFrames::Boxes
         )));
     }
 }

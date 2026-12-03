@@ -16,6 +16,8 @@ pub enum ConfigError {
     Io(#[from] std::io::Error),
     #[error("toml parse error: {0}")]
     Toml(#[from] toml::de::Error),
+    #[error("toml serialize error: {0}")]
+    TomlSer(#[from] toml::ser::Error),
     #[error("invalid keybinding '{key}': {reason}")]
     InvalidKey { key: String, reason: String },
     #[error("invalid action '{0}'")]
@@ -43,7 +45,7 @@ pub enum PaneFrames {
     None,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GeneralConfig {
     pub shell: String,
@@ -76,7 +78,7 @@ impl Default for GeneralConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct KeysConfig {
     pub preset: KeyPreset,
@@ -102,7 +104,7 @@ impl Default for KeysConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct ConfigFile {
     pub general: GeneralConfig,
@@ -115,12 +117,13 @@ pub struct Config {
     pub general: GeneralConfig,
     pub theme: ResolvedTheme,
     pub keys: KeyBindings,
+    pub file: ConfigFile,
     pub source_path: Option<PathBuf>,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self::from_file_struct(ConfigFile::default(), None).expect("default config is valid")
+        Self::from_file(ConfigFile::default(), None).expect("default config is valid")
     }
 }
 
@@ -141,15 +144,15 @@ impl Config {
     pub fn load_from_path(path: &Path) -> Result<Self, ConfigError> {
         let raw = std::fs::read_to_string(path)?;
         let parsed: ConfigFile = toml::from_str(&raw)?;
-        Self::from_file_struct(parsed, Some(path.to_path_buf()))
+        Self::from_file(parsed, Some(path.to_path_buf()))
     }
 
     pub fn from_toml_str(raw: &str) -> Result<Self, ConfigError> {
         let parsed: ConfigFile = toml::from_str(raw)?;
-        Self::from_file_struct(parsed, None)
+        Self::from_file(parsed, None)
     }
 
-    fn from_file_struct(
+    pub fn from_file(
         mut file: ConfigFile,
         source_path: Option<PathBuf>,
     ) -> Result<Self, ConfigError> {
@@ -161,11 +164,36 @@ impl Config {
         let keys = KeyBindings::from_config(&file.keys)?;
 
         Ok(Self {
-            general: file.general,
+            general: file.general.clone(),
             theme,
             keys,
+            file,
             source_path,
         })
+    }
+
+    pub fn save_file(file: &ConfigFile, target: Option<&Path>) -> Result<PathBuf, ConfigError> {
+        let path = match target {
+            Some(p) => p.to_path_buf(),
+            None => Self::default_path().ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "could not determine XDG config directory",
+                )
+            })?,
+        };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let body = format!(
+            "# paneo configuration (saved from config panel; edits reload live)\n\n{}",
+            toml::to_string_pretty(file)?
+        );
+        // Atomic write via sibling temp file so hot-reload watchers never see partial reads.
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, body)?;
+        std::fs::rename(&tmp, &path)?;
+        Ok(path)
     }
 
     pub fn resolve_shell(&self) -> String {
@@ -288,5 +316,25 @@ direct_chords = true
             cfg.keys.lookup_leader(&parse_key("x").unwrap()),
             Some(&Action::ClosePane)
         );
+    }
+
+    #[test]
+    fn save_and_reload_config_roundtrips() {
+        let tmp = std::env::temp_dir().join(format!(
+            "paneo-cfg-test-{}.toml",
+            std::process::id()
+        ));
+        let mut file = ConfigFile::default();
+        file.theme.preset = "tokyo-night".into();
+        file.general.pane_frames = PaneFrames::Boxes;
+        file.general.trim_copied_whitespace = false;
+
+        let saved = Config::save_file(&file, Some(&tmp)).unwrap();
+        let loaded = Config::load_from_path(&saved).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+
+        assert_eq!(loaded.file.theme.preset, "tokyo-night");
+        assert_eq!(loaded.general.pane_frames, PaneFrames::Boxes);
+        assert!(!loaded.general.trim_copied_whitespace);
     }
 }
