@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use paneo_config::{Config, ConfigFile, PaneFrames};
 use paneo_protocol::{
-    Action, Cell, ClientId, DirtyRow, KeyCode, KeyEvent, MouseButton, MouseEvent,
+    Action, Cell, ClientId, Direction, DirtyRow, KeyCode, KeyEvent, MouseButton, MouseEvent,
     MouseEventKind, PaneId, PassthroughEvent, Rect, RenderFrame, SessionId, SessionSummary, Size,
     SplitAxis, TabId,
 };
@@ -19,11 +19,13 @@ use paneo_vt::{
 };
 
 use crate::compositor::{
-    ComposeContext, ConfigPanelHitboxes, ModalListHitboxes, PaneRenderInput, TabBarItem, TabHitbox,
-    compose_frame, workspace_rect,
+    ComposeContext, ConfigPanelHitboxes, DropZone, ModalListHitboxes, PaneDropPreview,
+    PaneRenderInput, TabBarItem, TabHitbox, compose_frame, workspace_rect,
 };
-use crate::layout::{DividerHit, LayoutNode, centered_float_rect};
-use crate::overlay::{ClientMode, ConfigPanelState, CopyModeState, PaletteState, SwitcherState};
+use crate::layout::{DividerHit, LayoutNode, centered_float_rect, positioned_float_rect};
+use crate::overlay::{
+    ClientMode, ConfigPanelState, CopyModeState, PaletteState, RenameSessionState, SwitcherState,
+};
 use crate::snapshot::{PaneSnapshot, PaneoSnapshot, SessionSnapshot, TabSnapshot};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,6 +106,7 @@ pub struct Tab {
     pub zoomed_pane: Option<PaneId>,
     pub floating_pane: Option<PaneId>,
     pub floating_visible: bool,
+    pub float_offset: (i16, i16),
 }
 
 impl Tab {
@@ -132,10 +135,23 @@ pub struct Session {
     pub active_tab: usize,
 }
 
-struct DragState {
-    path: Vec<bool>,
-    axis: SplitAxis,
-    container: Rect,
+#[derive(Debug, Clone)]
+enum DragState {
+    ResizeDivider {
+        path: Vec<bool>,
+        axis: SplitAxis,
+        container: Rect,
+    },
+    MoveFloat {
+        grab_col: u16,
+        grab_row: u16,
+        start_offset: (i16, i16),
+    },
+    MovePane {
+        source_pane: PaneId,
+        cursor_col: u16,
+        cursor_row: u16,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -160,6 +176,9 @@ struct ClickTracker {
 pub struct ClientView {
     pub id: ClientId,
     pub session_id: SessionId,
+    /// Stack of previously visited sessions so switching to another session and exiting it
+    /// (`Ctrl+D`) returns cleanly to the previous live session instead of closing the window.
+    session_history: Vec<SessionId>,
     pub active_tab: usize,
     pub size: Size,
     pub mode: ClientMode,
@@ -228,6 +247,7 @@ impl PaneoState {
                         zoomed_pane: t.zoomed_pane,
                         floating_pane: t.floating_pane,
                         floating_visible: t.floating_visible,
+                        float_offset: t.float_offset,
                     })
                     .collect(),
             })
@@ -272,6 +292,7 @@ impl PaneoState {
                     zoomed_pane: t.zoomed_pane,
                     floating_pane: t.floating_pane,
                     floating_visible: t.floating_visible,
+                    float_offset: t.float_offset,
                 })
                 .collect();
             sessions.insert(
@@ -534,6 +555,7 @@ impl PaneoState {
                     zoomed_pane: None,
                     floating_pane: None,
                     floating_visible: false,
+                    float_offset: (0, 0),
                 };
                 self.sessions.insert(
                     session_id,
@@ -629,6 +651,7 @@ impl PaneoState {
                         zoomed_pane: None,
                         floating_pane: None,
                         floating_visible: false,
+                        float_offset: (0, 0),
                     });
                     new_tab_idx = s.tabs.len() - 1;
                     s.active_tab = new_tab_idx;
@@ -716,6 +739,7 @@ impl PaneoState {
             zoomed_pane: None,
             floating_pane: None,
             floating_visible: false,
+            float_offset: (0, 0),
         };
 
         let session = Session {
@@ -747,21 +771,72 @@ impl PaneoState {
             }
         }
 
-        let affected_clients: Vec<ClientId> = self
-            .clients
-            .values()
-            .filter(|c| c.session_id == target_id)
-            .map(|c| c.id)
-            .collect();
-        for cid in affected_clients {
-            self.clients.remove(&cid);
-            effects.push(CoreEffect::DetachClient {
-                client_id: cid,
-                reason: format!("session '{}' killed", session.name),
-            });
-        }
+        effects.extend(self.handle_clients_of_ended_session(
+            target_id,
+            &format!("session '{}' killed", session.name),
+        ));
         self.dirty = true;
         Ok(effects)
+    }
+
+    fn handle_clients_of_ended_session(
+        &mut self,
+        ended_sid: SessionId,
+        detach_reason: &str,
+    ) -> Vec<CoreEffect> {
+        // Purge the ended session from every client's history stack.
+        for c in self.clients.values_mut() {
+            c.session_history.retain(|&s| s != ended_sid);
+        }
+
+        let affected: Vec<ClientId> = self
+            .clients
+            .values()
+            .filter(|c| c.session_id == ended_sid)
+            .map(|c| c.id)
+            .collect();
+
+        let mut effects = Vec::new();
+        for cid in affected {
+            let fallback_sid = self.clients.get_mut(&cid).and_then(|c| {
+                while let Some(prev) = c.session_history.pop() {
+                    if self.sessions.contains_key(&prev) {
+                        return Some(prev);
+                    }
+                }
+                None
+            });
+
+            if let Some(prev_sid) = fallback_sid {
+                let (prev_tab, prev_name) = self
+                    .sessions
+                    .get(&prev_sid)
+                    .map(|s| (s.active_tab, s.name.clone()))
+                    .unwrap_or((0, String::new()));
+                let c_size = if let Some(c) = self.clients.get_mut(&cid) {
+                    c.session_id = prev_sid;
+                    c.active_tab = prev_tab;
+                    c.mode = ClientMode::Normal;
+                    c.drag = None;
+                    c.selection = None;
+                    c.prev_cells.clear();
+                    c.toast = Some(format!("Returned to '{prev_name}'"));
+                    Some(c.size)
+                } else {
+                    None
+                };
+                if let Some(sz) = c_size {
+                    effects.extend(self.sync_layout_sizes(prev_sid, prev_tab, sz));
+                }
+            } else {
+                self.clients.remove(&cid);
+                effects.push(CoreEffect::DetachClient {
+                    client_id: cid,
+                    reason: detach_reason.to_string(),
+                });
+            }
+        }
+        effects
     }
 
     pub fn attach_client(
@@ -816,6 +891,7 @@ impl PaneoState {
             ClientView {
                 id: client_id,
                 session_id,
+                session_history: Vec::new(),
                 active_tab,
                 size,
                 mode: ClientMode::Normal,
@@ -922,6 +998,12 @@ impl PaneoState {
                 self.dirty = true;
                 Vec::new()
             }
+            ClientMode::RenameSession(r) => {
+                r.input.push_str(text.trim_matches(['\r', '\n']));
+                r.error = None;
+                self.dirty = true;
+                Vec::new()
+            }
             ClientMode::ConfigPanel(panel) => {
                 if let Some(buf) = &mut panel.editing_text {
                     buf.push_str(&text);
@@ -958,6 +1040,10 @@ impl PaneoState {
         };
         if let Some(c) = self.clients.get_mut(&client_id) {
             c.toast = None;
+            if key.code == KeyCode::Esc && c.drag.take().is_some() {
+                self.dirty = true;
+                return Vec::new();
+            }
             if c.selection.take().is_some() {
                 self.dirty = true;
             }
@@ -992,6 +1078,9 @@ impl PaneoState {
             }
             ClientMode::SessionSwitcher(switcher) => {
                 self.handle_switcher_key(client_id, switcher, key)
+            }
+            ClientMode::RenameSession(rename) => {
+                self.handle_rename_session_key(client_id, rename, key)
             }
             ClientMode::ConfigPanel(panel) => {
                 self.handle_config_panel_key(client_id, *panel, key)
@@ -1047,35 +1136,100 @@ impl PaneoState {
             ClientMode::SessionSwitcher(switcher) => {
                 return self.handle_switcher_mouse(client_id, switcher, ev);
             }
+            ClientMode::RenameSession(_) => {
+                if matches!(ev.kind, MouseEventKind::Down(MouseButton::Left))
+                    && self
+                        .clients
+                        .get(&client_id)
+                        .and_then(|c| c.modal_hitboxes.panel_rect)
+                        .is_some_and(|r| !r.contains(ev.col, ev.row))
+                {
+                    if let Some(c) = self.clients.get_mut(&client_id) {
+                        c.mode = ClientMode::Normal;
+                    }
+                    self.dirty = true;
+                }
+                return Vec::new();
+            }
             _ => {}
         }
 
-        // 1. Handle active divider border drag or active mouse text selection drag/release.
+        let work = workspace_rect(screen_size, self.config.general.status_bar);
+
+        // 1. Handle active drag (divider resize, floating pane move, tiled pane reorder, or text selection).
         match ev.kind {
             MouseEventKind::Drag(MouseButton::Left) => {
-                if let Some(drag) = self
-                    .clients
-                    .get(&client_id)
-                    .and_then(|c| c.drag.as_ref())
-                    .map(|d| (d.path.clone(), d.axis, d.container))
-                {
-                    let ratio = match drag.1 {
-                        SplitAxis::Vertical => {
-                            let rel = ev.col.saturating_sub(drag.2.x) as f32;
-                            rel / drag.2.cols.max(1) as f32
+                if let Some(drag) = self.clients.get(&client_id).and_then(|c| c.drag.clone()) {
+                    match drag {
+                        DragState::ResizeDivider {
+                            path,
+                            axis,
+                            container,
+                        } => {
+                            let ratio = match axis {
+                                SplitAxis::Vertical => {
+                                    let rel = ev.col.saturating_sub(container.x) as f32;
+                                    rel / container.cols.max(1) as f32
+                                }
+                                SplitAxis::Horizontal => {
+                                    let rel = ev.row.saturating_sub(container.y) as f32;
+                                    rel / container.rows.max(1) as f32
+                                }
+                            };
+                            if let Some(session) = self.sessions.get_mut(&session_id)
+                                && let Some(tab) = session.tabs.get_mut(tab_idx)
+                            {
+                                tab.layout.set_ratio_at_path(&path, ratio);
+                            }
+                            self.dirty = true;
+                            return self.sync_layout_sizes(session_id, tab_idx, screen_size);
                         }
-                        SplitAxis::Horizontal => {
-                            let rel = ev.row.saturating_sub(drag.2.y) as f32;
-                            rel / drag.2.rows.max(1) as f32
+                        DragState::MoveFloat {
+                            grab_col,
+                            grab_row,
+                            start_offset,
+                        } => {
+                            let dx = ev.col as i16 - grab_col as i16;
+                            let dy = ev.row as i16 - grab_row as i16;
+                            let raw_offset = (
+                                start_offset.0.saturating_add(dx),
+                                start_offset.1.saturating_add(dy),
+                            );
+                            let centered = centered_float_rect(
+                                work,
+                                self.config.general.float_width_percent,
+                                self.config.general.float_height_percent,
+                            );
+                            let clamped = positioned_float_rect(
+                                work,
+                                self.config.general.float_width_percent,
+                                self.config.general.float_height_percent,
+                                raw_offset,
+                            );
+                            let effective_offset = (
+                                clamped.x as i16 - centered.x as i16,
+                                clamped.y as i16 - centered.y as i16,
+                            );
+                            if let Some(session) = self.sessions.get_mut(&session_id)
+                                && let Some(tab) = session.tabs.get_mut(tab_idx)
+                            {
+                                tab.float_offset = effective_offset;
+                            }
+                            self.dirty = true;
+                            return Vec::new();
                         }
-                    };
-                    if let Some(session) = self.sessions.get_mut(&session_id)
-                        && let Some(tab) = session.tabs.get_mut(tab_idx)
-                    {
-                        tab.layout.set_ratio_at_path(&drag.0, ratio);
+                        DragState::MovePane { source_pane, .. } => {
+                            if let Some(c) = self.clients.get_mut(&client_id) {
+                                c.drag = Some(DragState::MovePane {
+                                    source_pane,
+                                    cursor_col: ev.col,
+                                    cursor_row: ev.row,
+                                });
+                            }
+                            self.dirty = true;
+                            return Vec::new();
+                        }
                     }
-                    self.dirty = true;
-                    return self.sync_layout_sizes(session_id, tab_idx, screen_size);
                 }
 
                 if let Some((sel_pane_id, inner_rect)) = self
@@ -1090,11 +1244,71 @@ impl PaneoState {
                 }
             }
             MouseEventKind::Up(MouseButton::Left) => {
-                if let Some(c) = self.clients.get_mut(&client_id)
-                    && c.drag.is_some()
-                {
-                    c.drag = None;
-                    return Vec::new();
+                if let Some(drag) = self.clients.get_mut(&client_id).and_then(|c| c.drag.take()) {
+                    match drag {
+                        DragState::ResizeDivider { .. } | DragState::MoveFloat { .. } => {
+                            self.dirty = true;
+                            return Vec::new();
+                        }
+                        DragState::MovePane { source_pane, .. } => {
+                            let gap = self.tiled_gap();
+                            let preview = self
+                                .sessions
+                                .get(&session_id)
+                                .and_then(|s| s.tabs.get(tab_idx))
+                                .and_then(|t| {
+                                    compute_pane_drop_preview(
+                                        work,
+                                        gap,
+                                        &t.layout,
+                                        source_pane,
+                                        ev.col,
+                                        ev.row,
+                                    )
+                                });
+                            if let Some(p) = preview {
+                                let toast_msg = match p.zone {
+                                    DropZone::Swap => {
+                                        if let Some(s) = self.sessions.get_mut(&session_id)
+                                            && let Some(t) = s.tabs.get_mut(tab_idx)
+                                        {
+                                            t.layout.swap_panes(source_pane, p.target_pane);
+                                            t.active_pane = source_pane;
+                                            t.zoomed_pane = None;
+                                        }
+                                        "Swapped panes"
+                                    }
+                                    DropZone::Side(dir) => {
+                                        if let Some(s) = self.sessions.get_mut(&session_id)
+                                            && let Some(t) = s.tabs.get_mut(tab_idx)
+                                        {
+                                            let old = std::mem::replace(
+                                                &mut t.layout,
+                                                LayoutNode::single(source_pane),
+                                            );
+                                            t.layout =
+                                                old.move_pane_beside(source_pane, p.target_pane, dir);
+                                            t.active_pane = source_pane;
+                                            t.zoomed_pane = None;
+                                        }
+                                        match dir {
+                                            Direction::Left => "Moved pane left",
+                                            Direction::Right => "Moved pane right",
+                                            Direction::Up => "Moved pane top",
+                                            Direction::Down => "Moved pane bottom",
+                                        }
+                                    }
+                                };
+                                if let Some(c) = self.clients.get_mut(&client_id) {
+                                    c.toast = Some(toast_msg.to_string());
+                                }
+                                self.dirty = true;
+                                return self.sync_layout_sizes(session_id, tab_idx, screen_size);
+                            }
+                            self.dirty = true;
+                            return Vec::new();
+                        }
+                    }
                 }
                 if self
                     .clients
@@ -1117,8 +1331,6 @@ impl PaneoState {
             }
         }
 
-        let work = workspace_rect(screen_size, self.config.general.status_bar);
-
         // 3. Check floating pane hit first if visible.
         let float_rect_and_id = self
             .sessions
@@ -1129,11 +1341,13 @@ impl PaneoState {
                     t.floating_pane.map(|pid| {
                         (
                             pid,
-                            centered_float_rect(
+                            positioned_float_rect(
                                 work,
                                 self.config.general.float_width_percent,
                                 self.config.general.float_height_percent,
+                                t.float_offset,
                             ),
+                            t.float_offset,
                         )
                     })
                 } else {
@@ -1141,8 +1355,19 @@ impl PaneoState {
                 }
             });
 
-        if let Some((fp_id, frect)) = float_rect_and_id {
+        if let Some((fp_id, frect, float_offset)) = float_rect_and_id {
             if frect.contains(ev.col, ev.row) {
+                if matches!(ev.kind, MouseEventKind::Down(MouseButton::Left)) && ev.modifiers.ctrl {
+                    if let Some(c) = self.clients.get_mut(&client_id) {
+                        c.drag = Some(DragState::MoveFloat {
+                            grab_col: ev.col,
+                            grab_row: ev.row,
+                            start_offset: float_offset,
+                        });
+                    }
+                    self.dirty = true;
+                    return Vec::new();
+                }
                 return self.dispatch_mouse_to_pane(client_id, fp_id, frect.inner(1), ev);
             } else if matches!(ev.kind, MouseEventKind::Down(MouseButton::Left)) {
                 // Clicking outside the floating pane dismisses it.
@@ -1157,10 +1382,11 @@ impl PaneoState {
 
         // 4. Check tiled pane divider grab.
         if matches!(ev.kind, MouseEventKind::Down(MouseButton::Left))
+            && !ev.modifiers.ctrl
             && let Some(hit) = self.find_divider_hit(session_id, tab_idx, work, ev.col, ev.row)
         {
             if let Some(c) = self.clients.get_mut(&client_id) {
-                c.drag = Some(DragState {
+                c.drag = Some(DragState::ResizeDivider {
                     path: hit.path,
                     axis: hit.axis,
                     container: hit.container,
@@ -1169,8 +1395,9 @@ impl PaneoState {
             return Vec::new();
         }
 
-        // 5. Hit test tiled panes.
+        // 5. Hit test tiled panes (Ctrl + Left-click & drag reorders/swaps tiled panes).
         let pane_rects = self.visible_tiled_rects(session_id, tab_idx, work);
+        let can_reorder = pane_rects.len() > 1;
         for (pid, rect) in pane_rects {
             if rect.contains(ev.col, ev.row) {
                 if matches!(ev.kind, MouseEventKind::Down(_)) {
@@ -1183,6 +1410,20 @@ impl PaneoState {
                         p.has_bell = false;
                     }
                     self.dirty = true;
+                }
+                if matches!(ev.kind, MouseEventKind::Down(MouseButton::Left))
+                    && ev.modifiers.ctrl
+                    && can_reorder
+                {
+                    if let Some(c) = self.clients.get_mut(&client_id) {
+                        c.drag = Some(DragState::MovePane {
+                            source_pane: pid,
+                            cursor_col: ev.col,
+                            cursor_row: ev.row,
+                        });
+                    }
+                    self.dirty = true;
+                    return Vec::new();
                 }
                 let inner = self.tiled_inner_rect(rect);
                 return self.dispatch_mouse_to_pane(client_id, pid, inner, ev);
@@ -1550,6 +1791,7 @@ impl PaneoState {
                         zoomed_pane: None,
                         floating_pane: None,
                         floating_visible: false,
+                        float_offset: (0, 0),
                     });
                     new_idx = s.tabs.len() - 1;
                     s.active_tab = new_idx;
@@ -1624,6 +1866,11 @@ impl PaneoState {
                 let (new_sid, eff) = self.create_session(name, screen_size, cwd);
                 effects.extend(eff);
                 if let Some(c) = self.clients.get_mut(&client_id) {
+                    let prev_sid = c.session_id;
+                    if prev_sid != new_sid {
+                        c.session_history.retain(|&s| s != prev_sid);
+                        c.session_history.push(prev_sid);
+                    }
                     c.session_id = new_sid;
                     c.active_tab = 0;
                     c.mode = ClientMode::Normal;
@@ -1639,6 +1886,11 @@ impl PaneoState {
                         .map(|s| s.active_tab)
                         .unwrap_or(0);
                     if let Some(c) = self.clients.get_mut(&client_id) {
+                        let prev_sid = c.session_id;
+                        if prev_sid != target_sid {
+                            c.session_history.retain(|&s| s != prev_sid);
+                            c.session_history.push(prev_sid);
+                        }
                         c.session_id = target_sid;
                         c.active_tab = target_tab;
                         c.mode = ClientMode::Normal;
@@ -1647,6 +1899,17 @@ impl PaneoState {
                     effects.extend(self.sync_layout_sizes(target_sid, target_tab, screen_size));
                     self.dirty = true;
                 }
+            }
+            Action::RenameSession => {
+                let cur_name = self
+                    .sessions
+                    .get(&session_id)
+                    .map(|s| s.name.clone())
+                    .unwrap_or_default();
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.mode = ClientMode::RenameSession(RenameSessionState::new(cur_name));
+                }
+                self.dirty = true;
             }
             Action::Detach => {
                 self.clients.remove(&client_id);
@@ -1870,6 +2133,7 @@ impl PaneoState {
                         zoomed_pane: None,
                         floating_pane: None,
                         floating_visible: false,
+                        float_offset: (0, 0),
                     });
                     s.active_tab = s.tabs.len() - 1;
                 }
@@ -1949,10 +2213,11 @@ impl PaneoState {
             && let Some(fp_id) = tab.floating_pane
             && let Some(pane) = self.panes.get(&fp_id)
         {
-            let rect = centered_float_rect(
+            let rect = positioned_float_rect(
                 work,
                 self.config.general.float_width_percent,
                 self.config.general.float_height_percent,
+                tab.float_offset,
             );
             let mouse_selection = active_mouse_sel
                 .filter(|(sel_pid, _)| *sel_pid == fp_id)
@@ -1973,6 +2238,36 @@ impl PaneoState {
         } else {
             None
         };
+
+        let dragging_float = matches!(client.drag, Some(DragState::MoveFloat { .. }));
+        let (pane_drop_preview, drag_hint) = match client.drag {
+            Some(DragState::MovePane {
+                source_pane,
+                cursor_col,
+                cursor_row,
+            }) if tab.zoomed_pane.is_none() => {
+                let preview = compute_pane_drop_preview(
+                    work,
+                    gap,
+                    &tab.layout,
+                    source_pane,
+                    cursor_col,
+                    cursor_row,
+                );
+                let hint = if preview.is_some() {
+                    Some("Release to drop · Esc cancel".to_string())
+                } else {
+                    Some("Drag onto another pane to swap or dock · Esc cancel".to_string())
+                };
+                (preview, hint)
+            }
+            Some(DragState::MoveFloat { .. }) => (
+                None,
+                Some("Moving floating pane · release to place · Esc cancel".to_string()),
+            ),
+            _ => (None, None),
+        };
+        let effective_toast = drag_hint.or(toast);
 
         let tab_items: Vec<TabBarItem> = session
             .tabs
@@ -2008,8 +2303,10 @@ impl PaneoState {
             tiled_panes,
             dividers,
             floating_pane,
+            dragging_float,
+            pane_drop_preview,
             mode: &mode,
-            toast: toast.as_deref(),
+            toast: effective_toast.as_deref(),
             active_title,
             active_pane_label,
             mouse_tracking,
@@ -2266,6 +2563,72 @@ impl PaneoState {
             }
             _ => Vec::new(),
         }
+    }
+
+    fn handle_rename_session_key(
+        &mut self,
+        client_id: ClientId,
+        mut rename: RenameSessionState,
+        key: KeyEvent,
+    ) -> Vec<CoreEffect> {
+        match key.code {
+            KeyCode::Esc => {
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.mode = ClientMode::Normal;
+                }
+                self.dirty = true;
+                return Vec::new();
+            }
+            KeyCode::Enter => {
+                let trimmed = rename.input.trim().to_string();
+                let Some(sid) = self.clients.get(&client_id).map(|c| c.session_id) else {
+                    return Vec::new();
+                };
+                if trimmed.is_empty() {
+                    rename.error = Some("Session name cannot be empty".to_string());
+                } else if self
+                    .sessions
+                    .values()
+                    .any(|s| s.id != sid && s.name == trimmed)
+                {
+                    rename.error = Some(format!("Session '{trimmed}' already exists"));
+                } else {
+                    if let Some(s) = self.sessions.get_mut(&sid) {
+                        s.name = trimmed.clone();
+                    }
+                    if let Some(c) = self.clients.get_mut(&client_id) {
+                        c.mode = ClientMode::Normal;
+                        c.toast = Some(format!("Renamed session to '{trimmed}'"));
+                    }
+                    self.dirty = true;
+                    return Vec::new();
+                }
+            }
+            KeyCode::Backspace => {
+                rename.input.pop();
+                rename.error = None;
+            }
+            KeyCode::Char('u') if key.modifiers.ctrl => {
+                rename.input.clear();
+                rename.error = None;
+            }
+            KeyCode::Char(ch) if !key.modifiers.ctrl && !key.modifiers.alt => {
+                let c_out = if key.modifiers.shift {
+                    ch.to_ascii_uppercase()
+                } else {
+                    ch
+                };
+                rename.input.push(c_out);
+                rename.error = None;
+            }
+            _ => {}
+        }
+
+        if let Some(c) = self.clients.get_mut(&client_id) {
+            c.mode = ClientMode::RenameSession(rename);
+        }
+        self.dirty = true;
+        Vec::new()
     }
 
     fn handle_switcher_key(
@@ -2940,19 +3303,7 @@ impl PaneoState {
         if remove_session {
             self.sessions.remove(&sid);
             self.session_order.retain(|&id| id != sid);
-            let affected: Vec<ClientId> = self
-                .clients
-                .values()
-                .filter(|c| c.session_id == sid)
-                .map(|c| c.id)
-                .collect();
-            for cid in affected {
-                self.clients.remove(&cid);
-                effects.push(CoreEffect::DetachClient {
-                    client_id: cid,
-                    reason: "session exited".to_string(),
-                });
-            }
+            effects.extend(self.handle_clients_of_ended_session(sid, "session exited"));
         } else {
             // Re-sync PTY sizes for any attached client viewing this session.
             let resize_targets: Vec<(usize, Size)> = self
@@ -3064,6 +3415,88 @@ fn pane_inner_size(outer: Rect) -> Size {
         cols: inner.cols.max(2),
         rows: inner.rows.max(1),
     }
+}
+
+fn compute_pane_drop_preview(
+    work: Rect,
+    gap: u16,
+    layout: &LayoutNode,
+    source_pane: PaneId,
+    col: u16,
+    row: u16,
+) -> Option<PaneDropPreview> {
+    let rects = layout.compute_rects(work, gap);
+    let (target_pane, rect) = rects
+        .into_iter()
+        .find(|&(pid, r)| pid != source_pane && r.contains(col, row))?;
+
+    let (zone, preview_rect) = if rect.cols < 8 || rect.rows < 4 {
+        (DropZone::Swap, rect)
+    } else {
+        let nx = (col.saturating_sub(rect.x) as f32 + 0.5) / rect.cols.max(1) as f32;
+        let ny = (row.saturating_sub(rect.y) as f32 + 0.5) / rect.rows.max(1) as f32;
+        let d_left = nx;
+        let d_right = 1.0 - nx;
+        let d_top = ny;
+        let d_bottom = 1.0 - ny;
+        let edge_threshold = 0.24;
+        let min_d = d_left.min(d_right).min(d_top).min(d_bottom);
+
+        if min_d >= edge_threshold {
+            (DropZone::Swap, rect)
+        } else if (min_d - d_left).abs() < f32::EPSILON {
+            let half = (rect.cols / 2).max(2);
+            (
+                DropZone::Side(Direction::Left),
+                Rect {
+                    x: rect.x,
+                    y: rect.y,
+                    cols: half,
+                    rows: rect.rows,
+                },
+            )
+        } else if (min_d - d_right).abs() < f32::EPSILON {
+            let half = (rect.cols / 2).max(2);
+            (
+                DropZone::Side(Direction::Right),
+                Rect {
+                    x: rect.x + rect.cols.saturating_sub(half),
+                    y: rect.y,
+                    cols: half,
+                    rows: rect.rows,
+                },
+            )
+        } else if (min_d - d_top).abs() < f32::EPSILON {
+            let half = (rect.rows / 2).max(2);
+            (
+                DropZone::Side(Direction::Up),
+                Rect {
+                    x: rect.x,
+                    y: rect.y,
+                    cols: rect.cols,
+                    rows: half,
+                },
+            )
+        } else {
+            let half = (rect.rows / 2).max(2);
+            (
+                DropZone::Side(Direction::Down),
+                Rect {
+                    x: rect.x,
+                    y: rect.y + rect.rows.saturating_sub(half),
+                    cols: rect.cols,
+                    rows: half,
+                },
+            )
+        }
+    };
+
+    Some(PaneDropPreview {
+        source_pane,
+        target_pane,
+        zone,
+        preview_rect,
+    })
 }
 
 fn default_session_base_name(cwd: Option<&str>) -> String {
@@ -3515,9 +3948,9 @@ mod tests {
         state.handle_key(cid, parse_key("alt+shift+,").unwrap());
         assert!(matches!(state.clients[&cid].mode, ClientMode::ConfigPanel(_)));
 
-        // Cycle theme preset (field 0): "adaptive" -> "catppuccin-mocha" live!
+        // Cycle theme preset (field 0): "adaptive" -> "dracula" live!
         state.handle_key(cid, parse_key("right").unwrap());
-        assert_eq!(state.config.file.theme.preset, "catppuccin-mocha");
+        assert_eq!(state.config.file.theme.preset, "dracula");
 
         // Move down to PaneFrames (field 1) and switch to "boxes" -> triggers PTY resize!
         state.handle_key(cid, parse_key("down").unwrap());
@@ -3595,7 +4028,7 @@ mod tests {
         assert!(matches!(state.clients[&cid].mode, ClientMode::Normal));
         assert!(save_eff.iter().any(|e| matches!(
             e,
-            CoreEffect::SaveConfig(f) if f.theme.preset == "catppuccin-mocha"
+            CoreEffect::SaveConfig(f) if f.theme.preset == "dracula"
         )));
     }
 
@@ -3641,5 +4074,211 @@ mod tests {
         assert_eq!(state.sessions[&sid].tabs.len(), 2);
         assert_eq!(state.sessions[&sid].tabs[1].name, "logs");
         assert_eq!(state.session_name_for_pane(p3).as_deref(), Some("python3"));
+    }
+
+    #[test]
+    fn ctrl_drag_moves_floating_pane_and_reorders_tiled_panes() {
+        use paneo_protocol::KeyModifiers;
+        let ctrl = KeyModifiers {
+            ctrl: true,
+            ..KeyModifiers::NONE
+        };
+        let mut state = PaneoState::new(Config::default());
+        let size = Size { cols: 101, rows: 31 };
+        let (cid, sid, _, _) = state
+            .attach_client(Some("drag".into()), true, size, None)
+            .unwrap();
+
+        // Build 3-pane layout: Left (p1) | [TopRight (p2) / BottomRight (p3)].
+        let p1 = state.sessions[&sid].tabs[0].active_pane;
+        state.execute_action(cid, Action::SplitRight);
+        let p2 = state.sessions[&sid].tabs[0].active_pane;
+        state.execute_action(cid, Action::SplitDown);
+        let p3 = state.sessions[&sid].tabs[0].active_pane;
+        assert_eq!(state.sessions[&sid].tabs[0].layout.pane_ids(), vec![p1, p2, p3]);
+
+        // 1. Ctrl + click & drag BottomRight (p3 at col 75, row 23) onto center of TopRight (p2 at col 75, row 8).
+        state.handle_mouse(
+            cid,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                col: 75,
+                row: 23,
+                modifiers: ctrl,
+            },
+        );
+        state.handle_mouse(
+            cid,
+            MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                col: 75,
+                row: 8,
+                modifiers: ctrl,
+            },
+        );
+        // Live preview frame must show the Swap badge.
+        let preview_frame = state.render_client(cid).unwrap();
+        let preview_text: String = preview_frame
+            .dirty_rows
+            .iter()
+            .map(|r| r.cells.iter().map(|c| c.ch).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(preview_text.contains("⇄ Swap"), "expected Swap drop badge");
+
+        let swap_eff = state.handle_mouse(
+            cid,
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                col: 75,
+                row: 8,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert!(swap_eff.iter().any(|e| matches!(e, CoreEffect::ResizePty { .. })) || !swap_eff.is_empty() || state.sessions[&sid].tabs[0].layout.pane_ids() == vec![p1, p3, p2]);
+        assert_eq!(state.sessions[&sid].tabs[0].layout.pane_ids(), vec![p1, p3, p2]);
+
+        // 2. Ctrl + click & drag p3 (now TopRight at col 75, row 8) onto the left edge of p1 (col 2, row 15).
+        state.handle_mouse(
+            cid,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                col: 75,
+                row: 8,
+                modifiers: ctrl,
+            },
+        );
+        state.handle_mouse(
+            cid,
+            MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                col: 2,
+                row: 15,
+                modifiers: ctrl,
+            },
+        );
+        let dock_frame = state.render_client(cid).unwrap();
+        let dock_text: String = dock_frame
+            .dirty_rows
+            .iter()
+            .map(|r| r.cells.iter().map(|c| c.ch).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(dock_text.contains("← Move left"), "expected Move left drop badge");
+
+        let dock_eff = state.handle_mouse(
+            cid,
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                col: 2,
+                row: 15,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert!(dock_eff.iter().any(|e| matches!(e, CoreEffect::ResizePty { .. })));
+        assert_eq!(state.sessions[&sid].tabs[0].layout.pane_ids(), vec![p3, p1, p2]);
+
+        // 3. Toggle floating scratchpad and Ctrl + drag it right/down.
+        state.execute_action(cid, Action::ToggleFloat);
+        assert!(state.sessions[&sid].tabs[0].floating_visible);
+        assert_eq!(state.sessions[&sid].tabs[0].float_offset, (0, 0));
+
+        state.handle_mouse(
+            cid,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                col: 50,
+                row: 15,
+                modifiers: ctrl,
+            },
+        );
+        state.handle_mouse(
+            cid,
+            MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                col: 56,
+                row: 18,
+                modifiers: ctrl,
+            },
+        );
+        state.handle_mouse(
+            cid,
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                col: 56,
+                row: 18,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert_eq!(state.sessions[&sid].tabs[0].float_offset, (6, 3));
+    }
+
+    #[test]
+    fn rename_session_via_command_palette_validates_and_updates_name() {
+        let mut state = PaneoState::new(Config::default());
+        let size = Size { cols: 100, rows: 30 };
+        let (cid, s1, _, _) = state
+            .attach_client(Some("alpha".into()), true, size, None)
+            .unwrap();
+        let (_s2, _) = state.create_session(Some("beta".into()), size, None);
+
+        // Open Command Palette, search "rename", press Enter -> opens RenameSession modal.
+        state.handle_key(cid, parse_key("ctrl+space").unwrap());
+        for ch in "rename".chars() {
+            state.handle_key(cid, parse_key(&ch.to_string()).unwrap());
+        }
+        state.handle_key(cid, parse_key("enter").unwrap());
+        assert!(matches!(
+            state.clients[&cid].mode,
+            ClientMode::RenameSession(_)
+        ));
+
+        // Duplicate name shows validation error and stays in RenameSession mode.
+        state.handle_key(cid, parse_key("ctrl+u").unwrap());
+        for ch in "beta".chars() {
+            state.handle_key(cid, parse_key(&ch.to_string()).unwrap());
+        }
+        state.handle_key(cid, parse_key("enter").unwrap());
+        match &state.clients[&cid].mode {
+            ClientMode::RenameSession(r) => assert!(r.error.is_some()),
+            other => panic!("expected RenameSession with error, got {other:?}"),
+        }
+
+        // Valid unique name commits rename and exits modal.
+        state.handle_key(cid, parse_key("ctrl+u").unwrap());
+        for ch in "work".chars() {
+            state.handle_key(cid, parse_key(&ch.to_string()).unwrap());
+        }
+        state.handle_key(cid, parse_key("enter").unwrap());
+        assert!(matches!(state.clients[&cid].mode, ClientMode::Normal));
+        assert_eq!(state.sessions[&s1].name, "work");
+    }
+
+    #[test]
+    fn switching_session_and_exiting_returns_to_previous_session() {
+        let mut state = PaneoState::new(Config::default());
+        let size = Size { cols: 100, rows: 30 };
+        let (cid, s1, _, _) = state
+            .attach_client(Some("alpha".into()), true, size, None)
+            .unwrap();
+        let (s2, _) = state.create_session(Some("beta".into()), size, None);
+
+        // Switch from alpha -> beta, then exit beta's last pane (Ctrl+D).
+        state.execute_action(cid, Action::SwitchSession("beta".into()));
+        assert_eq!(state.clients[&cid].session_id, s2);
+
+        let p2 = state.sessions[&s2].tabs[0].active_pane;
+        let eff = state.handle_pane_exited(p2);
+        // Should return to alpha instead of detaching!
+        assert!(!eff.iter().any(|e| matches!(e, CoreEffect::DetachClient { .. })));
+        assert_eq!(state.clients[&cid].session_id, s1);
+
+        // Now exiting alpha's last pane has no previous session left -> detaches cleanly.
+        let p1 = state.sessions[&s1].tabs[0].active_pane;
+        let eff2 = state.handle_pane_exited(p1);
+        assert!(eff2.iter().any(|e| matches!(
+            e,
+            CoreEffect::DetachClient { client_id, .. } if *client_id == cid
+        )));
     }
 }

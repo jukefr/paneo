@@ -79,6 +79,9 @@ enum Commands {
         /// Transfer without attaching afterwards.
         #[arg(short = 'd', long)]
         detached: bool,
+        /// Include background helper processes and processes already inside paneo when listing.
+        #[arg(short = 'a', long)]
+        all: bool,
         /// Automatically elevate ptrace attach via sudo if kernel.yama.ptrace_scope blocks it.
         #[arg(long)]
         sudo: bool,
@@ -267,9 +270,21 @@ async fn main() -> Result<()> {
             tab,
             down,
             detached,
+            all,
             sudo,
         }) => {
-            run_grab(&socket, pid, session, new_session, tab, down, detached, sudo).await?;
+            run_grab(
+                &socket,
+                pid,
+                session,
+                new_session,
+                tab,
+                down,
+                detached,
+                all,
+                sudo,
+            )
+            .await?;
         }
         Some(Commands::InternalRepty { pid, slave_path }) => {
             let report = repty::repty_process(pid, &slave_path)?;
@@ -328,10 +343,8 @@ async fn main() -> Result<()> {
                 }
             }
             "pids" => {
-                for proc_info in repty::list_grabbable_processes() {
-                    if !proc_info.in_paneo {
-                        println!("{}", proc_info.pid);
-                    }
+                for proc_info in repty::list_grabbable_processes(false) {
+                    println!("{}", proc_info.pid);
                 }
             }
             _ => {}
@@ -409,38 +422,60 @@ async fn run_grab(
     tab: bool,
     down: bool,
     detached: bool,
+    show_all: bool,
     force_sudo: bool,
 ) -> Result<()> {
     let Some(target_pid) = pid else {
-        let procs = repty::list_grabbable_processes();
+        let procs = repty::list_grabbable_processes(show_all);
+        let mut out = std::io::stdout().lock();
         if procs.is_empty() {
-            println!("no running terminal processes found to grab");
+            let _ = writeln!(
+                out,
+                "no foreground terminal apps found outside paneo (pass --all to see everything)"
+            );
             return Ok(());
         }
-        println!(
-            "{:<8} {:<12} {:<6} {:<8} COMMAND",
-            "PID", "TTY", "STATE", "WHERE"
+        let _ = writeln!(
+            out,
+            "{:<8} {:<28} {:<7} {:<11} COMMAND",
+            "PID", "DIR", "AGE", "TTY"
         );
         for p in procs {
             let tty = p.tty_path.as_deref().unwrap_or("-");
-            let loc = if p.in_paneo { "paneo" } else { "outside" };
-            let single_line: String = p
-                .cmdline
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
-            let cmd = if single_line.chars().count() > 64 {
-                let prefix: String = single_line.chars().take(63).collect();
+            let dir_raw = p
+                .cwd
+                .as_deref()
+                .map(repty::shorten_home)
+                .unwrap_or_else(|| "-".to_string());
+            let dir = if dir_raw.chars().count() > 27 {
+                let tail: String = dir_raw
+                    .chars()
+                    .rev()
+                    .take(26)
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect();
+                format!("…{tail}")
+            } else {
+                dir_raw
+            };
+            let age = repty::format_age(p.age_secs);
+            let single_line: String = p.cmdline.split_whitespace().collect::<Vec<_>>().join(" ");
+            let cmd = if single_line.chars().count() > 54 {
+                let prefix: String = single_line.chars().take(53).collect();
                 format!("{prefix}…")
             } else {
                 single_line
             };
-            println!(
-                "{:<8} {:<12} {:<6} {:<8} {}",
-                p.pid, tty, p.state, loc, cmd
-            );
+            if writeln!(out, "{:<8} {:<28} {:<7} {:<11} {}", p.pid, dir, age, tty, cmd).is_err() {
+                return Ok(());
+            }
         }
-        println!("\nRun `paneo grab <PID>` to transfer a running process into paneo.");
+        let _ = writeln!(
+            out,
+            "\nRun `paneo grab <PID>` to move a process into paneo (or `paneo grab --all` for all TTY processes)."
+        );
         return Ok(());
     };
 
@@ -494,6 +529,7 @@ async fn run_grab(
         .and_then(|s| s.parse::<u64>().ok());
     let inside_paneo = std::env::var_os("PANEO").is_some();
 
+    // Step 1: Ask daemon to allocate a raw PTY pair WITHOUT touching layout or stealing focus yet.
     let begin = rpc_call(
         socket,
         "pane.adopt_begin",
@@ -511,18 +547,15 @@ async fn run_grab(
     )
     .await?;
 
-    let target_session = begin["session"]
-        .as_str()
-        .context("daemon did not return session name")?
-        .to_string();
-    let pane_id = begin["pane_id"]
+    let adopt_id = begin["adopt_id"]
         .as_u64()
-        .context("daemon did not return pane_id")?;
+        .context("daemon did not return adopt_id")?;
     let slave_path = begin["slave_path"]
         .as_str()
         .context("daemon did not return slave_path")?
         .to_string();
 
+    // Step 2: Perform the ptrace PTY transfer (sudo prompts right in the user's focused shell!).
     let transfer_res: Result<()> = if use_sudo {
         let exe = resolve_current_binary(None)?;
         let status = Command::new("sudo")
@@ -554,23 +587,30 @@ async fn run_grab(
         let _ = rpc_call(
             socket,
             "pane.adopt_abort",
-            serde_json::json!({ "pane_id": pane_id }),
+            serde_json::json!({ "adopt_id": adopt_id }),
         )
         .await;
         return Err(err);
     }
 
-    rpc_call(
+    // Step 3: Insert the adopted pane into the session/layout and trigger SIGWINCH repaint!
+    let finish = rpc_call(
         socket,
         "pane.adopt_finish",
         serde_json::json!({
-            "pane_id": pane_id,
+            "adopt_id": adopt_id,
             "pid": target_pid,
             "title": info.comm,
             "cwd": info.cwd,
         }),
     )
     .await?;
+
+    let target_session = finish["session"]
+        .as_str()
+        .unwrap_or("main")
+        .to_string();
+    let pane_id = finish["pane_id"].as_u64().unwrap_or(0);
 
     if detached || inside_paneo {
         println!(

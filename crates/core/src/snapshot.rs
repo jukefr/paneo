@@ -24,6 +24,8 @@ pub struct TabSnapshot {
     pub zoomed_pane: Option<PaneId>,
     pub floating_pane: Option<PaneId>,
     pub floating_visible: bool,
+    #[serde(default)]
+    pub float_offset: (i16, i16),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use paneo_config::{BorderChars, BorderStyle, Config, PaneFrames, ResolvedTheme, StatusBarPosition};
 use paneo_protocol::{
-    Cell, Color, CursorShape, CursorState, PaneId, Rect, Size, SplitAxis, cell_flags,
+    Cell, Color, CursorShape, CursorState, Direction, PaneId, Rect, Size, SplitAxis, cell_flags,
 };
 use paneo_vt::TerminalSnapshot;
 use unicode_width::UnicodeWidthChar;
@@ -10,7 +10,7 @@ use unicode_width::UnicodeWidthChar;
 use crate::layout::DividerHit;
 use crate::overlay::{
     ClientMode, ConfigField, ConfigPanelState, ConfigSection, CopyModeState, PaletteState,
-    SwitcherState,
+    RenameSessionState, SwitcherState,
 };
 
 pub struct PaneRenderInput<'a> {
@@ -72,6 +72,20 @@ pub struct ModalListHitboxes {
     pub rows: Vec<ModalRowHitbox>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropZone {
+    Swap,
+    Side(Direction),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PaneDropPreview {
+    pub source_pane: PaneId,
+    pub target_pane: PaneId,
+    pub zone: DropZone,
+    pub preview_rect: Rect,
+}
+
 pub struct ComposeContext<'a> {
     pub screen_size: Size,
     pub config: &'a Config,
@@ -80,6 +94,8 @@ pub struct ComposeContext<'a> {
     pub tiled_panes: Vec<PaneRenderInput<'a>>,
     pub dividers: Vec<DividerHit>,
     pub floating_pane: Option<PaneRenderInput<'a>>,
+    pub dragging_float: bool,
+    pub pane_drop_preview: Option<PaneDropPreview>,
     pub mode: &'a ClientMode,
     pub toast: Option<&'a str>,
     pub active_title: Option<String>,
@@ -305,7 +321,7 @@ pub fn compose_frame(ctx: ComposeContext<'_>) -> ComposedFrame {
     for pane in &ctx.tiled_panes {
         match pane_frames {
             PaneFrames::Boxes => {
-                draw_pane_boxed(&mut canvas, pane, border_chars, theme, &mut cursor);
+                draw_pane_boxed(&mut canvas, pane, border_chars, theme, false, &mut cursor);
             }
             PaneFrames::Dividers | PaneFrames::None => {
                 draw_pane_frameless(&mut canvas, pane, theme, &mut cursor);
@@ -324,10 +340,22 @@ pub fn compose_frame(ctx: ComposeContext<'_>) -> ComposedFrame {
         );
     }
 
+    // 2.5. Draw Hyprland-style tiled pane drag-and-drop preview overlay.
+    if let Some(preview) = ctx.pane_drop_preview {
+        draw_pane_drop_preview(&mut canvas, preview, border_chars, theme);
+    }
+
     // 3. Floating scratchpad always renders with a crisp 1-cell border so it pops visually.
     if let Some(float_pane) = &ctx.floating_pane {
         canvas.fill_rect(float_pane.rect, theme.overlay_fg, Color::Default);
-        draw_pane_boxed(&mut canvas, float_pane, border_chars, theme, &mut cursor);
+        draw_pane_boxed(
+            &mut canvas,
+            float_pane,
+            border_chars,
+            theme,
+            ctx.dragging_float,
+            &mut cursor,
+        );
     }
 
     // 4. Draw status bar.
@@ -373,6 +401,17 @@ pub fn compose_frame(ctx: ComposeContext<'_>) -> ComposedFrame {
                 &mut canvas,
                 work,
                 switcher,
+                theme,
+                border_chars,
+                &mut cursor,
+                &mut modal_hitboxes,
+            );
+        }
+        ClientMode::RenameSession(rename) => {
+            draw_rename_session(
+                &mut canvas,
+                work,
+                rename,
                 theme,
                 border_chars,
                 &mut cursor,
@@ -482,6 +521,7 @@ fn draw_pane_boxed(
     pane: &PaneRenderInput<'_>,
     border_chars: BorderChars,
     theme: &ResolvedTheme,
+    dragging: bool,
     cursor_out: &mut CursorState,
 ) {
     let rect = pane.rect;
@@ -495,7 +535,7 @@ fn draw_pane_boxed(
 
     let mut badges = String::new();
     if pane.is_floating {
-        badges.push_str("◫ ");
+        badges.push_str(if dragging { "✥ " } else { "◫ " });
     }
     badges.push_str(&pane.label);
     if pane.is_zoomed {
@@ -514,7 +554,9 @@ fn draw_pane_boxed(
     }
     let formatted_title = format!(" {badges} ");
 
-    let border_fg = if pane.is_floating {
+    let border_fg = if dragging {
+        theme.mode_leader
+    } else if pane.is_floating {
         theme.accent
     } else if pane.is_active {
         if pane.copy_state.is_some() {
@@ -730,6 +772,66 @@ fn draw_shared_dividers(
     }
 }
 
+fn draw_pane_drop_preview(
+    canvas: &mut Canvas,
+    preview: PaneDropPreview,
+    border_chars: BorderChars,
+    theme: &ResolvedTheme,
+) {
+    let rect = preview.preview_rect;
+    if rect.cols < 2 || rect.rows < 2 {
+        return;
+    }
+
+    let (highlight, label) = match preview.zone {
+        DropZone::Swap => (theme.mode_leader, " ⇄ Swap "),
+        DropZone::Side(Direction::Left) => (theme.accent, " ← Move left "),
+        DropZone::Side(Direction::Right) => (theme.accent, " → Move right "),
+        DropZone::Side(Direction::Up) => (theme.accent, " ↑ Move top "),
+        DropZone::Side(Direction::Down) => (theme.accent, " ↓ Move bottom "),
+    };
+
+    // Draw bold highlight border around the target drop area without obscuring pane content.
+    let right = rect.x + rect.cols - 1;
+    let bottom = rect.y + rect.rows - 1;
+    let bcell = |ch: char| Cell {
+        ch,
+        fg: highlight,
+        bg: theme.overlay_bg,
+        underline_color: None,
+        flags: cell_flags::BOLD,
+    };
+
+    canvas.set(rect.x, rect.y, bcell(border_chars.top_left));
+    canvas.set(right, rect.y, bcell(border_chars.top_right));
+    canvas.set(rect.x, bottom, bcell(border_chars.bottom_left));
+    canvas.set(right, bottom, bcell(border_chars.bottom_right));
+    for x in (rect.x + 1)..right {
+        canvas.set(x, rect.y, bcell(border_chars.horizontal));
+        canvas.set(x, bottom, bcell(border_chars.horizontal));
+    }
+    for y in (rect.y + 1)..bottom {
+        canvas.set(rect.x, y, bcell(border_chars.vertical));
+        canvas.set(right, y, bcell(border_chars.vertical));
+    }
+
+    // Centered high-contrast action badge.
+    let label_w = label.chars().count() as u16;
+    if rect.cols >= 4 && rect.rows >= 3 {
+        let bx = rect.x + rect.cols.saturating_sub(label_w.min(rect.cols - 2)) / 2;
+        let by = rect.y + rect.rows / 2;
+        canvas.draw_text(
+            bx,
+            by,
+            rect.cols.saturating_sub(2),
+            label,
+            theme.accent_fg,
+            highlight,
+            cell_flags::BOLD,
+        );
+    }
+}
+
 fn cell_touches_rect(x: u16, y: u16, r: Rect) -> bool {
     let r_right = r.x.saturating_add(r.cols);
     let r_bottom = r.y.saturating_add(r.rows);
@@ -797,6 +899,7 @@ fn draw_status_bar(
         ClientMode::PassthroughLocked => theme.mode_locked,
         ClientMode::CommandPalette(_)
         | ClientMode::SessionSwitcher(_)
+        | ClientMode::RenameSession(_)
         | ClientMode::ConfigPanel(_) => theme.accent,
     };
     let pill = format!(" {} ", mode.label());
@@ -1381,6 +1484,106 @@ fn draw_session_switcher(
 
     *cursor_out = CursorState {
         x: (inner.x + prompt_w + query_w).min(inner.x + inner.cols - 1),
+        y: inner.y,
+        shape: CursorShape::Beam,
+        visible: true,
+    };
+}
+
+fn draw_rename_session(
+    canvas: &mut Canvas,
+    work: Rect,
+    rename: &RenameSessionState,
+    theme: &ResolvedTheme,
+    border_chars: BorderChars,
+    cursor_out: &mut CursorState,
+    hitboxes: &mut ModalListHitboxes,
+) {
+    if work.cols < 24 || work.rows < 6 {
+        return;
+    }
+    let card_cols = (work.cols * 5 / 10).clamp(36, 56).min(work.cols);
+    let card_rows = 5u16.min(work.rows);
+    let x = work.x + work.cols.saturating_sub(card_cols) / 2;
+    let y = work.y + work.rows.saturating_sub(card_rows) / 2;
+    let rect = Rect {
+        x,
+        y,
+        cols: card_cols,
+        rows: card_rows,
+    };
+    hitboxes.panel_rect = Some(rect);
+
+    canvas.fill_rect(rect, theme.overlay_fg, theme.overlay_bg);
+    canvas.draw_box(
+        rect,
+        border_chars,
+        theme.accent,
+        theme.overlay_bg,
+        Some(" Rename Session "),
+        theme.accent,
+        true,
+    );
+
+    let inner = rect.inner(1);
+    if inner.rows < 3 || inner.cols < 8 {
+        return;
+    }
+
+    let prompt_w = canvas.draw_text(
+        inner.x,
+        inner.y,
+        inner.cols,
+        "◆ ",
+        theme.accent,
+        theme.overlay_bg,
+        cell_flags::BOLD,
+    );
+    let input_w = canvas.draw_text(
+        inner.x + prompt_w,
+        inner.y,
+        inner.cols.saturating_sub(prompt_w),
+        &rename.input,
+        theme.overlay_fg,
+        theme.overlay_bg,
+        cell_flags::BOLD,
+    );
+
+    for dx in 0..inner.cols {
+        canvas.set(
+            inner.x + dx,
+            inner.y + 1,
+            Cell {
+                ch: '─',
+                fg: theme.border_inactive,
+                bg: theme.overlay_bg,
+                underline_color: None,
+                flags: 0,
+            },
+        );
+    }
+
+    let (foot_text, foot_fg, foot_flags) = if let Some(err) = &rename.error {
+        (err.as_str(), theme.mode_locked, cell_flags::BOLD)
+    } else {
+        (
+            "Enter rename · Ctrl+U clear · Esc cancel",
+            theme.status_muted,
+            0,
+        )
+    };
+    canvas.draw_text(
+        inner.x + 1,
+        inner.y + 2,
+        inner.cols.saturating_sub(2),
+        foot_text,
+        foot_fg,
+        theme.overlay_bg,
+        foot_flags,
+    );
+
+    *cursor_out = CursorState {
+        x: (inner.x + prompt_w + input_w).min(inner.x + inner.cols - 1),
         y: inner.y,
         shape: CursorShape::Beam,
         visible: true,

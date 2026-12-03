@@ -2,8 +2,9 @@ mod pty;
 
 use std::collections::HashMap;
 use std::fs::File;
+use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -24,7 +25,27 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
 
-use crate::pty::{PtyHandle, set_cloexec};
+use crate::pty::{PtyHandle, open_raw_pty_pair, set_cloexec};
+
+struct PendingAdoption {
+    master_fd: Option<RawFd>,
+    _keeper_slave: File,
+    target: AdoptTarget,
+    fallback_viewport: Size,
+    title: Option<String>,
+    cwd: Option<String>,
+    created_at: Instant,
+}
+
+impl Drop for PendingAdoption {
+    fn drop(&mut self) {
+        if let Some(fd) = self.master_fd.take() {
+            unsafe {
+                libc::close(fd);
+            }
+        }
+    }
+}
 
 pub fn default_socket_path() -> PathBuf {
     if let Ok(custom) = std::env::var("PANEO_SOCKET")
@@ -51,6 +72,37 @@ struct HotReloadPayload {
     listener_fd: RawFd,
     ptys: Vec<InheritedPty>,
     state: PaneoSnapshot,
+    #[serde(default)]
+    auto_triggered: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BinaryStamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime_secs: i64,
+    mtime_nanos: i64,
+}
+
+fn stat_executable_elf(path: &Path) -> Option<BinaryStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || (meta.mode() & 0o111) == 0 || meta.len() < 64 {
+        return None;
+    }
+    let mut magic = [0u8; 4];
+    let mut f = File::open(path).ok()?;
+    f.read_exact(&mut magic).ok()?;
+    if &magic != b"\x7fELF" {
+        return None;
+    }
+    Some(BinaryStamp {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        len: meta.len(),
+        mtime_secs: meta.mtime(),
+        mtime_nanos: meta.mtime_nsec(),
+    })
 }
 
 enum LoopControl {
@@ -128,11 +180,20 @@ pub async fn run_server(socket_path: PathBuf, restore_path: Option<PathBuf>) -> 
     let accept_handle = spawn_accept_loop(Arc::clone(&listener), event_tx.clone());
 
     let mut client_senders: HashMap<ClientId, mpsc::Sender<ServerMessage>> = HashMap::new();
-    let mut pending_adoptions: HashMap<PaneId, (File, Instant)> = HashMap::new();
+    let mut pending_adoptions: HashMap<u64, PendingAdoption> = HashMap::new();
+    let mut next_adopt_id: u64 = 1;
     let mut render_interval = tokio::time::interval(Duration::from_millis(16));
     render_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    let mut pending_reload: Option<Option<String>> = None;
+    // Watch the installed paneo binary for updates so upgrades hot-reload automatically.
+    let watched_exe = resolve_reload_binary(None).ok();
+    let startup_stamp = watched_exe.as_deref().and_then(stat_executable_elf);
+    let mut seen_new_stamp: Option<BinaryStamp> = None;
+    let mut notified_stamp: Option<BinaryStamp> = None;
+    let mut binary_check_interval = tokio::time::interval(Duration::from_secs(1));
+    binary_check_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let mut pending_reload: Option<(Option<String>, bool)> = None;
 
     loop {
         tokio::select! {
@@ -236,7 +297,6 @@ pub async fn run_server(socket_path: PathBuf, restore_path: Option<PathBuf>) -> 
                         );
                     }
                     ServerEvent::PtyExited { pane_id } => {
-                        pending_adoptions.remove(&pane_id);
                         ptys.remove(&pane_id);
                         let effects = state.handle_pane_exited(pane_id);
                         control = apply_effects(
@@ -256,6 +316,7 @@ pub async fn run_server(socket_path: PathBuf, restore_path: Option<PathBuf>) -> 
                             &mut state,
                             &mut ptys,
                             &mut pending_adoptions,
+                            &mut next_adopt_id,
                             &event_tx,
                             req,
                         );
@@ -310,37 +371,48 @@ pub async fn run_server(socket_path: PathBuf, restore_path: Option<PathBuf>) -> 
                     LoopControl::Continue => {}
                     LoopControl::Shutdown => break,
                     LoopControl::HotReload { binary_path } => {
-                        pending_reload = Some(binary_path);
+                        pending_reload = Some((binary_path, false));
                         break;
                     }
                 }
             }
             _ = render_interval.tick() => {
-                // Reap stale pending adoptions (e.g. if `paneo grab` was killed mid-prompt).
-                let stale: Vec<PaneId> = pending_adoptions
-                    .iter()
-                    .filter(|(_, (_, created))| created.elapsed() > Duration::from_secs(120))
-                    .map(|(&pid, _)| pid)
-                    .collect();
-                for pid in stale {
-                    pending_adoptions.remove(&pid);
-                    if let Some(pty) = ptys.remove(&pid) {
-                        pty.kill();
-                    }
-                    let eff = state.close_pane_by_id(pid);
-                    let _ = apply_effects(
-                        eff,
-                        &mut state,
-                        &mut ptys,
-                        &mut client_senders,
-                        &socket_path,
-                        &event_tx,
-                        &mut watcher,
-                        &mut last_self_save,
-                    );
-                }
+                // Reap stale pending adoptions (e.g. if `paneo grab` was cancelled mid-sudo).
+                pending_adoptions.retain(|_, p| p.created_at.elapsed() <= Duration::from_secs(120));
                 if state.take_dirty() {
                     flush_renders(&mut state, &client_senders);
+                }
+            }
+            _ = binary_check_interval.tick() => {
+                if let (Some(exe_path), Some(initial)) = (watched_exe.as_deref(), startup_stamp)
+                    && let Some(current) = stat_executable_elf(exe_path)
+                {
+                    if current != initial {
+                        if seen_new_stamp == Some(current) {
+                            // Binary has remained stable across consecutive checks (write complete).
+                            if state.config.general.auto_reload_binary {
+                                info!(
+                                    "detected updated paneo binary at {}, hot-reloading automatically",
+                                    exe_path.display()
+                                );
+                                pending_reload = Some((
+                                    Some(exe_path.to_string_lossy().into_owned()),
+                                    true,
+                                ));
+                                break;
+                            } else if notified_stamp != Some(current) {
+                                notified_stamp = Some(current);
+                                state.broadcast_toast(
+                                    "Update ready · Ctrl+Space → Hot-reload server",
+                                );
+                                flush_renders(&mut state, &client_senders);
+                            }
+                        } else {
+                            seen_new_stamp = Some(current);
+                        }
+                    } else {
+                        seen_new_stamp = None;
+                    }
                 }
             }
             _ = tokio::signal::ctrl_c() => {
@@ -350,23 +422,31 @@ pub async fn run_server(socket_path: PathBuf, restore_path: Option<PathBuf>) -> 
         }
     }
 
-    if let Some(requested_bin) = pending_reload {
+    if let Some((requested_bin, auto_triggered)) = pending_reload {
         let target_bin = resolve_reload_binary(requested_bin)?;
         let target_bin_str = target_bin.to_string_lossy().into_owned();
         for (&cid, tx) in &client_senders {
             let session_name = state
                 .client_session_name(cid)
                 .unwrap_or_else(|| "main".to_string());
-            let _ = tx.try_send(ServerMessage::ServerReloading {
+            let msg = ServerMessage::ServerReloading {
                 binary_path: target_bin_str.clone(),
                 session_name,
-            });
+            };
+            let _ = tokio::time::timeout(Duration::from_millis(100), tx.send(msg)).await;
         }
-        // Give outgoing JSON-RPC replies and client ServerReloading frames a moment to flush.
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Give outgoing JSON-RPC replies and client ServerReloading frames time to flush before execv.
+        tokio::time::sleep(Duration::from_millis(120)).await;
         accept_handle.abort();
 
-        return perform_hot_reload_exec(&listener, &socket_path, &target_bin, &state, &ptys);
+        return perform_hot_reload_exec(
+            &listener,
+            &socket_path,
+            &target_bin,
+            &state,
+            &ptys,
+            auto_triggered,
+        );
     }
 
     // Graceful shutdown: stop accepting and unlink socket immediately, then tear down PTYs.
@@ -433,6 +513,7 @@ fn perform_hot_reload_exec(
     target_bin: &Path,
     state: &PaneoState,
     ptys: &HashMap<PaneId, PtyHandle>,
+    auto_triggered: bool,
 ) -> Result<()> {
     // Clear FD_CLOEXEC on listening socket and every live PTY master fd.
     let listener_fd = listener.as_raw_fd();
@@ -453,6 +534,7 @@ fn perform_hot_reload_exec(
         listener_fd,
         ptys: inherited_ptys,
         state: state.export_snapshot(),
+        auto_triggered,
     };
 
     let state_file = socket_path.with_file_name(format!("hot-reload-{}.json", std::process::id()));
@@ -541,12 +623,15 @@ fn restore_from_hot_reload(
         state.sessions.len(),
         ptys.len()
     );
-    Ok((
-        Arc::new(listener),
-        state,
-        ptys,
-        Some(format!("paneo hot-reloaded (v{})", env!("CARGO_PKG_VERSION"))),
-    ))
+    let banner = if payload.auto_triggered {
+        format!(
+            "paneo auto-updated (v{} · sessions preserved)",
+            env!("CARGO_PKG_VERSION")
+        )
+    } else {
+        format!("paneo hot-reloaded (v{})", env!("CARGO_PKG_VERSION"))
+    };
+    Ok((Arc::new(listener), state, ptys, Some(banner)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -670,7 +755,8 @@ fn flush_renders(
 fn handle_json_rpc(
     state: &mut PaneoState,
     ptys: &mut HashMap<PaneId, PtyHandle>,
-    pending_adoptions: &mut HashMap<PaneId, (File, Instant)>,
+    pending_adoptions: &mut HashMap<u64, PendingAdoption>,
+    next_adopt_id: &mut u64,
     event_tx: &mpsc::Sender<ServerEvent>,
     req: JsonRpcRequest,
 ) -> (JsonRpcResponse, Vec<CoreEffect>) {
@@ -904,39 +990,45 @@ fn handle_json_rpc(
                 AdoptTarget::NewSession { name: None }
             };
 
-            let (sid, session_name, pane_id, pane_size, effects) =
-                state.create_adopted_pane(target, Size { cols, rows }, title, cwd);
-
-            match PtyHandle::open_for_adoption(pane_id, pane_size, event_tx.clone()) {
-                Ok((handle, keeper_slave, slave_path)) => {
-                    ptys.insert(pane_id, handle);
-                    pending_adoptions.insert(pane_id, (keeper_slave, Instant::now()));
+            // Only allocate the PTY pair here; defer inserting the pane into the layout until
+            // `pane.adopt_finish` so interactive sudo prompts keep focus in the caller's shell.
+            match open_raw_pty_pair() {
+                Ok((master_fd, keeper_slave, slave_path)) => {
+                    let adopt_id = *next_adopt_id;
+                    *next_adopt_id += 1;
+                    pending_adoptions.insert(
+                        adopt_id,
+                        PendingAdoption {
+                            master_fd: Some(master_fd),
+                            _keeper_slave: keeper_slave,
+                            target,
+                            fallback_viewport: Size { cols, rows },
+                            title,
+                            cwd,
+                            created_at: Instant::now(),
+                        },
+                    );
                     (
                         JsonRpcResponse::ok(
                             id,
                             serde_json::json!({
-                                "session_id": sid,
-                                "session": session_name,
-                                "pane_id": pane_id,
+                                "adopt_id": adopt_id,
                                 "slave_path": slave_path,
                             }),
                         ),
-                        effects,
+                        Vec::new(),
                     )
                 }
-                Err(e) => {
-                    let cleanup = state.close_pane_by_id(pane_id);
-                    (
-                        JsonRpcResponse::err(id, -32010, format!("failed to open PTY: {e}")),
-                        cleanup,
-                    )
-                }
+                Err(e) => (
+                    JsonRpcResponse::err(id, -32010, format!("failed to open PTY: {e}")),
+                    Vec::new(),
+                ),
             }
         }
         "pane.adopt_finish" => {
-            let Some(pane_id) = req.params.get("pane_id").and_then(|v| v.as_u64()) else {
+            let Some(adopt_id) = req.params.get("adopt_id").and_then(|v| v.as_u64()) else {
                 return (
-                    JsonRpcResponse::err(id, -32602, "missing required param 'pane_id'"),
+                    JsonRpcResponse::err(id, -32602, "missing required param 'adopt_id'"),
                     Vec::new(),
                 );
             };
@@ -951,53 +1043,76 @@ fn handle_json_rpc(
                     Vec::new(),
                 );
             };
-            let title = req
+            let title_override = req
                 .params
                 .get("title")
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
-            let cwd = req
+            let cwd_override = req
                 .params
                 .get("cwd")
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
 
-            // Drop the daemon's keeper slave fd now that the target process owns the slave PTY.
-            pending_adoptions.remove(&pane_id);
-
-            let pane_size = state
-                .panes
-                .get(&pane_id)
-                .map(|p| p.backend.size())
-                .unwrap_or(Size { cols: 80, rows: 24 });
-            if let Some(pty) = ptys.get_mut(&pane_id) {
-                pty.set_adopted_pid(pid, pane_size);
-            }
-            state.update_adopted_pane_meta(pane_id, title.clone(), cwd);
-            if let Some(sess_name) = state.session_name_for_pane(pane_id)
-                && let Some(sid) = state.find_session_by_name(&sess_name)
-            {
-                let label = title.unwrap_or_else(|| format!("pid {pid}"));
-                state.toast_session(sid, &format!("Adopted {label} (pid {pid})"));
-            }
-            (
-                JsonRpcResponse::ok(id, serde_json::json!({ "ok": true, "pane_id": pane_id, "pid": pid })),
-                Vec::new(),
-            )
-        }
-        "pane.adopt_abort" => {
-            let Some(pane_id) = req.params.get("pane_id").and_then(|v| v.as_u64()) else {
+            let Some(mut pending) = pending_adoptions.remove(&adopt_id) else {
                 return (
-                    JsonRpcResponse::err(id, -32602, "missing required param 'pane_id'"),
+                    JsonRpcResponse::err(id, -32011, "pending adoption expired or not found"),
                     Vec::new(),
                 );
             };
-            pending_adoptions.remove(&pane_id);
-            if let Some(pty) = ptys.remove(&pane_id) {
-                pty.kill();
+            let Some(master_fd) = pending.master_fd.take() else {
+                return (
+                    JsonRpcResponse::err(id, -32011, "pending adoption missing PTY master fd"),
+                    Vec::new(),
+                );
+            };
+
+            let title = title_override.or_else(|| pending.title.take());
+            let cwd = cwd_override.or_else(|| pending.cwd.take());
+            let (sid, session_name, pane_id, pane_size, effects) = state.create_adopted_pane(
+                pending.target.clone(),
+                pending.fallback_viewport,
+                title.clone(),
+                cwd,
+            );
+
+            // Drop keeper_slave now that the target process owns the slave PTY, and adopt master_fd.
+            drop(pending);
+
+            match PtyHandle::adopt(pane_id, master_fd, Some(pid), pane_size, event_tx.clone()) {
+                Ok(mut handle) => {
+                    handle.set_adopted_pid(pid, pane_size);
+                    ptys.insert(pane_id, handle);
+                    let label = title.unwrap_or_else(|| format!("pid {pid}"));
+                    state.toast_session(sid, &format!("Adopted {label} (pid {pid})"));
+                    (
+                        JsonRpcResponse::ok(
+                            id,
+                            serde_json::json!({
+                                "ok": true,
+                                "session_id": sid,
+                                "session": session_name,
+                                "pane_id": pane_id,
+                                "pid": pid,
+                            }),
+                        ),
+                        effects,
+                    )
+                }
+                Err(e) => {
+                    let cleanup = state.close_pane_by_id(pane_id);
+                    (
+                        JsonRpcResponse::err(id, -32012, format!("failed to adopt PTY: {e}")),
+                        cleanup,
+                    )
+                }
             }
-            let eff = state.close_pane_by_id(pane_id);
-            (JsonRpcResponse::ok(id, serde_json::json!({ "aborted": true })), eff)
+        }
+        "pane.adopt_abort" => {
+            if let Some(adopt_id) = req.params.get("adopt_id").and_then(|v| v.as_u64()) {
+                pending_adoptions.remove(&adopt_id);
+            }
+            (JsonRpcResponse::ok(id, serde_json::json!({ "aborted": true })), Vec::new())
         }
         "config.reload" => (
             JsonRpcResponse::ok(id, serde_json::json!({ "reloaded": true })),

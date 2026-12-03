@@ -133,6 +133,26 @@ pub struct ResolvedTheme {
 impl ThemeConfig {
     pub fn resolve(&self) -> ResolvedTheme {
         let mut base = match self.preset.to_ascii_lowercase().as_str() {
+            "dracula" => ResolvedTheme {
+                border_active: Color::Rgb(189, 147, 249),
+                border_inactive: Color::Rgb(68, 71, 90),
+                status_bg: Color::Rgb(33, 34, 44),
+                status_fg: Color::Rgb(248, 248, 242),
+                status_muted: Color::Rgb(150, 163, 212),
+                accent: Color::Rgb(189, 147, 249),
+                accent_fg: Color::Rgb(33, 34, 44),
+                mode_leader: Color::Rgb(241, 250, 140),
+                mode_copy: Color::Rgb(80, 250, 123),
+                mode_locked: Color::Rgb(255, 85, 85),
+                overlay_bg: Color::Rgb(40, 42, 54),
+                overlay_fg: Color::Rgb(248, 248, 242),
+                overlay_select_bg: Color::Rgb(56, 59, 77),
+                overlay_select_fg: Color::Rgb(248, 248, 242),
+                overlay_select_accent: Color::Rgb(214, 172, 255),
+                overlay_select_muted: Color::Rgb(186, 196, 232),
+                overlay_select_ok: Color::Rgb(80, 250, 123),
+                selection_bg: Color::Rgb(68, 71, 90),
+            },
             "catppuccin-mocha" | "catppuccin" => ResolvedTheme {
                 border_active: Color::Rgb(137, 180, 250),
                 border_inactive: Color::Rgb(69, 71, 90),

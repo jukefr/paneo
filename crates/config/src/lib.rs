@@ -56,6 +56,8 @@ pub struct GeneralConfig {
     pub mouse: bool,
     /// Trim leading and trailing whitespace on each line when copying text.
     pub trim_copied_whitespace: bool,
+    /// Automatically hot-reload the daemon in place when the installed paneo binary changes.
+    pub auto_reload_binary: bool,
     pub status_bar: StatusBarPosition,
     pub pane_frames: PaneFrames,
     pub border_style: BorderStyle,
@@ -72,6 +74,7 @@ impl Default for GeneralConfig {
             scrollback_lines: 10_000,
             mouse: true,
             trim_copied_whitespace: true,
+            auto_reload_binary: true,
             status_bar: StatusBarPosition::Top,
             pane_frames: PaneFrames::Dividers,
             border_style: BorderStyle::Rounded,
@@ -225,6 +228,8 @@ scrollback_lines = 10000
 mouse = true
 # Trim leading and trailing whitespace on each line when copying
 trim_copied_whitespace = true
+# Automatically hot-reload in place when the paneo binary on disk is updated (keeps sessions alive)
+auto_reload_binary = true
 # "top", "bottom", or "hidden"
 status_bar = "top"
 # "dividers" (edge-to-edge with 1-cell shared splits), "boxes", or "none"
@@ -236,7 +241,7 @@ float_height_percent = 78
 
 [theme]
 # Built-in presets: "adaptive" (inherits terminal ANSI palette),
-# "catppuccin-mocha", "tokyo-night", "gruvbox-dark", "rose-pine"
+# "dracula", "catppuccin-mocha", "tokyo-night", "gruvbox-dark", "rose-pine"
 preset = "adaptive"
 
 # Optional "#rrggbb" overrides for any slot:
@@ -340,7 +345,13 @@ mod tests {
         assert_ne!(adaptive.overlay_select_ok, adaptive.overlay_select_bg);
 
         // Every built-in RGB theme must meet WCAG AA (>= 4.5:1) across overlay text & selected rows.
-        for preset in ["catppuccin-mocha", "tokyo-night", "gruvbox-dark", "rose-pine"] {
+        for preset in [
+            "dracula",
+            "catppuccin-mocha",
+            "tokyo-night",
+            "gruvbox-dark",
+            "rose-pine",
+        ] {
             let t = ThemeConfig {
                 preset: preset.into(),
                 ..Default::default()

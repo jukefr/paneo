@@ -5,7 +5,7 @@
 //! preserving `termios` flags (so raw-mode TUIs keep working), and redirecting all
 //! terminal file descriptors (`stdin`/`stdout`/`stderr` + `/dev/tty`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -22,8 +22,10 @@ pub struct ProcessInfo {
     pub ppid: u32,
     pub pgrp: u32,
     pub sid: u32,
+    pub tpgid: u32,
     pub tty_nr: u64,
     pub tty_path: Option<String>,
+    pub age_secs: u64,
     pub uid: u32,
     pub in_paneo: bool,
 }
@@ -34,6 +36,16 @@ pub struct ReptyReport {
     pub migrated_ctty: bool,
     #[allow(dead_code)]
     pub copied_termios: bool,
+    #[allow(dead_code)]
+    pub updated_epoll_fds: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct EpollWatch {
+    epfd: i32,
+    tfd: i32,
+    events: u32,
+    data: u64,
 }
 
 pub fn inspect_process(pid: u32) -> Result<ProcessInfo> {
@@ -48,7 +60,7 @@ pub fn inspect_process(pid: u32) -> Result<ProcessInfo> {
     let close = stat.rfind(')').context("malformed /proc/pid/stat")?;
     let comm = stat[open + 1..close].to_string();
     let fields: Vec<&str> = stat[close + 2..].split_whitespace().collect();
-    if fields.len() < 5 {
+    if fields.len() < 6 {
         bail!("unexpected /proc/{pid}/stat layout");
     }
     let state = fields[0].chars().next().unwrap_or('?');
@@ -57,6 +69,10 @@ pub fn inspect_process(pid: u32) -> Result<ProcessInfo> {
     let sid: u32 = fields[3].parse().unwrap_or(0);
     let tty_nr_signed: i64 = fields[4].parse().unwrap_or(0);
     let tty_nr = tty_nr_signed as u64;
+    let tpgid_signed: i64 = fields[5].parse().unwrap_or(0);
+    let tpgid = tpgid_signed.max(0) as u32;
+    let start_ticks: u64 = fields.get(19).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let age_secs = compute_process_age_secs(start_ticks);
 
     let cmdline = fs::read(format!("{proc_dir}/cmdline"))
         .ok()
@@ -94,11 +110,50 @@ pub fn inspect_process(pid: u32) -> Result<ProcessInfo> {
         ppid,
         pgrp,
         sid,
+        tpgid,
         tty_nr,
         tty_path,
+        age_secs,
         uid,
         in_paneo,
     })
+}
+
+fn compute_process_age_secs(start_ticks: u64) -> u64 {
+    let clk_tck = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    if clk_tck <= 0 || start_ticks == 0 {
+        return 0;
+    }
+    let uptime_secs = fs::read_to_string("/proc/uptime")
+        .ok()
+        .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
+        .unwrap_or(0.0);
+    let start_secs = start_ticks as f64 / clk_tck as f64;
+    (uptime_secs - start_secs).max(0.0) as u64
+}
+
+pub fn format_age(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h{}m", secs / 3600, (secs % 3600) / 60)
+    } else {
+        format!("{}d{}h", secs / 86_400, (secs % 86_400) / 3600)
+    }
+}
+
+pub fn shorten_home(path: &str) -> String {
+    if let Ok(home) = std::env::var("HOME")
+        && let Some(rest) = path.strip_prefix(&home)
+    {
+        if rest.is_empty() {
+            return "~".to_string();
+        }
+        return format!("~{rest}");
+    }
+    path.to_string()
 }
 
 fn read_real_uid(pid: u32) -> Option<u32> {
@@ -135,7 +190,10 @@ fn find_tty_path(pid: u32, tty_nr: u64) -> Option<String> {
 }
 
 /// List interactive TTY processes owned by the current user that can be transferred into `paneo`.
-pub fn list_grabbable_processes() -> Vec<ProcessInfo> {
+/// By default (`show_all = false`), filters to foreground or stopped (`Ctrl+Z`) apps outside `paneo`
+/// and collapses helper subprocesses (like MCP servers or sub-shells) into their group leader so
+/// each terminal app shows up cleanly once with its working directory and age.
+pub fn list_grabbable_processes(show_all: bool) -> Vec<ProcessInfo> {
     let my_uid = unsafe { libc::geteuid() };
     let my_pid = std::process::id();
 
@@ -152,9 +210,9 @@ pub fn list_grabbable_processes() -> Vec<ProcessInfo> {
         }
     }
 
-    let mut out = Vec::new();
+    let mut raw = Vec::new();
     let Ok(entries) = fs::read_dir("/proc") else {
-        return out;
+        return raw;
     };
 
     for entry in entries.flatten() {
@@ -177,12 +235,67 @@ pub fn list_grabbable_processes() -> Vec<ProcessInfo> {
         if info.tty_nr == 0 && info.tty_path.is_none() {
             continue;
         }
-        out.push(info);
+        raw.push(info);
     }
 
-    // Show processes outside paneo first, ordered by newest PID first.
-    out.sort_by(|a, b| a.in_paneo.cmp(&b.in_paneo).then_with(|| b.pid.cmp(&a.pid)));
+    if show_all {
+        raw.sort_by(|a, b| a.in_paneo.cmp(&b.in_paneo).then_with(|| a.age_secs.cmp(&b.age_secs)));
+        return raw;
+    }
+
+    // Group processes by (tty_path, pgrp) to find the top-level leader of each foreground/stopped job.
+    let mut active_ttys_with_non_shell: HashSet<String> = HashSet::new();
+    let mut by_pgrp: HashMap<u32, Vec<ProcessInfo>> = HashMap::new();
+
+    for info in raw {
+        if info.in_paneo {
+            continue;
+        }
+        let Some(ref tty) = info.tty_path else {
+            continue;
+        };
+        // Skip Linux console login/session plumbing (/dev/tty1..6) by default.
+        if !tty.starts_with("/dev/pts/") {
+            continue;
+        }
+        let is_fg = info.tpgid != 0 && info.pgrp == info.tpgid;
+        let is_stopped = info.state == 'T' || info.state == 't';
+        if !is_fg && !is_stopped {
+            continue;
+        }
+        if !is_shell_comm(&info.comm) {
+            active_ttys_with_non_shell.insert(tty.clone());
+        }
+        by_pgrp.entry(info.pgrp).or_default().push(info);
+    }
+
+    let mut out = Vec::new();
+    for (pgrp, mut members) in by_pgrp {
+        // Pick the process group leader (`pid == pgrp`) if present, otherwise the oldest member.
+        let chosen = if let Some(pos) = members.iter().position(|m| m.pid == pgrp) {
+            members.swap_remove(pos)
+        } else {
+            members.sort_by_key(|m| std::cmp::Reverse(m.age_secs));
+            members.remove(0)
+        };
+        // Skip idle login shells on a pts that already has a real foreground app.
+        if is_shell_comm(&chosen.comm)
+            && chosen
+                .tty_path
+                .as_ref()
+                .is_some_and(|t| active_ttys_with_non_shell.contains(t))
+        {
+            continue;
+        }
+        out.push(chosen);
+    }
+
+    out.sort_by(|a, b| a.age_secs.cmp(&b.age_secs).then_with(|| b.pid.cmp(&a.pid)));
     out
+}
+
+fn is_shell_comm(comm: &str) -> bool {
+    matches!(comm, "bash" | "zsh" | "fish" | "sh" | "dash" | "nu" | "elvish")
 }
 
 pub fn yama_ptrace_scope() -> u8 {
@@ -278,6 +391,76 @@ fn collect_tty_fds(pid: u32, tty_nr: u64) -> Result<Vec<i32>> {
     Ok(fds)
 }
 
+/// Check whether `fd` in `pid` currently has `O_NONBLOCK` set (critical for async Node/Tokio TUIs).
+fn fd_has_nonblock(pid: u32, fd: i32) -> bool {
+    let Ok(fdinfo) = fs::read_to_string(format!("/proc/{pid}/fdinfo/{fd}")) else {
+        return false;
+    };
+    for line in fdinfo.lines() {
+        if let Some(rest) = line.strip_prefix("flags:")
+            && let Ok(flags) = u32::from_str_radix(rest.trim(), 8)
+        {
+            return (flags & (libc::O_NONBLOCK as u32)) != 0;
+        }
+    }
+    false
+}
+
+/// Find any `epoll` instances in `pid` currently watching any of `tty_fds` so we can
+/// `EPOLL_CTL_DEL` before `dup2` and `EPOLL_CTL_ADD` afterwards (keeps async Node/Tokio/agy TUIs interactive!).
+fn collect_epoll_watches(pid: u32, tty_fds: &[i32]) -> Vec<EpollWatch> {
+    let mut watches = Vec::new();
+    let Ok(entries) = fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return watches;
+    };
+    for entry in entries.flatten() {
+        let Some(epfd) = entry.file_name().to_str().and_then(|s| s.parse::<i32>().ok()) else {
+            continue;
+        };
+        let Ok(link) = fs::read_link(entry.path()) else {
+            continue;
+        };
+        if link.to_string_lossy() != "anon_inode:[eventpoll]" {
+            continue;
+        }
+        let Ok(info) = fs::read_to_string(format!("/proc/{pid}/fdinfo/{epfd}")) else {
+            continue;
+        };
+        for line in info.lines() {
+            if !line.starts_with("tfd:") {
+                continue;
+            }
+            let toks: Vec<&str> = line.split_whitespace().collect();
+            // Format: tfd: <fd> events: <hex> data: <hex> ...
+            let mut tfd: Option<i32> = None;
+            let mut events: Option<u32> = None;
+            let mut data: Option<u64> = None;
+            for pair in toks.chunks(2) {
+                if pair.len() < 2 {
+                    continue;
+                }
+                match pair[0] {
+                    "tfd:" => tfd = pair[1].parse().ok(),
+                    "events:" => events = u32::from_str_radix(pair[1], 16).ok(),
+                    "data:" => data = u64::from_str_radix(pair[1], 16).ok(),
+                    _ => {}
+                }
+            }
+            if let (Some(tfd), Some(events), Some(data)) = (tfd, events, data)
+                && tty_fds.contains(&tfd)
+            {
+                watches.push(EpollWatch {
+                    epfd,
+                    tfd,
+                    events,
+                    data,
+                });
+            }
+        }
+    }
+    watches
+}
+
 /// Check whether any other process shares `pgrp` with `target_pid`.
 fn has_other_pgrp_members(target_pid: u32, pgrp: u32) -> bool {
     let Ok(entries) = fs::read_dir("/proc") else {
@@ -358,15 +541,19 @@ pub fn repty_process(pid: u32, slave_path: &str) -> Result<ReptyReport> {
         );
     }
 
+    let first_tty_fd = tty_fds[0];
+    let keep_nonblock = fd_has_nonblock(pid, first_tty_fd);
+    let extra_open_flags = if keep_nonblock { libc::O_NONBLOCK } else { 0 };
+    let epoll_watches = collect_epoll_watches(pid, &tty_fds);
+
     let was_stopped = info.state == 'T' || info.state == 't';
     let mut target = x86_64_impl::AttachedTarget::attach(pid)?;
 
-    // Allocate a 4 KiB scratch page inside the target for the slave path string + termios struct.
+    // Allocate a 4 KiB scratch page inside the target for the slave path string + termios + epoll_event.
     let scratch = target.mmap_scratch()?;
 
     // Save old TTY termios so full-screen/raw-mode TUIs (vim, htop, python) keep working.
     let termios_addr = scratch + 512;
-    let first_tty_fd = tty_fds[0];
     let copied_termios = target
         .remote_syscall(
             libc::SYS_ioctl,
@@ -410,7 +597,7 @@ pub fn repty_process(pid: u32, slave_path: &str) -> Result<ReptyReport> {
                 libc::SYS_openat,
                 libc::AT_FDCWD as u64,
                 scratch,
-                libc::O_RDWR as u64,
+                (libc::O_RDWR | extra_open_flags) as u64,
                 0,
                 0,
                 0,
@@ -456,7 +643,7 @@ pub fn repty_process(pid: u32, slave_path: &str) -> Result<ReptyReport> {
                 libc::SYS_openat,
                 libc::AT_FDCWD as u64,
                 scratch,
-                (libc::O_RDWR | libc::O_NOCTTY) as u64,
+                (libc::O_RDWR | libc::O_NOCTTY | extra_open_flags) as u64,
                 0,
                 0,
                 0,
@@ -499,6 +686,19 @@ pub fn repty_process(pid: u32, slave_path: &str) -> Result<ReptyReport> {
         );
     }
 
+    // Remove old TTY fds from any epoll instances before dup2 replaces their open file description.
+    for w in &epoll_watches {
+        let _ = target.remote_syscall(
+            libc::SYS_epoll_ctl,
+            w.epfd as u64,
+            libc::EPOLL_CTL_DEL as u64,
+            w.tfd as u64,
+            0,
+            0,
+            0,
+        );
+    }
+
     let mut redirected_fds = Vec::new();
     for &old_fd in &tty_fds {
         if old_fd != new_fd {
@@ -521,6 +721,31 @@ pub fn repty_process(pid: u32, slave_path: &str) -> Result<ReptyReport> {
         redirected_fds.push(old_fd);
     }
 
+    // Re-register redirected TTY fds into their original epoll instances with exact events & data.
+    let epoll_ev_addr = scratch + 768;
+    let mut updated_epoll_fds = 0usize;
+    for w in &epoll_watches {
+        // On x86_64 Linux, struct epoll_event is packed 12 bytes: u32 events + u64 data.
+        let mut raw_ev = [0u8; 12];
+        raw_ev[0..4].copy_from_slice(&w.events.to_ne_bytes());
+        raw_ev[4..12].copy_from_slice(&w.data.to_ne_bytes());
+        if target.write_mem(epoll_ev_addr, &raw_ev).is_ok()
+            && target
+                .remote_syscall(
+                    libc::SYS_epoll_ctl,
+                    w.epfd as u64,
+                    libc::EPOLL_CTL_ADD as u64,
+                    w.tfd as u64,
+                    epoll_ev_addr,
+                    0,
+                    0,
+                )
+                .is_ok_and(|r| r == 0)
+        {
+            updated_epoll_fds += 1;
+        }
+    }
+
     if !tty_fds.contains(&new_fd) {
         let _ = target.remote_syscall(libc::SYS_close, new_fd as u64, 0, 0, 0, 0, 0);
     }
@@ -540,6 +765,7 @@ pub fn repty_process(pid: u32, slave_path: &str) -> Result<ReptyReport> {
         redirected_fds,
         migrated_ctty,
         copied_termios,
+        updated_epoll_fds,
     })
 }
 
@@ -1187,5 +1413,65 @@ mod tests {
         let _ = sh.kill();
         let _ = sh.wait();
         panic!("pgrp-leader cat did not exit cleanly");
+    }
+
+    #[test]
+    fn repty_transfers_live_epoll_nonblock_process_and_reregisters_epoll() {
+        let (_master_a, slave_a, _path_a) = open_test_pty();
+        let (mut master_b, slave_b, path_b) = open_test_pty();
+
+        // Mimics Node.js / Tokio / agy: non-blocking stdin monitored via epoll_wait.
+        let py_script = concat!(
+            "import os, select, sys\n",
+            "os.set_blocking(0, False)\n",
+            "ep = select.epoll()\n",
+            "ep.register(0, select.EPOLLIN)\n",
+            "buf = b\"\"\n",
+            "while True:\n",
+            "  for fd, ev in ep.poll(5.0):\n",
+            "    if ev & select.EPOLLIN:\n",
+            "      data = os.read(0, 1024)\n",
+            "      if not data: sys.exit(0)\n",
+            "      buf += data\n",
+            "      if b\"\\n\" in buf:\n",
+            "        os.write(1, b\"GOT:\" + buf)\n",
+            "        sys.exit(0)\n",
+        );
+        let mut sh = spawn_in_pty(&slave_a, &format!("python3 -u -c '{py_script}'; true"));
+        let py_pid = wait_for_child_pid(sh.id(), "python3");
+        // Wait until python3 has opened its epoll fd and registered fd 0.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if !collect_epoll_watches(py_pid, &[0]).is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            !collect_epoll_watches(py_pid, &[0]).is_empty(),
+            "expected python3 to register fd 0 in epoll"
+        );
+
+        let report = repty_process(py_pid, &path_b).expect("repty_process failed on epoll process");
+        assert!(report.migrated_ctty);
+        assert!(
+            report.updated_epoll_fds >= 1,
+            "expected epoll fd 0 to be re-registered on new PTY"
+        );
+        assert!(
+            fd_has_nonblock(py_pid, 0),
+            "expected O_NONBLOCK to be preserved on redirected fd 0"
+        );
+        drop(slave_b);
+
+        master_b.write_all(b"epoll-ok\n").unwrap();
+        master_b.flush().unwrap();
+        let out = read_master_until(&mut master_b, "GOT:epoll-ok", Duration::from_secs(2));
+        assert!(
+            out.contains("GOT:epoll-ok"),
+            "epoll process did not receive input on new PTY! got: {out:?}"
+        );
+
+        let _ = sh.wait();
     }
 }

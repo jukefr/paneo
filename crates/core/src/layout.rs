@@ -101,6 +101,77 @@ impl LayoutNode {
         }
     }
 
+    /// Replace `target` leaf with a split placing `new_pane` on `side` of `target`.
+    pub fn split_pane_on_side(
+        &mut self,
+        target: PaneId,
+        side: Direction,
+        new_pane: PaneId,
+    ) -> bool {
+        match self {
+            Self::Leaf(id) if *id == target => {
+                let old = *id;
+                let (axis, first, second) = match side {
+                    Direction::Left => (SplitAxis::Vertical, new_pane, old),
+                    Direction::Right => (SplitAxis::Vertical, old, new_pane),
+                    Direction::Up => (SplitAxis::Horizontal, new_pane, old),
+                    Direction::Down => (SplitAxis::Horizontal, old, new_pane),
+                };
+                *self = Self::Split {
+                    axis,
+                    ratio: 0.5,
+                    first: Box::new(Self::Leaf(first)),
+                    second: Box::new(Self::Leaf(second)),
+                };
+                true
+            }
+            Self::Leaf(_) => false,
+            Self::Split { first, second, .. } => {
+                first.split_pane_on_side(target, side, new_pane)
+                    || second.split_pane_on_side(target, side, new_pane)
+            }
+        }
+    }
+
+    /// Swap the positions of two panes in place without changing split ratios.
+    pub fn swap_panes(&mut self, a: PaneId, b: PaneId) -> bool {
+        if a == b || !self.contains(a) || !self.contains(b) {
+            return false;
+        }
+        self.swap_panes_inner(a, b);
+        true
+    }
+
+    fn swap_panes_inner(&mut self, a: PaneId, b: PaneId) {
+        match self {
+            Self::Leaf(id) => {
+                if *id == a {
+                    *id = b;
+                } else if *id == b {
+                    *id = a;
+                }
+            }
+            Self::Split { first, second, .. } => {
+                first.swap_panes_inner(a, b);
+                second.swap_panes_inner(a, b);
+            }
+        }
+    }
+
+    /// Detach `source` from its current split and dock it on `side` of `target`.
+    pub fn move_pane_beside(self, source: PaneId, target: PaneId, side: Direction) -> Self {
+        if source == target || !self.contains(source) || !self.contains(target) {
+            return self;
+        }
+        let (reduced, _) = self.remove_pane(source);
+        let mut tree = match reduced {
+            Some(t) => t,
+            None => return Self::Leaf(source),
+        };
+        tree.split_pane_on_side(target, side, source);
+        tree
+    }
+
     /// Remove `target` from the tree.
     pub fn remove_pane(self, target: PaneId) -> (Option<Self>, Option<PaneId>) {
         match self {
@@ -458,12 +529,28 @@ pub fn split_rect(area: Rect, axis: SplitAxis, ratio: f32, gap: u16) -> (Rect, R
 }
 
 pub fn centered_float_rect(workspace: Rect, width_pct: u16, height_pct: u16) -> Rect {
+    positioned_float_rect(workspace, width_pct, height_pct, (0, 0))
+}
+
+/// Compute a floating pane rectangle offset from center and clamped strictly inside `workspace`.
+pub fn positioned_float_rect(
+    workspace: Rect,
+    width_pct: u16,
+    height_pct: u16,
+    offset: (i16, i16),
+) -> Rect {
     let cols = ((workspace.cols as u32 * width_pct as u32) / 100)
         .clamp(12, workspace.cols.saturating_sub(2).max(4) as u32) as u16;
     let rows = ((workspace.rows as u32 * height_pct as u32) / 100)
         .clamp(6, workspace.rows.saturating_sub(2).max(3) as u32) as u16;
-    let x = workspace.x + workspace.cols.saturating_sub(cols) / 2;
-    let y = workspace.y + workspace.rows.saturating_sub(rows) / 2;
+    let cx = workspace.x as i32 + (workspace.cols.saturating_sub(cols) / 2) as i32;
+    let cy = workspace.y as i32 + (workspace.rows.saturating_sub(rows) / 2) as i32;
+    let min_x = workspace.x as i32;
+    let max_x = workspace.x as i32 + workspace.cols.saturating_sub(cols) as i32;
+    let min_y = workspace.y as i32;
+    let max_y = workspace.y as i32 + workspace.rows.saturating_sub(rows) as i32;
+    let x = (cx + offset.0 as i32).clamp(min_x, max_x) as u16;
+    let y = (cy + offset.1 as i32).clamp(min_y, max_y) as u16;
     Rect { x, y, cols, rows }
 }
 
@@ -507,5 +594,37 @@ mod tests {
         let reduced = reduced.unwrap();
         assert_eq!(reduced.pane_ids(), vec![1, 3]);
         assert_eq!(next_focus, Some(3));
+    }
+
+    #[test]
+    fn swap_panes_move_beside_and_positioned_float_clamp() {
+        let area = Rect {
+            x: 0,
+            y: 1,
+            cols: 101,
+            rows: 30,
+        };
+        let mut tree = LayoutNode::single(1);
+        tree.split_pane(1, SplitAxis::Vertical, 2);
+        tree.split_pane(2, SplitAxis::Horizontal, 3);
+
+        // Swap top-right (2) and bottom-right (3).
+        assert!(tree.swap_panes(2, 3));
+        assert_eq!(tree.pane_ids(), vec![1, 3, 2]);
+
+        // Move bottom-right (2) to left side of pane 1.
+        let moved = tree.move_pane_beside(2, 1, Direction::Left);
+        assert_eq!(moved.pane_ids(), vec![2, 1, 3]);
+        let rects = moved.compute_rects(area, 1);
+        assert_eq!(rects[0].0, 2);
+        assert_eq!(rects[0].1.x, 0);
+
+        // Floating pane offset clamps strictly inside workspace bounds.
+        let clamped_left = positioned_float_rect(area, 60, 60, (-500, -500));
+        assert_eq!(clamped_left.x, area.x);
+        assert_eq!(clamped_left.y, area.y);
+        let clamped_right = positioned_float_rect(area, 60, 60, (500, 500));
+        assert_eq!(clamped_right.x + clamped_right.cols, area.x + area.cols);
+        assert_eq!(clamped_right.y + clamped_right.rows, area.y + area.rows);
     }
 }

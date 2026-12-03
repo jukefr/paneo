@@ -30,6 +30,7 @@ impl PaletteState {
             (Action::ToggleFloat, true, "float floating scratchpad popup overlay terminal"),
             (Action::NewTab, true, "new tab window create open"),
             (Action::ToggleSessionSwitcher, true, "session switch project workspace list create"),
+            (Action::RenameSession, false, "rename session name title label current"),
             (Action::ToggleConfigPanel, true, "config settings preferences theme colors border keys"),
             (Action::ToggleZoom, true, "zoom fullscreen maximize pane"),
             (Action::EnterCopyMode, true, "copy scrollback history search select yank"),
@@ -269,6 +270,7 @@ pub enum ConfigField {
     FloatHeight,
     Mouse,
     TrimCopiedWhitespace,
+    AutoReloadBinary,
     ScrollbackLines,
     Shell,
     KeyPreset,
@@ -280,7 +282,7 @@ pub enum ConfigField {
 }
 
 impl ConfigField {
-    pub const ALL: [ConfigField; 16] = [
+    pub const ALL: [ConfigField; 17] = [
         ConfigField::ThemePreset,
         ConfigField::PaneFrames,
         ConfigField::BorderStyle,
@@ -289,6 +291,7 @@ impl ConfigField {
         ConfigField::FloatHeight,
         ConfigField::Mouse,
         ConfigField::TrimCopiedWhitespace,
+        ConfigField::AutoReloadBinary,
         ConfigField::ScrollbackLines,
         ConfigField::Shell,
         ConfigField::KeyPreset,
@@ -309,6 +312,7 @@ impl ConfigField {
             | ConfigField::FloatHeight => ConfigSection::Appearance,
             ConfigField::Mouse
             | ConfigField::TrimCopiedWhitespace
+            | ConfigField::AutoReloadBinary
             | ConfigField::ScrollbackLines
             | ConfigField::Shell => ConfigSection::Behavior,
             ConfigField::KeyPreset
@@ -330,6 +334,7 @@ impl ConfigField {
             ConfigField::FloatHeight => "Float height",
             ConfigField::Mouse => "Mouse support",
             ConfigField::TrimCopiedWhitespace => "Trim copied whitespace",
+            ConfigField::AutoReloadBinary => "Auto-reload on update",
             ConfigField::ScrollbackLines => "Scrollback lines",
             ConfigField::Shell => "Default shell",
             ConfigField::KeyPreset => "Keybinding preset",
@@ -353,6 +358,7 @@ impl ConfigField {
             self,
             ConfigField::Mouse
                 | ConfigField::TrimCopiedWhitespace
+                | ConfigField::AutoReloadBinary
                 | ConfigField::LeaderOpensPalette
                 | ConfigField::DirectChords
                 | ConfigField::WhichKeyPopup
@@ -360,8 +366,9 @@ impl ConfigField {
     }
 }
 
-const THEME_PRESETS: [&str; 5] = [
+const THEME_PRESETS: [&str; 6] = [
     "adaptive",
+    "dracula",
     "catppuccin-mocha",
     "tokyo-night",
     "gruvbox-dark",
@@ -520,6 +527,9 @@ impl ConfigPanelState {
                 self.draft.general.trim_copied_whitespace =
                     !self.draft.general.trim_copied_whitespace;
             }
+            ConfigField::AutoReloadBinary => {
+                self.draft.general.auto_reload_binary = !self.draft.general.auto_reload_binary;
+            }
             ConfigField::ScrollbackLines => {
                 let cur = self.draft.general.scrollback_lines;
                 let idx = SCROLLBACK_PRESETS
@@ -601,6 +611,7 @@ impl ConfigPanelState {
             ConfigField::TrimCopiedWhitespace => {
                 bool_badge(self.draft.general.trim_copied_whitespace)
             }
+            ConfigField::AutoReloadBinary => bool_badge(self.draft.general.auto_reload_binary),
             ConfigField::ScrollbackLines => self.draft.general.scrollback_lines.to_string(),
             ConfigField::Shell => {
                 if self.draft.general.shell.is_empty() {
@@ -632,12 +643,28 @@ fn bool_badge(v: bool) -> String {
 }
 
 #[derive(Debug, Clone)]
+pub struct RenameSessionState {
+    pub input: String,
+    pub error: Option<String>,
+}
+
+impl RenameSessionState {
+    pub fn new(current_name: String) -> Self {
+        Self {
+            input: current_name,
+            error: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub enum ClientMode {
     Normal,
     Leader,
     PassthroughLocked,
     CommandPalette(PaletteState),
     SessionSwitcher(SwitcherState),
+    RenameSession(RenameSessionState),
     ConfigPanel(Box<ConfigPanelState>),
     CopyMode(CopyModeState),
 }
@@ -650,6 +677,7 @@ impl ClientMode {
             ClientMode::PassthroughLocked => "LOCKED",
             ClientMode::CommandPalette(_) => "PALETTE",
             ClientMode::SessionSwitcher(_) => "SESSIONS",
+            ClientMode::RenameSession(_) => "RENAME",
             ClientMode::ConfigPanel(p) if p.first_launch_wizard => "SETUP",
             ClientMode::ConfigPanel(_) => "CONFIG",
             ClientMode::CopyMode(_) => "COPY",

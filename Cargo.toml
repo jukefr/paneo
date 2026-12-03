@@ -51,7 +51,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "A modern, terminal-native multiplexer with floating panes, a command palette, and collision-free keybindings."
+description = "Split your terminal into panes, tabs, and movable floating windows, and keep everything running even if you close it."
 
 [[bin]]
 name = "paneo"

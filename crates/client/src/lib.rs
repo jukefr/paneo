@@ -130,11 +130,36 @@ pub async fn run_attach(
 
     // Wait for server handshake before entering alternate screen so errors print cleanly.
     let first: ServerMessage = read_frame(&mut reader).await?;
-    match first {
-        ServerMessage::Attached { .. } => {}
+    let initial_session_name = match first {
+        ServerMessage::Attached { session_name, .. } => session_name,
         ServerMessage::Error { message } => bail!("{message}"),
         other => bail!("unexpected handshake response: {other:?}"),
-    }
+    };
+
+    // Spawn a dedicated reader task so `read_frame` is never cancelled mid-frame by `tokio::select!`.
+    // Cancelling `read_exact` inside `select!` corrupts the length-prefixed framing stream.
+    let (server_tx, mut server_rx) = mpsc::channel::<std::result::Result<ServerMessage, String>>(128);
+    let reader_task = tokio::spawn(async move {
+        loop {
+            match read_frame::<_, ServerMessage>(&mut reader).await {
+                Ok(msg) => {
+                    let is_terminal = matches!(
+                        msg,
+                        ServerMessage::Detached { .. }
+                            | ServerMessage::ServerReloading { .. }
+                            | ServerMessage::Error { .. }
+                    );
+                    if server_tx.send(Ok(msg)).await.is_err() || is_terminal {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = server_tx.send(Err(e.to_string())).await;
+                    break;
+                }
+            }
+        }
+    });
 
     let mut term_guard = TerminalGuard::enter()?;
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -186,37 +211,47 @@ pub async fn run_attach(
         }
     }
 
+    let mut last_known_session = initial_session_name;
+    let mut unexpected_disconnect = false;
+
     loop {
         tokio::select! {
-            server_msg = read_frame::<_, ServerMessage>(&mut reader) => {
-                match server_msg {
-                    Ok(ServerMessage::Render(frame)) => {
+            maybe_server = server_rx.recv() => {
+                match maybe_server {
+                    Some(Ok(ServerMessage::Render(frame))) => {
                         term_guard.set_mouse(frame.mouse_tracking);
+                        if let Some(ref title) = frame.title
+                            && let Some(rest) = title.strip_prefix("paneo · ")
+                            && let Some((sname, _)) = rest.split_once(" — ")
+                        {
+                            last_known_session = sname.to_string();
+                        }
                         renderer.render(&mut stdout, &frame)?;
                     }
-                    Ok(ServerMessage::Passthrough(ev)) => {
+                    Some(Ok(ServerMessage::Passthrough(ev))) => {
                         renderer.emit_passthrough(&mut stdout, &ev)?;
                     }
-                    Ok(ServerMessage::Detached { reason }) => {
+                    Some(Ok(ServerMessage::Detached { reason })) => {
                         outcome = AttachOutcome::Detached(Some(reason));
                         break;
                     }
-                    Ok(ServerMessage::ServerReloading {
+                    Some(Ok(ServerMessage::ServerReloading {
                         binary_path,
                         session_name,
-                    }) => {
+                    })) => {
                         outcome = AttachOutcome::Reexec {
                             binary_path,
                             session_name,
                         };
                         break;
                     }
-                    Ok(ServerMessage::Error { message }) => {
+                    Some(Ok(ServerMessage::Error { message })) => {
                         outcome = AttachOutcome::Detached(Some(format!("error: {message}")));
                         break;
                     }
-                    Ok(_) => {}
-                    Err(_) => {
+                    Some(Ok(_)) => {}
+                    Some(Err(_)) | None => {
+                        unexpected_disconnect = true;
                         outcome = AttachOutcome::Detached(Some("disconnected from daemon".to_string()));
                         break;
                     }
@@ -266,9 +301,28 @@ pub async fn run_attach(
         }
     }
 
+    reader_task.abort();
     stop_flag.store(true, Ordering::Relaxed);
     drop(term_guard);
     let _ = input_thread.join();
+
+    // If the socket closed unexpectedly right as the daemon hot-reloaded (racing ServerReloading),
+    // verify whether the daemon is immediately reachable and seamlessly re-exec back into our session.
+    if unexpected_disconnect {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        if rpc_call(socket_path, "server.ping", serde_json::json!({}))
+            .await
+            .is_ok()
+            && let Ok(exe) = std::env::current_exe()
+        {
+            let s = exe.to_string_lossy();
+            let bin = s.strip_suffix(" (deleted)").unwrap_or(&s).to_string();
+            return Ok(AttachOutcome::Reexec {
+                binary_path: bin,
+                session_name: last_known_session,
+            });
+        }
+    }
 
     Ok(outcome)
 }
