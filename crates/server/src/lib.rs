@@ -1082,6 +1082,19 @@ fn handle_json_rpc(
                 Err(msg) => (JsonRpcResponse::err(id, -32000, msg), Vec::new()),
             }
         }
+        "tab.rename" => {
+            let session = req.params.get("session").and_then(|v| v.as_str());
+            let Some(name) = req.params.get("name").and_then(|v| v.as_str()) else {
+                return (
+                    JsonRpcResponse::err(id, -32602, "missing required param 'name'"),
+                    Vec::new(),
+                );
+            };
+            match state.execute_ctl_action(session, Action::RenameTab(name.to_string())) {
+                Ok(eff) => (JsonRpcResponse::ok(id, serde_json::json!({ "ok": true })), eff),
+                Err(msg) => (JsonRpcResponse::err(id, -32000, msg), Vec::new()),
+            }
+        }
         "action.run" => {
             let session = req.params.get("session").and_then(|v| v.as_str());
             let Some(act_str) = req.params.get("action").and_then(|v| v.as_str()) else {

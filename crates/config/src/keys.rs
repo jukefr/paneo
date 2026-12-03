@@ -109,8 +109,25 @@ impl KeyBindings {
                 ("alt+shift+s", Action::ToggleSessionSwitcher),
                 ("alt+shift+,", Action::ToggleConfigPanel),
                 ("alt+shift+t", Action::NewTab),
+                ("alt+shift+x", Action::CloseTab),
+                ("alt+shift+r", Action::RenameTabPrompt),
                 ("alt+shift+w", Action::ClosePane),
                 ("alt+shift+z", Action::ToggleZoom),
+                ("alt+shift+o", Action::FocusNextPane),
+                ("alt+shift+d", Action::Detach),
+                ("alt+shift+n", Action::NewSession(None)),
+                ("alt+shift+e", Action::RenameSession),
+                ("alt+shift+c", Action::EnterCopyMode),
+                ("alt+shift+y", Action::YankLastCommandOutput),
+                ("alt+1", Action::SelectTab(0)),
+                ("alt+2", Action::SelectTab(1)),
+                ("alt+3", Action::SelectTab(2)),
+                ("alt+4", Action::SelectTab(3)),
+                ("alt+5", Action::SelectTab(4)),
+                ("alt+6", Action::SelectTab(5)),
+                ("alt+7", Action::SelectTab(6)),
+                ("alt+8", Action::SelectTab(7)),
+                ("alt+9", Action::SelectTab(8)),
             ];
             for (k, act) in defaults {
                 direct.insert(parse_key(k)?, act);
@@ -133,9 +150,14 @@ impl KeyBindings {
                 ("z", Action::ToggleZoom),
                 ("f", Action::ToggleFloat),
                 ("c", Action::NewTab),
+                ("&", Action::CloseTab),
                 ("n", Action::NextTab),
                 ("p", Action::PrevTab),
+                ("e", Action::RenameTabPrompt),
+                ("shift+r", Action::RenameTabPrompt),
                 ("s", Action::ToggleSessionSwitcher),
+                ("$", Action::RenameSession),
+                ("o", Action::FocusNextPane),
                 (":", Action::ToggleCommandPalette),
                 (",", Action::ToggleConfigPanel),
                 ("[", Action::EnterCopyMode),
@@ -226,10 +248,16 @@ impl KeyBindings {
                 ("z", Action::ToggleZoom),
                 ("f", Action::ToggleFloat),
                 ("t", Action::NewTab),
+                ("shift+x", Action::CloseTab),
+                ("e", Action::RenameTabPrompt),
+                ("shift+r", Action::RenameTabPrompt),
                 ("n", Action::NextTab),
                 ("b", Action::PrevTab),
+                ("o", Action::FocusNextPane),
                 ("p", Action::ToggleCommandPalette),
                 ("w", Action::ToggleSessionSwitcher),
+                ("shift+n", Action::NewSession(None)),
+                ("$", Action::RenameSession),
                 (",", Action::ToggleConfigPanel),
                 ("[", Action::EnterCopyMode),
                 ("y", Action::YankLastCommandOutput),
@@ -396,6 +424,13 @@ pub fn normalize_key(key: &KeyEvent) -> KeyEvent {
             modifiers.shift = true;
             KeyCode::Char(',')
         }
+        // On layouts like AZERTY where digits require Shift, Alt+Shift+<digit> produces a digit
+        // char with shift=true, whereas on QWERTY Shift+1 produces '!'. Strip shift on Alt+<digit>
+        // so Alt+1..9 tab switching works uniformly across keyboard layouts.
+        KeyCode::Char(c) if c.is_ascii_digit() && modifiers.alt && !modifiers.ctrl => {
+            modifiers.shift = false;
+            KeyCode::Char(c)
+        }
         other => other,
     };
     KeyEvent { code, modifiers }
@@ -547,10 +582,12 @@ pub const ALL_ACTION_NAMES: &[&str] = &[
     "toggle_float",
     "new_tab",
     "close_tab",
+    "rename_tab",
     "next_tab",
     "prev_tab",
     "command_palette",
     "session_switcher",
+    "new_session",
     "rename_session",
     "config_panel",
     "copy_mode",
@@ -595,11 +632,13 @@ pub fn parse_action(raw: &str) -> Result<Action, ConfigError> {
         "toggle_float" | "float" | "scratchpad" => Action::ToggleFloat,
         "new_tab" => Action::NewTab,
         "close_tab" => Action::CloseTab,
+        "rename_tab" => Action::RenameTabPrompt,
         "next_tab" => Action::NextTab,
         "prev_tab" => Action::PrevTab,
         "detach" => Action::Detach,
         "command_palette" | "toggle_command_palette" => Action::ToggleCommandPalette,
         "session_switcher" | "toggle_session_switcher" => Action::ToggleSessionSwitcher,
+        "new_session" => Action::NewSession(None),
         "rename_session" => Action::RenameSession,
         "config_panel" | "settings" | "toggle_config_panel" => Action::ToggleConfigPanel,
         "copy_mode" | "enter_copy_mode" => Action::EnterCopyMode,
@@ -650,5 +689,63 @@ mod tests {
 
         let f12 = parse_key("f12").unwrap();
         assert_eq!(f12.code, KeyCode::F(12));
+    }
+
+    #[test]
+    fn default_direct_shortcuts_cover_detach_tabs_rename_and_copy() {
+        let cfg = crate::Config::default();
+        assert_eq!(
+            cfg.keys.lookup_direct(&parse_key("alt+shift+d").unwrap()),
+            Some(&Action::Detach)
+        );
+        assert_eq!(
+            cfg.keys.lookup_direct(&parse_key("alt+shift+r").unwrap()),
+            Some(&Action::RenameTabPrompt)
+        );
+        assert_eq!(
+            cfg.keys.lookup_direct(&parse_key("alt+shift+x").unwrap()),
+            Some(&Action::CloseTab)
+        );
+        assert_eq!(
+            cfg.keys.lookup_direct(&parse_key("alt+shift+n").unwrap()),
+            Some(&Action::NewSession(None))
+        );
+        assert_eq!(
+            cfg.keys.lookup_direct(&parse_key("alt+shift+e").unwrap()),
+            Some(&Action::RenameSession)
+        );
+        assert_eq!(
+            cfg.keys.lookup_direct(&parse_key("alt+shift+c").unwrap()),
+            Some(&Action::EnterCopyMode)
+        );
+        assert_eq!(
+            cfg.keys.lookup_direct(&parse_key("alt+shift+y").unwrap()),
+            Some(&Action::YankLastCommandOutput)
+        );
+        assert_eq!(
+            cfg.keys.lookup_direct(&parse_key("alt+shift+o").unwrap()),
+            Some(&Action::FocusNextPane)
+        );
+        assert_eq!(
+            cfg.keys.lookup_direct(&parse_key("alt+1").unwrap()),
+            Some(&Action::SelectTab(0))
+        );
+        assert_eq!(
+            cfg.keys.lookup_direct(&parse_key("alt+9").unwrap()),
+            Some(&Action::SelectTab(8))
+        );
+        // AZERTY-style shifted digit with Alt still resolves to Alt+2.
+        assert_eq!(
+            cfg.keys.lookup_direct(&KeyEvent {
+                code: KeyCode::Char('2'),
+                modifiers: KeyModifiers {
+                    alt: true,
+                    shift: true,
+                    ctrl: false,
+                    super_key: false,
+                },
+            }),
+            Some(&Action::SelectTab(1))
+        );
     }
 }

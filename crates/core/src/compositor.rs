@@ -10,7 +10,7 @@ use unicode_width::UnicodeWidthChar;
 use crate::layout::DividerHit;
 use crate::overlay::{
     ClientMode, ConfigField, ConfigPanelState, ConfigSection, CopyModeState, PaletteState,
-    RenameSessionState, SwitcherState, UpdatePromptPhase, UpdatePromptState,
+    SwitcherState, UpdatePromptPhase, UpdatePromptState,
 };
 
 pub struct PaneRenderInput<'a> {
@@ -408,10 +408,27 @@ pub fn compose_frame(ctx: ComposeContext<'_>) -> ComposedFrame {
             );
         }
         ClientMode::RenameSession(rename) => {
-            draw_rename_session(
+            draw_rename_modal(
                 &mut canvas,
                 work,
-                rename,
+                " Rename Session ",
+                "◆ ",
+                &rename.input,
+                rename.error.as_deref(),
+                theme,
+                border_chars,
+                &mut cursor,
+                &mut modal_hitboxes,
+            );
+        }
+        ClientMode::RenameTab(rename) => {
+            draw_rename_modal(
+                &mut canvas,
+                work,
+                " Rename Tab ",
+                "◫ ",
+                &rename.input,
+                rename.error.as_deref(),
                 theme,
                 border_chars,
                 &mut cursor,
@@ -911,6 +928,7 @@ fn draw_status_bar(
         ClientMode::CommandPalette(_)
         | ClientMode::SessionSwitcher(_)
         | ClientMode::RenameSession(_)
+        | ClientMode::RenameTab(_)
         | ClientMode::ConfigPanel(_)
         | ClientMode::UpdatePrompt(_) => theme.accent,
     };
@@ -1502,10 +1520,14 @@ fn draw_session_switcher(
     };
 }
 
-fn draw_rename_session(
+#[allow(clippy::too_many_arguments)]
+fn draw_rename_modal(
     canvas: &mut Canvas,
     work: Rect,
-    rename: &RenameSessionState,
+    title: &str,
+    icon: &str,
+    input: &str,
+    error: Option<&str>,
     theme: &ResolvedTheme,
     border_chars: BorderChars,
     cursor_out: &mut CursorState,
@@ -1532,7 +1554,7 @@ fn draw_rename_session(
         border_chars,
         theme.accent,
         theme.overlay_bg,
-        Some(" Rename Session "),
+        Some(title),
         theme.accent,
         true,
     );
@@ -1546,7 +1568,7 @@ fn draw_rename_session(
         inner.x,
         inner.y,
         inner.cols,
-        "◆ ",
+        icon,
         theme.accent,
         theme.overlay_bg,
         cell_flags::BOLD,
@@ -1555,7 +1577,7 @@ fn draw_rename_session(
         inner.x + prompt_w,
         inner.y,
         inner.cols.saturating_sub(prompt_w),
-        &rename.input,
+        input,
         theme.overlay_fg,
         theme.overlay_bg,
         cell_flags::BOLD,
@@ -1575,8 +1597,8 @@ fn draw_rename_session(
         );
     }
 
-    let (foot_text, foot_fg, foot_flags) = if let Some(err) = &rename.error {
-        (err.as_str(), theme.mode_locked, cell_flags::BOLD)
+    let (foot_text, foot_fg, foot_flags) = if let Some(err) = error {
+        (err, theme.mode_locked, cell_flags::BOLD)
     } else {
         (
             "Enter rename · Ctrl+U clear · Esc cancel",

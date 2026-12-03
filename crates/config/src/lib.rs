@@ -286,6 +286,14 @@ which_key_popup = true
 # "alt+shift+f" = "toggle_float"
 # "alt+shift+," = "config_panel"
 # "alt+shift+t" = "new_tab"
+# "alt+shift+x" = "close_tab"
+# "alt+shift+r" = "rename_tab"
+# "alt+shift+d" = "detach"
+# "alt+shift+n" = "new_session"
+# "alt+shift+e" = "rename_session"
+# "alt+shift+c" = "copy_mode"
+# "alt+shift+y" = "yank_last_output"
+# "alt+1" = "tab_1"
 
 # Override or add leader bindings (pressed after leader key):
 [keys.leader_map]

@@ -30,12 +30,14 @@ impl PaletteState {
             (Action::ToggleFloat, true, "float floating scratchpad popup overlay terminal"),
             (Action::NewTab, true, "new tab window create open"),
             (Action::ToggleSessionSwitcher, true, "session switch project workspace list create"),
+            (Action::NewSession(None), false, "new create session workspace"),
             (Action::RenameSession, false, "rename session name title label current"),
             (Action::ToggleConfigPanel, true, "config settings preferences theme colors border keys"),
             (Action::ToggleZoom, true, "zoom fullscreen maximize pane"),
             (Action::EnterCopyMode, true, "copy scrollback history search select yank"),
             (Action::ClosePane, true, "close kill exit pane"),
             (Action::Detach, true, "detach disconnect background leave session"),
+            (Action::RenameTabPrompt, false, "rename tab name title label window current"),
             (Action::NextTab, false, "next tab right switch window"),
             (Action::PrevTab, false, "previous prev tab left switch window"),
             (Action::CloseTab, false, "close kill tab window"),
@@ -667,6 +669,21 @@ impl RenameSessionState {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct RenameTabState {
+    pub input: String,
+    pub error: Option<String>,
+}
+
+impl RenameTabState {
+    pub fn new(current_name: String) -> Self {
+        Self {
+            input: current_name,
+            error: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateInfo {
     pub current_version: String,
@@ -716,6 +733,7 @@ pub enum ClientMode {
     CommandPalette(PaletteState),
     SessionSwitcher(SwitcherState),
     RenameSession(RenameSessionState),
+    RenameTab(RenameTabState),
     ConfigPanel(Box<ConfigPanelState>),
     UpdatePrompt(Box<UpdatePromptState>),
     CopyMode(CopyModeState),
@@ -730,6 +748,7 @@ impl ClientMode {
             ClientMode::CommandPalette(_) => "PALETTE",
             ClientMode::SessionSwitcher(_) => "SESSIONS",
             ClientMode::RenameSession(_) => "RENAME",
+            ClientMode::RenameTab(_) => "RENAME TAB",
             ClientMode::ConfigPanel(p) if p.first_launch_wizard => "SETUP",
             ClientMode::ConfigPanel(_) => "CONFIG",
             ClientMode::UpdatePrompt(_) => "UPDATE",

@@ -168,6 +168,8 @@ enum CtlCmd {
     },
     /// Open a new tab in the session.
     NewTab,
+    /// Rename the active tab in the session.
+    RenameTab { name: String },
     /// Send literal keystrokes to the active pane.
     SendKeys { text: String },
     /// Execute any named paneo action (e.g. toggle_float, toggle_zoom, reload_config).
@@ -388,6 +390,10 @@ async fn main() -> Result<()> {
                     }),
                 ),
                 CtlCmd::NewTab => ("tab.new", serde_json::json!({ "session": session })),
+                CtlCmd::RenameTab { name } => (
+                    "tab.rename",
+                    serde_json::json!({ "session": session, "name": name }),
+                ),
                 CtlCmd::SendKeys { text } => (
                     "pane.send_keys",
                     serde_json::json!({ "session": session, "keys": text }),

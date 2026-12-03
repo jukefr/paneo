@@ -24,8 +24,8 @@ use crate::compositor::{
 };
 use crate::layout::{DividerHit, LayoutNode, centered_float_rect, positioned_float_rect};
 use crate::overlay::{
-    ClientMode, ConfigPanelState, CopyModeState, PaletteState, RenameSessionState, SwitcherState,
-    UpdatePromptPhase, UpdatePromptState,
+    ClientMode, ConfigPanelState, CopyModeState, PaletteState, RenameSessionState, RenameTabState,
+    SwitcherState, UpdatePromptPhase, UpdatePromptState,
 };
 pub use crate::overlay::UpdateInfo;
 use crate::snapshot::{PaneSnapshot, PaneoSnapshot, SessionSnapshot, TabSnapshot};
@@ -205,6 +205,7 @@ pub struct ClientView {
     drag: Option<DragState>,
     selection: Option<MouseSelection>,
     last_click: Option<ClickTracker>,
+    last_tab_click: Option<(usize, Instant)>,
 }
 
 pub struct PaneoState {
@@ -1006,6 +1007,7 @@ impl PaneoState {
                 drag: None,
                 selection: None,
                 last_click: None,
+                last_tab_click: None,
             },
         );
 
@@ -1125,6 +1127,12 @@ impl PaneoState {
                 self.dirty = true;
                 Vec::new()
             }
+            ClientMode::RenameTab(r) => {
+                r.input.push_str(text.trim_matches(['\r', '\n']));
+                r.error = None;
+                self.dirty = true;
+                Vec::new()
+            }
             ClientMode::ConfigPanel(panel) => {
                 if let Some(buf) = &mut panel.editing_text {
                     buf.push_str(&text);
@@ -1204,6 +1212,7 @@ impl PaneoState {
             ClientMode::RenameSession(rename) => {
                 self.handle_rename_session_key(client_id, rename, key)
             }
+            ClientMode::RenameTab(rename) => self.handle_rename_tab_key(client_id, rename, key),
             ClientMode::ConfigPanel(panel) => {
                 self.handle_config_panel_key(client_id, *panel, key)
             }
@@ -1265,7 +1274,7 @@ impl PaneoState {
             ClientMode::SessionSwitcher(switcher) => {
                 return self.handle_switcher_mouse(client_id, switcher, ev);
             }
-            ClientMode::RenameSession(_) => {
+            ClientMode::RenameSession(_) | ClientMode::RenameTab(_) => {
                 if matches!(ev.kind, MouseEventKind::Down(MouseButton::Left))
                     && self
                         .clients
@@ -1451,10 +1460,29 @@ impl PaneoState {
             _ => {}
         }
 
-        // 2. Click on status bar tab switches tab immediately.
+        // 2. Click on status bar tab switches tab immediately (double-click renames it).
         if matches!(ev.kind, MouseEventKind::Down(MouseButton::Left)) {
             for hb in &hitboxes {
                 if ev.row == hb.row && ev.col >= hb.x_start && ev.col < hb.x_end {
+                    let is_double = self.clients.get_mut(&client_id).is_some_and(|c| {
+                        let now = Instant::now();
+                        let matched = c.last_tab_click.is_some_and(|(prev_idx, at)| {
+                            prev_idx == hb.tab_index
+                                && now.duration_since(at) <= Duration::from_millis(450)
+                        });
+                        c.last_tab_click = if matched {
+                            None
+                        } else {
+                            Some((hb.tab_index, now))
+                        };
+                        matched
+                    });
+                    if is_double {
+                        let mut eff =
+                            self.execute_action(client_id, Action::SelectTab(hb.tab_index));
+                        eff.extend(self.execute_action(client_id, Action::RenameTabPrompt));
+                        return eff;
+                    }
                     return self.execute_action(client_id, Action::SelectTab(hb.tab_index));
                 }
             }
@@ -1979,13 +2007,29 @@ impl PaneoState {
                 }
             }
             Action::RenameTab(name) => {
-                if !name.trim().is_empty()
+                let trimmed = name.trim();
+                if !trimmed.is_empty()
                     && let Some(s) = self.sessions.get_mut(&session_id)
                     && let Some(t) = s.tabs.get_mut(tab_idx)
                 {
-                    t.name = name.trim().to_string();
+                    t.name = trimmed.to_string();
+                    if let Some(c) = self.clients.get_mut(&client_id) {
+                        c.toast = Some(format!("Renamed tab to '{trimmed}'"));
+                    }
                     self.dirty = true;
                 }
+            }
+            Action::RenameTabPrompt => {
+                let cur_name = self
+                    .sessions
+                    .get(&session_id)
+                    .and_then(|s| s.tabs.get(tab_idx))
+                    .map(|t| t.name.clone())
+                    .unwrap_or_default();
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.mode = ClientMode::RenameTab(RenameTabState::new(cur_name));
+                }
+                self.dirty = true;
             }
             Action::NewSession(name) => {
                 let cwd = self
@@ -2278,6 +2322,19 @@ impl PaneoState {
                 }
                 self.dirty = true;
                 Ok(vec![spawn])
+            }
+            Action::RenameTab(name) => {
+                let trimmed = name.trim();
+                if trimmed.is_empty() {
+                    return Err("tab name cannot be empty".to_string());
+                }
+                if let Some(s) = self.sessions.get_mut(&session_id)
+                    && let Some(t) = s.tabs.get_mut(tab_idx)
+                {
+                    t.name = trimmed.to_string();
+                    self.dirty = true;
+                }
+                Ok(Vec::new())
             }
             Action::ReloadConfig => Ok(vec![CoreEffect::ReloadConfig]),
             Action::ReloadServer => Ok(vec![CoreEffect::ReloadServer { binary_path: None }]),
@@ -3077,6 +3134,72 @@ impl PaneoState {
 
         if let Some(c) = self.clients.get_mut(&client_id) {
             c.mode = ClientMode::RenameSession(rename);
+        }
+        self.dirty = true;
+        Vec::new()
+    }
+
+    fn handle_rename_tab_key(
+        &mut self,
+        client_id: ClientId,
+        mut rename: RenameTabState,
+        key: KeyEvent,
+    ) -> Vec<CoreEffect> {
+        match key.code {
+            KeyCode::Esc => {
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.mode = ClientMode::Normal;
+                }
+                self.dirty = true;
+                return Vec::new();
+            }
+            KeyCode::Enter => {
+                let trimmed = rename.input.trim().to_string();
+                let Some((sid, tab_idx)) = self
+                    .clients
+                    .get(&client_id)
+                    .map(|c| (c.session_id, c.active_tab))
+                else {
+                    return Vec::new();
+                };
+                if trimmed.is_empty() {
+                    rename.error = Some("Tab name cannot be empty".to_string());
+                } else {
+                    if let Some(s) = self.sessions.get_mut(&sid)
+                        && let Some(t) = s.tabs.get_mut(tab_idx)
+                    {
+                        t.name = trimmed.clone();
+                    }
+                    if let Some(c) = self.clients.get_mut(&client_id) {
+                        c.mode = ClientMode::Normal;
+                        c.toast = Some(format!("Renamed tab to '{trimmed}'"));
+                    }
+                    self.dirty = true;
+                    return Vec::new();
+                }
+            }
+            KeyCode::Backspace => {
+                rename.input.pop();
+                rename.error = None;
+            }
+            KeyCode::Char('u') if key.modifiers.ctrl => {
+                rename.input.clear();
+                rename.error = None;
+            }
+            KeyCode::Char(ch) if !key.modifiers.ctrl && !key.modifiers.alt => {
+                let c_out = if key.modifiers.shift {
+                    ch.to_ascii_uppercase()
+                } else {
+                    ch
+                };
+                rename.input.push(c_out);
+                rename.error = None;
+            }
+            _ => {}
+        }
+
+        if let Some(c) = self.clients.get_mut(&client_id) {
+            c.mode = ClientMode::RenameTab(rename);
         }
         self.dirty = true;
         Vec::new()
@@ -4902,5 +5025,146 @@ mod tests {
             e,
             CoreEffect::InstallUpdate { info: i } if i.tag == "v0.1.0-alpha.2"
         )));
+    }
+
+    #[test]
+    fn rename_tab_and_new_direct_keybinds_work() {
+        use paneo_protocol::KeyModifiers;
+
+        let mut state = PaneoState::new(Config::default());
+        let size = Size { cols: 100, rows: 30 };
+        let (cid, sid, _, _) = state
+            .attach_client(Some("work".into()), true, size, None)
+            .unwrap();
+
+        // Create a second tab, jump back to tab 1 via Alt+1, then tab 2 via Alt+2.
+        let _ = state.execute_action(cid, Action::NewTab);
+        assert_eq!(state.clients[&cid].active_tab, 1);
+
+        let _ = state.handle_key(
+            cid,
+            KeyEvent {
+                code: KeyCode::Char('1'),
+                modifiers: KeyModifiers {
+                    alt: true,
+                    ..KeyModifiers::NONE
+                },
+            },
+        );
+        assert_eq!(state.clients[&cid].active_tab, 0);
+
+        let _ = state.handle_key(
+            cid,
+            KeyEvent {
+                code: KeyCode::Char('2'),
+                modifiers: KeyModifiers {
+                    alt: true,
+                    ..KeyModifiers::NONE
+                },
+            },
+        );
+        assert_eq!(state.clients[&cid].active_tab, 1);
+
+        // Press Alt+Shift+R to open Rename Tab modal.
+        let _ = state.handle_key(
+            cid,
+            KeyEvent {
+                code: KeyCode::Char('R'),
+                modifiers: KeyModifiers {
+                    alt: true,
+                    shift: true,
+                    ..KeyModifiers::NONE
+                },
+            },
+        );
+        assert!(matches!(state.clients[&cid].mode, ClientMode::RenameTab(_)));
+
+        // Ctrl+U clears input; Enter rejects empty name.
+        let _ = state.handle_key(
+            cid,
+            KeyEvent {
+                code: KeyCode::Char('u'),
+                modifiers: KeyModifiers {
+                    ctrl: true,
+                    ..KeyModifiers::NONE
+                },
+            },
+        );
+        let _ = state.handle_key(
+            cid,
+            KeyEvent {
+                code: KeyCode::Enter,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert!(matches!(
+            &state.clients[&cid].mode,
+            ClientMode::RenameTab(r) if r.error.is_some()
+        ));
+
+        // Type "api" and press Enter.
+        for ch in "api".chars() {
+            let _ = state.handle_key(
+                cid,
+                KeyEvent {
+                    code: KeyCode::Char(ch),
+                    modifiers: KeyModifiers::NONE,
+                },
+            );
+        }
+        let _ = state.handle_key(
+            cid,
+            KeyEvent {
+                code: KeyCode::Enter,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert!(matches!(state.clients[&cid].mode, ClientMode::Normal));
+        assert_eq!(state.sessions[&sid].tabs[1].name, "api");
+
+        // Render and double-click tab 1 in the status bar -> switches & opens Rename Tab modal.
+        let _ = state.render_client(cid);
+        let tab0_hb = state.clients[&cid].tab_hitboxes[0];
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            col: tab0_hb.x_start,
+            row: tab0_hb.row,
+            modifiers: KeyModifiers::NONE,
+        };
+        let _ = state.handle_mouse(cid, click);
+        assert_eq!(state.clients[&cid].active_tab, 0);
+        assert!(matches!(state.clients[&cid].mode, ClientMode::Normal));
+        let _ = state.handle_mouse(cid, click);
+        assert!(matches!(state.clients[&cid].mode, ClientMode::RenameTab(_)));
+        let _ = state.handle_key(
+            cid,
+            KeyEvent {
+                code: KeyCode::Esc,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+
+        // Press Alt+Shift+D -> detaches cleanly.
+        let detach_eff = state.handle_key(
+            cid,
+            KeyEvent {
+                code: KeyCode::Char('D'),
+                modifiers: KeyModifiers {
+                    alt: true,
+                    shift: true,
+                    ..KeyModifiers::NONE
+                },
+            },
+        );
+        assert!(detach_eff.iter().any(|e| matches!(
+            e,
+            CoreEffect::DetachClient { client_id, .. } if *client_id == cid
+        )));
+
+        // Headless ctl rename-tab works too.
+        let _ = state
+            .execute_ctl_action(Some("work"), Action::RenameTab("logs".into()))
+            .unwrap();
+        assert_eq!(state.sessions[&sid].tabs[0].name, "logs");
     }
 }

@@ -80,20 +80,28 @@ paneo kill-server            # stop the background service
 
 | Action | Shortcut |
 | --- | --- |
-| Open command palette (search all commands, rename session, etc.) | `Ctrl+Space` (or `Alt+Shift+P`) |
+| Open command palette (search all commands, check updates, etc.) | `Ctrl+Space` (or `Alt+Shift+P`) |
 | Swap or dock tiled panes (Hyprland-style) | `Ctrl + click & drag` onto another pane |
 | Move floating pop-up pane | `Ctrl + click & drag` on floating pane |
 | Resize split divider | Drag divider border, or `Ctrl+Alt+← / ↓ / ↑ / →` |
-| Focus pane left / down / up / right | `Alt+Shift+← / ↓ / ↑ / →` (or click pane) |
+| Focus pane left / down / up / right | `Alt+Shift+← / ↓ / ↑ / →` (or click pane, `Alt+Shift+O` cycle next) |
 | Split pane right | `Alt+Shift+Enter` |
 | Split pane down | `Alt+Shift+\` |
 | Toggle floating pop-up pane | `Alt+Shift+F` |
-| Open config panel | `Alt+Shift+,` |
-| Open session switcher | `Alt+Shift+S` |
-| New tab | `Alt+Shift+T` |
-| Previous / next tab | `Alt+Shift+PgUp / PgDn` (or `Alt+Shift+[ / ]`, or click tab) |
 | Toggle pane zoom | `Alt+Shift+Z` |
 | Close active pane | `Alt+Shift+W` |
+| New tab | `Alt+Shift+T` |
+| Rename active tab | `Alt+Shift+R` (or double-click tab in status bar) |
+| Close current tab | `Alt+Shift+X` |
+| Jump to tab 1–9 | `Alt+1` .. `Alt+9` (or click tab) |
+| Previous / next tab | `Alt+Shift+PgUp / PgDn` (or `Alt+Shift+[ / ]`) |
+| Detach from session (keep running in background) | `Alt+Shift+D` |
+| Open session switcher | `Alt+Shift+S` |
+| Create new session | `Alt+Shift+N` |
+| Rename current session | `Alt+Shift+E` |
+| Enter copy / scrollback mode | `Alt+Shift+C` |
+| Yank last command output (OSC 133) | `Alt+Shift+Y` |
+| Open config panel | `Alt+Shift+,` |
 | Select and copy text | Drag, double-click word, triple-click line |
 | Toggle passthrough lock | `F12` |
 
@@ -169,13 +177,14 @@ Control running sessions from scripts with `paneo ctl`:
 paneo ctl -s work split
 paneo ctl -s work split --down
 paneo ctl -s work new-tab
+paneo ctl -s work rename-tab api
 paneo ctl -s work send-keys $'cargo test\r'
 paneo ctl -s work action toggle_float
 paneo ctl reload-config
 paneo ctl --json ping
 ```
 
-External tools can also send newline-delimited JSON-RPC requests directly to the daemon Unix socket (default `$XDG_RUNTIME_DIR/paneo/default.sock`, overrideable with `PANEO_SOCKET` or `--socket`). Supported methods: `server.ping`, `server.reload`, `server.shutdown`, `session.list`, `session.new`, `session.kill`, `pane.split`, `pane.send_keys`, `pane.adopt_begin`, `pane.adopt_finish`, `pane.adopt_abort`, `tab.new`, `action.run`, and `config.reload`.
+External tools can also send newline-delimited JSON-RPC requests directly to the daemon Unix socket (default `$XDG_RUNTIME_DIR/paneo/default.sock`, overrideable with `PANEO_SOCKET` or `--socket`). Supported methods: `server.ping`, `server.reload`, `server.shutdown`, `session.list`, `session.new`, `session.kill`, `pane.split`, `pane.send_keys`, `pane.adopt_begin`, `pane.adopt_finish`, `pane.adopt_abort`, `tab.new`, `tab.rename`, `action.run`, and `config.reload`.
 
 ## Workspace layout
 
