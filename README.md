@@ -4,10 +4,14 @@ Split one terminal window into resizable panes, tabs, and movable floating pop-u
 
 Think of it like browser tabs plus a tiling window manager, built directly inside your terminal (a mouse-friendly, zero-jargon alternative to `tmux`).
 
+[![Status](https://img.shields.io/badge/Status-Alpha-F59E0B?style=flat-square)](https://github.com/jukefr/paneo/releases)
 [![Rust](https://img.shields.io/badge/Rust-2024-DEA584?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/Platform-Linux-FCC624?style=flat-square&logo=linux&logoColor=black)](https://kernel.org/)
 [![License](https://img.shields.io/badge/License-GPL--3.0-blue?style=flat-square)](https://github.com/jukefr/paneo/blob/main/LICENSE)
 [![Ko-fi](https://img.shields.io/badge/Ko--fi-Support-FF5E5B?style=flat-square&logo=ko-fi&logoColor=white)](https://ko-fi.com/cmoswipe)
+
+> [!NOTE]
+> `paneo` is currently in **alpha**. Expect bugs and rough edges while things are still settling down. [Issues](https://github.com/jukefr/paneo/issues) and [pull requests](https://github.com/jukefr/paneo/pulls) are very welcome!
 
 ![paneo demo](./assets/paneo-demo-v2.gif)
 
