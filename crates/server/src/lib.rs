@@ -754,7 +754,7 @@ fn restore_from_hot_reload(
     let listener =
         UnixListener::from_std(std_listener).context("failed to adopt UnixListener into tokio")?;
 
-    let state = PaneoState::from_snapshot(config, payload.state);
+    let mut state = PaneoState::from_snapshot(config, payload.state);
     let mut ptys = HashMap::new();
     for entry in payload.ptys {
         let size = state
@@ -770,6 +770,9 @@ fn restore_from_hot_reload(
             event_tx.clone(),
         ) {
             Ok(handle) => {
+                if let Some(dir) = handle.current_cwd() {
+                    let _ = state.set_pane_cwd(entry.pane_id, dir);
+                }
                 ptys.insert(entry.pane_id, handle);
             }
             Err(e) => {

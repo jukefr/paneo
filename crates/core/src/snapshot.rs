@@ -45,4 +45,6 @@ pub struct PaneoSnapshot {
     pub session_order: Vec<SessionId>,
     pub sessions: Vec<SessionSnapshot>,
     pub panes: Vec<PaneSnapshot>,
+    #[serde(default)]
+    pub last_focused_session: Option<SessionId>,
 }

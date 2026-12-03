@@ -229,6 +229,8 @@ pub struct PaneoState {
     pub panes: HashMap<PaneId, Pane>,
     pub clients: HashMap<ClientId, ClientView>,
     last_active_client: Option<ClientId>,
+    restore_focused_session: Option<SessionId>,
+    restore_until: Option<Instant>,
     available_update: Option<UpdateInfo>,
     prompted_update_tag: Option<String>,
     update_installing: bool,
@@ -248,6 +250,8 @@ impl PaneoState {
             panes: HashMap::new(),
             clients: HashMap::new(),
             last_active_client: None,
+            restore_focused_session: None,
+            restore_until: None,
             available_update: None,
             prompted_update_tag: None,
             update_installing: false,
@@ -300,6 +304,16 @@ impl PaneoState {
             })
             .collect();
 
+        let last_focused_session = self
+            .clients
+            .values()
+            .find(|c| c.focused)
+            .or_else(|| {
+                self.last_active_client
+                    .and_then(|cid| self.clients.get(&cid))
+            })
+            .map(|c| c.session_id);
+
         PaneoSnapshot {
             next_session_id: self.next_session_id,
             next_tab_id: self.next_tab_id,
@@ -308,6 +322,7 @@ impl PaneoState {
             session_order: self.session_order.clone(),
             sessions,
             panes,
+            last_focused_session,
         }
     }
 
@@ -372,6 +387,8 @@ impl PaneoState {
             panes,
             clients: HashMap::new(),
             last_active_client: None,
+            restore_focused_session: snap.last_focused_session,
+            restore_until: Some(Instant::now() + Duration::from_millis(1500)),
             available_update: None,
             prompted_update_tag: None,
             update_installing: false,
@@ -1000,10 +1017,22 @@ impl PaneoState {
             .map(|s| s.name.clone())
             .unwrap_or_default();
 
-        for other in self.clients.values_mut() {
-            if other.focused {
-                other.focused = false;
-                other.last_focus_lost = Some(Instant::now());
+        let in_restore_window = self.restore_until.is_some_and(|t| Instant::now() < t);
+        let starts_focused = if in_restore_window {
+            // During hot-reload, multiple background windows reconnect simultaneously in arbitrary
+            // order. Only grant initial focus to the session that was actually focused before reload.
+            self.restore_focused_session == Some(session_id)
+        } else {
+            self.restore_until = None;
+            true
+        };
+
+        if starts_focused {
+            for other in self.clients.values_mut() {
+                if other.focused {
+                    other.focused = false;
+                    other.last_focus_lost = Some(Instant::now());
+                }
             }
         }
 
@@ -1030,12 +1059,14 @@ impl PaneoState {
                 last_session_click: None,
                 launch_cwd,
                 last_reported_cwd: None,
-                focused: true,
+                focused: starts_focused,
                 last_focus_lost: None,
             },
         );
 
-        self.last_active_client = Some(client_id);
+        if starts_focused {
+            self.last_active_client = Some(client_id);
+        }
         effects.extend(self.sync_layout_sizes(session_id, active_tab, size));
         effects.extend(self.sync_client_cwds());
         self.dirty = true;
@@ -1171,6 +1202,7 @@ impl PaneoState {
 
     fn mark_client_focused(&mut self, client_id: ClientId) {
         self.last_active_client = Some(client_id);
+        self.restore_until = None;
         let already_focused = self.clients.get(&client_id).is_some_and(|c| c.focused);
         if !already_focused {
             let now = Instant::now();
@@ -1191,6 +1223,7 @@ impl PaneoState {
         if !self.clients.contains_key(&client_id) {
             return Vec::new();
         }
+        self.restore_until = None;
         if focused {
             let now = Instant::now();
             for (&cid, c) in self.clients.iter_mut() {
@@ -1204,9 +1237,17 @@ impl PaneoState {
             }
             self.last_active_client = Some(client_id);
             return self.sync_client_cwds();
-        } else if let Some(c) = self.clients.get_mut(&client_id) {
-            c.focused = false;
-            c.last_focus_lost = Some(Instant::now());
+        } else {
+            // A real WM FocusLost proves `client_id` was the focused window right up to now.
+            // Clear any stale `focused = true` flags on other clients (e.g. from reconnect races)
+            // without stamping their `last_focus_lost`, so `client_id` is unambiguously identified.
+            let now = Instant::now();
+            for (&cid, c) in self.clients.iter_mut() {
+                c.focused = false;
+                if cid == client_id {
+                    c.last_focus_lost = Some(now);
+                }
+            }
         }
         Vec::new()
     }
@@ -5536,6 +5577,55 @@ mod tests {
         assert!(
             narrow_bar.contains("billing-worker"),
             "expected trailing folder to stay visible when truncated, got: {narrow_bar}"
+        );
+    }
+
+    #[test]
+    fn hot_reload_reconnect_preserves_focused_session_and_focus_lost_clears_ghost_focus() {
+        let mut state = PaneoState::new(Config::default());
+        let size = Size { cols: 100, rows: 30 };
+
+        let (c_itsy, s_itsy, _, _) = state
+            .attach_client(Some("itsy".into()), true, size, Some("/home/user/Projects".into()))
+            .unwrap();
+        let p_itsy = state.sessions[&s_itsy].tabs[0].active_pane;
+        let _ = state.set_pane_cwd(p_itsy, "/home/user/Projects/tools/itsy".into());
+
+        let (_c_grind, s_grind, _, _) = state
+            .attach_client(Some("Grindset".into()), true, size, Some("/home/user/Projects".into()))
+            .unwrap();
+        let p_grind = state.sessions[&s_grind].tabs[0].active_pane;
+        let _ = state.set_pane_cwd(p_grind, "/home/user/Projects/Grindset".into());
+
+        // Focus itsy right before hot-reload.
+        let _ = state.handle_focus_changed(c_itsy, true);
+        let snap = state.export_snapshot();
+        assert_eq!(snap.last_focused_session, Some(s_itsy));
+
+        // After hot-reload, Grindset reconnects AFTER itsy in arbitrary order.
+        let mut restored = PaneoState::from_snapshot(Config::default(), snap);
+        let (r_itsy, _, _, _) = restored
+            .attach_client(Some("itsy".into()), false, size, Some("/home/user/Projects".into()))
+            .unwrap();
+        let (_r_grind, _, _, _) = restored
+            .attach_client(Some("Grindset".into()), false, size, Some("/home/user/Projects".into()))
+            .unwrap();
+
+        // Grindset reconnecting last must NOT steal focus from itsy!
+        assert_eq!(
+            restored.resolve_new_session_cwd(Some("/home/user/Projects".into())),
+            Some("/home/user/Projects/tools/itsy".into())
+        );
+
+        // Even if a background client had ghost `focused = true`, a real WM FocusLost from itsy
+        // clears ghost focus and resolves to itsy's live CWD.
+        for c in restored.clients.values_mut() {
+            c.focused = c.id != r_itsy;
+        }
+        let _ = restored.handle_focus_changed(r_itsy, false);
+        assert_eq!(
+            restored.resolve_new_session_cwd(Some("/home/user/Projects".into())),
+            Some("/home/user/Projects/tools/itsy".into())
         );
     }
 }
