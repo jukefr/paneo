@@ -32,6 +32,7 @@ impl PaletteState {
             (Action::ToggleSessionSwitcher, true, "session switch project workspace list create"),
             (Action::NewSession(None), false, "new create session workspace"),
             (Action::RenameSession, false, "rename session name title label current"),
+            (Action::SetCwdPrompt, false, "set change working directory cwd folder path cd"),
             (Action::ToggleConfigPanel, true, "config settings preferences theme colors border keys"),
             (Action::ToggleZoom, true, "zoom fullscreen maximize pane"),
             (Action::EnterCopyMode, true, "copy scrollback history search select yank"),
@@ -726,6 +727,21 @@ impl UpdatePromptState {
 }
 
 #[derive(Debug, Clone)]
+pub struct SetCwdState {
+    pub input: String,
+    pub error: Option<String>,
+}
+
+impl SetCwdState {
+    pub fn new(current_cwd: String) -> Self {
+        Self {
+            input: current_cwd,
+            error: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub enum ClientMode {
     Normal,
     Leader,
@@ -734,6 +750,7 @@ pub enum ClientMode {
     SessionSwitcher(SwitcherState),
     RenameSession(RenameSessionState),
     RenameTab(RenameTabState),
+    SetCwd(SetCwdState),
     ConfigPanel(Box<ConfigPanelState>),
     UpdatePrompt(Box<UpdatePromptState>),
     CopyMode(CopyModeState),
@@ -749,6 +766,7 @@ impl ClientMode {
             ClientMode::SessionSwitcher(_) => "SESSIONS",
             ClientMode::RenameSession(_) => "RENAME",
             ClientMode::RenameTab(_) => "RENAME TAB",
+            ClientMode::SetCwd(_) => "CWD",
             ClientMode::ConfigPanel(p) if p.first_launch_wizard => "SETUP",
             ClientMode::ConfigPanel(_) => "CONFIG",
             ClientMode::UpdatePrompt(_) => "UPDATE",

@@ -418,6 +418,7 @@ pub fn compose_frame(ctx: ComposeContext<'_>) -> ComposedFrame {
                 "◆ ",
                 &rename.input,
                 rename.error.as_deref(),
+                "Enter rename · Ctrl+U clear · Esc cancel",
                 theme,
                 border_chars,
                 &mut cursor,
@@ -432,6 +433,22 @@ pub fn compose_frame(ctx: ComposeContext<'_>) -> ComposedFrame {
                 "◫ ",
                 &rename.input,
                 rename.error.as_deref(),
+                "Enter rename · Ctrl+U clear · Esc cancel",
+                theme,
+                border_chars,
+                &mut cursor,
+                &mut modal_hitboxes,
+            );
+        }
+        ClientMode::SetCwd(cwd_state) => {
+            draw_rename_modal(
+                &mut canvas,
+                work,
+                " Set Working Directory ",
+                "◈ ",
+                &cwd_state.input,
+                cwd_state.error.as_deref(),
+                "Enter apply · Ctrl+U clear · Esc cancel",
                 theme,
                 border_chars,
                 &mut cursor,
@@ -934,6 +951,7 @@ fn draw_status_bar(
         | ClientMode::SessionSwitcher(_)
         | ClientMode::RenameSession(_)
         | ClientMode::RenameTab(_)
+        | ClientMode::SetCwd(_)
         | ClientMode::ConfigPanel(_)
         | ClientMode::UpdatePrompt(_) => theme.accent,
     };
@@ -1568,6 +1586,7 @@ fn draw_rename_modal(
     icon: &str,
     input: &str,
     error: Option<&str>,
+    default_hint: &str,
     theme: &ResolvedTheme,
     border_chars: BorderChars,
     cursor_out: &mut CursorState,
@@ -1576,7 +1595,7 @@ fn draw_rename_modal(
     if work.cols < 24 || work.rows < 6 {
         return;
     }
-    let card_cols = (work.cols * 5 / 10).clamp(36, 56).min(work.cols);
+    let card_cols = (work.cols * 6 / 10).clamp(40, 68).min(work.cols);
     let card_rows = 5u16.min(work.rows);
     let x = work.x + work.cols.saturating_sub(card_cols) / 2;
     let y = work.y + work.rows.saturating_sub(card_rows) / 2;
@@ -1613,11 +1632,25 @@ fn draw_rename_modal(
         theme.overlay_bg,
         cell_flags::BOLD,
     );
+    let input_budget = inner.cols.saturating_sub(prompt_w + 1) as usize;
+    let visible_input = if input.chars().count() > input_budget && input_budget > 1 {
+        let tail: String = input
+            .chars()
+            .rev()
+            .take(input_budget - 1)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        format!("…{tail}")
+    } else {
+        input.to_string()
+    };
     let input_w = canvas.draw_text(
         inner.x + prompt_w,
         inner.y,
         inner.cols.saturating_sub(prompt_w),
-        input,
+        &visible_input,
         theme.overlay_fg,
         theme.overlay_bg,
         cell_flags::BOLD,
@@ -1640,11 +1673,7 @@ fn draw_rename_modal(
     let (foot_text, foot_fg, foot_flags) = if let Some(err) = error {
         (err, theme.mode_locked, cell_flags::BOLD)
     } else {
-        (
-            "Enter rename · Ctrl+U clear · Esc cancel",
-            theme.status_muted,
-            0,
-        )
+        (default_hint, theme.status_muted, 0)
     };
     canvas.draw_text(
         inner.x + 1,

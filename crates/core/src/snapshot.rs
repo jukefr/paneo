@@ -9,6 +9,10 @@ pub struct PaneSnapshot {
     pub size: Size,
     pub title: Option<String>,
     pub cwd: Option<String>,
+    #[serde(default)]
+    pub cwd_pinned: bool,
+    #[serde(default)]
+    pub pinned_proc_cwd: Option<String>,
     pub has_bell: bool,
     pub exited: bool,
     /// Base64-encoded ANSI replay stream restoring scrollback, screen cells, and cursor.

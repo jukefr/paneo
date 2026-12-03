@@ -26,6 +26,7 @@ Press `F12` to lock passthrough when working inside nested SSH sessions or remot
 | Open session switcher | `Alt+Shift+S` |
 | Create new session | `Alt+Shift+N` |
 | Rename current session | `Alt+Shift+E` (or double-click session title in status bar) |
+| Set working directory (CWD) | `Ctrl+Space` -> `Set working directory (CWD)` (or bind `set_cwd`) |
 | Enter copy / scrollback mode | `Alt+Shift+C` |
 | Yank last command output (OSC 133) | `Alt+Shift+Y` |
 | Open config panel | `Alt+Shift+,` |

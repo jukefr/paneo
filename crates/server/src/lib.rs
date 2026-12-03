@@ -919,6 +919,30 @@ fn apply_effects(
                     warn!("failed to save skipped update version '{tag}': {e}");
                 }
             }
+            CoreEffect::SetPaneCwd {
+                client_id,
+                pane_id,
+                path,
+            } => {
+                let base_dir = state.panes.get(&pane_id).and_then(|p| p.cwd.clone());
+                match resolve_directory_path(&path, base_dir.as_deref()) {
+                    Ok(resolved) => {
+                        let proc_cwd = ptys.get(&pane_id).and_then(|p| p.current_cwd());
+                        let follow_up =
+                            state.set_pane_cwd_manual(Some(client_id), pane_id, resolved, proc_cwd);
+                        for fe in follow_up {
+                            if let CoreEffect::Passthrough { client_id, event } = fe
+                                && let Some(tx) = client_senders.get(&client_id)
+                            {
+                                let _ = tx.try_send(ServerMessage::Passthrough(event));
+                            }
+                        }
+                    }
+                    Err(msg) => {
+                        state.set_cwd_prompt_error(client_id, msg);
+                    }
+                }
+            }
             CoreEffect::ShutdownServer => {
                 control = LoopControl::Shutdown;
             }
@@ -975,6 +999,47 @@ fn sync_live_pane_cwds(
         }
     }
     effects
+}
+
+fn resolve_directory_path(raw: &str, base_dir: Option<&str>) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Directory path cannot be empty".to_string());
+    }
+
+    let expanded = if trimmed == "~" {
+        dirs::home_dir().ok_or_else(|| "Could not determine home directory".to_string())?
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        dirs::home_dir()
+            .ok_or_else(|| "Could not determine home directory".to_string())?
+            .join(rest)
+    } else {
+        PathBuf::from(trimmed)
+    };
+
+    let candidate = if expanded.is_absolute() {
+        expanded
+    } else if let Some(base) = base_dir
+        .filter(|b| !b.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::home_dir)
+    {
+        base.join(expanded)
+    } else {
+        expanded
+    };
+
+    match std::fs::metadata(&candidate) {
+        Ok(meta) if meta.is_dir() => {
+            let resolved = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+            Ok(resolved.to_string_lossy().into_owned())
+        }
+        Ok(_) => Err(format!("Not a directory: {trimmed}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(format!("Directory not found: {trimmed}"))
+        }
+        Err(e) => Err(format!("Cannot access directory: {e}")),
+    }
 }
 
 fn flush_renders(
@@ -1135,6 +1200,72 @@ fn handle_json_rpc(
                 Ok(eff) => (JsonRpcResponse::ok(id, serde_json::json!({ "ok": true })), eff),
                 Err(msg) => (JsonRpcResponse::err(id, -32000, msg), Vec::new()),
             }
+        }
+        "pane.set_cwd" => {
+            let session = req.params.get("session").and_then(|v| v.as_str());
+            let pane_param = req.params.get("pane_id").and_then(|v| v.as_u64());
+            let base_dir = req.params.get("base_dir").and_then(|v| v.as_str());
+            let Some(path) = req.params.get("path").and_then(|v| v.as_str()) else {
+                return (
+                    JsonRpcResponse::err(id, -32602, "missing required param 'path'"),
+                    Vec::new(),
+                );
+            };
+            let pane_id = match state.resolve_pane_for_ctl(session, pane_param) {
+                Ok(pid) => pid,
+                Err(msg) => return (JsonRpcResponse::err(id, -32000, msg), Vec::new()),
+            };
+            let fallback_base = state.panes.get(&pane_id).and_then(|p| p.cwd.clone());
+            let effective_base = base_dir.or(fallback_base.as_deref());
+            match resolve_directory_path(path, effective_base) {
+                Ok(resolved) => {
+                    let proc_cwd = ptys.get(&pane_id).and_then(|p| p.current_cwd());
+                    let eff =
+                        state.set_pane_cwd_manual(None, pane_id, resolved.clone(), proc_cwd);
+                    (
+                        JsonRpcResponse::ok(
+                            id,
+                            serde_json::json!({
+                                "ok": true,
+                                "pane_id": pane_id,
+                                "cwd": resolved,
+                            }),
+                        ),
+                        eff,
+                    )
+                }
+                Err(msg) => (JsonRpcResponse::err(id, -32000, msg), Vec::new()),
+            }
+        }
+        "pane.get_cwd" => {
+            let mut cwd_effects = sync_live_pane_cwds(state, ptys);
+            let session = req.params.get("session").and_then(|v| v.as_str());
+            let pane_param = req.params.get("pane_id").and_then(|v| v.as_u64());
+            let pane_id = match state.resolve_pane_for_ctl(session, pane_param) {
+                Ok(pid) => pid,
+                Err(msg) => return (JsonRpcResponse::err(id, -32000, msg), cwd_effects),
+            };
+            if let Some(pty) = ptys.get(&pane_id)
+                && let Some(dir) = pty.current_cwd()
+            {
+                cwd_effects.extend(state.set_pane_cwd(pane_id, dir));
+            }
+            let (cwd, pinned) = state
+                .panes
+                .get(&pane_id)
+                .map(|p| (p.cwd.clone(), p.cwd_pinned))
+                .unwrap_or((None, false));
+            (
+                JsonRpcResponse::ok(
+                    id,
+                    serde_json::json!({
+                        "pane_id": pane_id,
+                        "cwd": cwd,
+                        "pinned": pinned,
+                    }),
+                ),
+                cwd_effects,
+            )
         }
         "tab.new" => {
             let mut cwd_effects = sync_live_pane_cwds(state, ptys);
@@ -1710,6 +1841,41 @@ mod tests {
         assert_eq!(sessions[0]["name"], "smoke");
         assert_eq!(sessions[0]["pane_count"], 2);
 
+        // Manually set CWD and read it back via JSON-RPC.
+        let temp_target = std::env::temp_dir();
+        let canonical_target = std::fs::canonicalize(&temp_target)
+            .unwrap_or(temp_target)
+            .to_string_lossy()
+            .into_owned();
+        write_json_line(
+            &mut w,
+            &JsonRpcRequest {
+                id: Some(serde_json::json!(41)),
+                method: "pane.set_cwd".into(),
+                params: serde_json::json!({ "session": "smoke", "path": canonical_target }),
+            },
+        )
+        .await
+        .unwrap();
+        let resp: JsonRpcResponse = read_json_line(&mut reader).await.unwrap();
+        assert!(resp.error.is_none());
+        assert_eq!(resp.result.unwrap()["cwd"], canonical_target);
+
+        write_json_line(
+            &mut w,
+            &JsonRpcRequest {
+                id: Some(serde_json::json!(42)),
+                method: "pane.get_cwd".into(),
+                params: serde_json::json!({ "session": "smoke" }),
+            },
+        )
+        .await
+        .unwrap();
+        let resp: JsonRpcResponse = read_json_line(&mut reader).await.unwrap();
+        let cwd_res = resp.result.unwrap();
+        assert_eq!(cwd_res["cwd"], canonical_target);
+        assert_eq!(cwd_res["pinned"], true);
+
         // Shutdown cleanly.
         write_json_line(
             &mut w,
@@ -1725,5 +1891,53 @@ mod tests {
 
         server_task.await.unwrap().unwrap();
         assert!(!sock.exists());
+    }
+
+    #[test]
+    fn resolve_directory_path_handles_tilde_relative_and_errors() {
+        let home = dirs::home_dir().expect("home dir");
+        let canonical_home = std::fs::canonicalize(&home).unwrap_or(home);
+        assert_eq!(
+            resolve_directory_path("~", None).unwrap(),
+            canonical_home.to_string_lossy()
+        );
+
+        let root = std::env::temp_dir().join(format!(
+            "paneo-cwd-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let nested = root.join("sub");
+        let file_path = root.join("plain.txt");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(&file_path, "hi").unwrap();
+
+        let expected_nested = std::fs::canonicalize(&nested)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            resolve_directory_path("sub", Some(root.to_str().unwrap())).unwrap(),
+            expected_nested
+        );
+        assert!(
+            resolve_directory_path("does-not-exist", Some(root.to_str().unwrap()))
+                .unwrap_err()
+                .contains("Directory not found")
+        );
+        assert!(
+            resolve_directory_path(file_path.to_str().unwrap(), None)
+                .unwrap_err()
+                .contains("Not a directory")
+        );
+        assert!(
+            resolve_directory_path("   ", None)
+                .unwrap_err()
+                .contains("cannot be empty")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

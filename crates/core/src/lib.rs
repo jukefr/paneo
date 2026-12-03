@@ -25,7 +25,7 @@ use crate::compositor::{
 use crate::layout::{DividerHit, LayoutNode, centered_float_rect, positioned_float_rect};
 use crate::overlay::{
     ClientMode, ConfigPanelState, CopyModeState, PaletteState, RenameSessionState, RenameTabState,
-    SwitcherState, UpdatePromptPhase, UpdatePromptState,
+    SetCwdState, SwitcherState, UpdatePromptPhase, UpdatePromptState,
 };
 pub use crate::overlay::UpdateInfo;
 use crate::snapshot::{PaneSnapshot, PaneoSnapshot, SessionSnapshot, TabSnapshot};
@@ -86,6 +86,11 @@ pub enum CoreEffect {
     SkipUpdateVersion {
         tag: String,
     },
+    SetPaneCwd {
+        client_id: ClientId,
+        pane_id: PaneId,
+        path: String,
+    },
     ShutdownServer,
 }
 
@@ -94,6 +99,11 @@ pub struct Pane {
     pub backend: Box<dyn TerminalBackend>,
     pub title: Option<String>,
     pub cwd: Option<String>,
+    /// True when the user manually pinned this pane's CWD (e.g. via palette or `paneo cwd`).
+    pub cwd_pinned: bool,
+    /// Process `/proc` / OSC 7 CWD observed when the manual pin was applied; unchanged polls are
+    /// ignored until the process actually moves to a different directory.
+    pub pinned_proc_cwd: Option<String>,
     pub has_bell: bool,
     pub exited: bool,
 }
@@ -109,6 +119,28 @@ impl Pane {
             return shorten_path(cwd);
         }
         format!("pane {}", self.id)
+    }
+
+    fn update_tracked_cwd(&mut self, cwd: String) -> bool {
+        if self.cwd_pinned {
+            match self.pinned_proc_cwd.as_deref() {
+                Some(baseline) if baseline == cwd.as_str() => return false,
+                None => {
+                    self.pinned_proc_cwd = Some(cwd);
+                    return false;
+                }
+                Some(_) => {
+                    self.cwd_pinned = false;
+                    self.pinned_proc_cwd = None;
+                }
+            }
+        }
+        if self.cwd.as_deref() != Some(cwd.as_str()) {
+            self.cwd = Some(cwd);
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -298,6 +330,8 @@ impl PaneoState {
                 size: p.backend.size(),
                 title: p.title.clone(),
                 cwd: p.cwd.clone(),
+                cwd_pinned: p.cwd_pinned,
+                pinned_proc_cwd: p.pinned_proc_cwd.clone(),
                 has_bell: p.has_bell,
                 exited: p.exited,
                 ansi_replay_b64: base64_encode(&p.backend.export_ansi_replay()),
@@ -370,6 +404,8 @@ impl PaneoState {
                     backend,
                     title: p.title,
                     cwd: p.cwd,
+                    cwd_pinned: p.cwd_pinned,
+                    pinned_proc_cwd: p.pinned_proc_cwd,
                     has_bell: p.has_bell,
                     exited: p.exited,
                 },
@@ -552,6 +588,8 @@ impl PaneoState {
             backend,
             title,
             cwd,
+            cwd_pinned: false,
+            pinned_proc_cwd: None,
             has_bell: false,
             exited: false,
         };
@@ -813,6 +851,8 @@ impl PaneoState {
             backend,
             title: None,
             cwd: cwd.clone(),
+            cwd_pinned: false,
+            pinned_proc_cwd: None,
             has_bell: false,
             exited: false,
         };
@@ -1117,8 +1157,7 @@ impl PaneoState {
             match ev {
                 VtEvent::TitleChanged(t) => pane.title = t,
                 VtEvent::CwdChanged(cwd) => {
-                    if pane.cwd.as_deref() != Some(cwd.as_str()) {
-                        pane.cwd = Some(cwd);
+                    if pane.update_tracked_cwd(cwd) {
                         cwd_changed = true;
                     }
                 }
@@ -1165,18 +1204,112 @@ impl PaneoState {
     /// Update a pane's working directory (e.g. polled from Linux `/proc/<pid>/cwd`) and notify
     /// any attached clients focused on that pane.
     pub fn set_pane_cwd(&mut self, pane_id: PaneId, cwd: String) -> Vec<CoreEffect> {
-        let changed = match self.panes.get_mut(&pane_id) {
-            Some(pane) if pane.cwd.as_deref() != Some(cwd.as_str()) => {
-                pane.cwd = Some(cwd);
-                true
-            }
-            _ => false,
-        };
+        let changed = self
+            .panes
+            .get_mut(&pane_id)
+            .is_some_and(|pane| pane.update_tracked_cwd(cwd));
         if changed {
             self.dirty = true;
             return self.sync_client_cwds();
         }
         Vec::new()
+    }
+
+    /// Manually set and pin a pane's working directory (from the in-app modal, CLI, or JSON-RPC).
+    ///
+    /// Keeps the manual path sticky while the pane's process stays at `current_proc_cwd` (for
+    /// example when running a TUI), and automatically resumes live tracking if the process later
+    /// moves to a different directory.
+    pub fn set_pane_cwd_manual(
+        &mut self,
+        client_id: Option<ClientId>,
+        pane_id: PaneId,
+        dir: String,
+        current_proc_cwd: Option<String>,
+    ) -> Vec<CoreEffect> {
+        let Some(pane) = self.panes.get_mut(&pane_id) else {
+            return Vec::new();
+        };
+        pane.cwd = Some(dir.clone());
+        pane.cwd_pinned = true;
+        pane.pinned_proc_cwd = current_proc_cwd;
+        pane.title = None;
+
+        let toast = format!("CWD set to {}", shorten_path(&dir));
+        if let Some(cid) = client_id {
+            if let Some(c) = self.clients.get_mut(&cid) {
+                if matches!(c.mode, ClientMode::SetCwd(_)) {
+                    c.mode = ClientMode::Normal;
+                }
+                c.toast = Some(toast);
+            }
+        } else if let Some(sid) = self.session_id_for_pane(pane_id) {
+            self.toast_session(sid, &toast);
+        }
+
+        self.dirty = true;
+        self.sync_client_cwds()
+    }
+
+    /// Surface an inline directory validation error inside the `Set Working Directory` modal.
+    pub fn set_cwd_prompt_error(&mut self, client_id: ClientId, message: String) {
+        if let Some(c) = self.clients.get_mut(&client_id)
+            && let ClientMode::SetCwd(prompt) = &mut c.mode
+        {
+            prompt.error = Some(message);
+            self.dirty = true;
+        }
+    }
+
+    /// Resolve a target pane for external CLI / JSON-RPC commands (`pane.set_cwd`, `pane.get_cwd`).
+    pub fn resolve_pane_for_ctl(
+        &self,
+        session_name: Option<&str>,
+        pane_id: Option<PaneId>,
+    ) -> Result<PaneId, String> {
+        if let Some(name) = session_name {
+            let sid = self
+                .find_session_by_name(name)
+                .ok_or_else(|| format!("session '{name}' not found"))?;
+            return self
+                .sessions
+                .get(&sid)
+                .and_then(|s| s.tabs.get(s.active_tab))
+                .map(Tab::focused_pane)
+                .ok_or_else(|| format!("session '{name}' has no active pane"));
+        }
+
+        if let Some(pid) = pane_id
+            && self.panes.contains_key(&pid)
+        {
+            return Ok(pid);
+        }
+
+        let preferred_client = self
+            .clients
+            .values()
+            .find(|c| c.focused)
+            .map(|c| c.id)
+            .or_else(|| {
+                self.last_active_client
+                    .filter(|cid| self.clients.contains_key(cid))
+            })
+            .or_else(|| self.clients.keys().copied().min());
+        if let Some(cid) = preferred_client
+            && let Some(pid) = self.focused_pane_for_client(cid)
+        {
+            return Ok(pid);
+        }
+
+        let sid = *self
+            .session_order
+            .first()
+            .ok_or_else(|| "no active sessions".to_string())?;
+        self.sessions
+            .get(&sid)
+            .and_then(|s| s.tabs.get(s.active_tab))
+            .map(Tab::focused_pane)
+            .ok_or_else(|| "active pane not found".to_string())
     }
 
     /// Return all pane IDs currently focused by at least one attached client (plus the active
@@ -1356,6 +1489,12 @@ impl PaneoState {
                 self.dirty = true;
                 Vec::new()
             }
+            ClientMode::SetCwd(prompt) => {
+                prompt.input.push_str(text.trim_matches(['\r', '\n']));
+                prompt.error = None;
+                self.dirty = true;
+                Vec::new()
+            }
             ClientMode::ConfigPanel(panel) => {
                 if let Some(buf) = &mut panel.editing_text {
                     buf.push_str(&text);
@@ -1436,6 +1575,7 @@ impl PaneoState {
                 self.handle_rename_session_key(client_id, rename, key)
             }
             ClientMode::RenameTab(rename) => self.handle_rename_tab_key(client_id, rename, key),
+            ClientMode::SetCwd(prompt) => self.handle_set_cwd_key(client_id, prompt, key),
             ClientMode::ConfigPanel(panel) => {
                 self.handle_config_panel_key(client_id, *panel, key)
             }
@@ -1500,7 +1640,7 @@ impl PaneoState {
             ClientMode::SessionSwitcher(switcher) => {
                 return self.handle_switcher_mouse(client_id, switcher, ev);
             }
-            ClientMode::RenameSession(_) | ClientMode::RenameTab(_) => {
+            ClientMode::RenameSession(_) | ClientMode::RenameTab(_) | ClientMode::SetCwd(_) => {
                 if matches!(ev.kind, MouseEventKind::Down(MouseButton::Left))
                     && self
                         .clients
@@ -2321,6 +2461,18 @@ impl PaneoState {
                     .unwrap_or_default();
                 if let Some(c) = self.clients.get_mut(&client_id) {
                     c.mode = ClientMode::RenameSession(RenameSessionState::new(cur_name));
+                }
+                self.dirty = true;
+            }
+            Action::SetCwdPrompt => {
+                let prefill = self
+                    .focused_pane_for_client(client_id)
+                    .and_then(|pid| self.panes.get(&pid))
+                    .and_then(|p| p.cwd.as_deref())
+                    .map(shorten_path)
+                    .unwrap_or_default();
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.mode = ClientMode::SetCwd(SetCwdState::new(prefill));
                 }
                 self.dirty = true;
             }
@@ -3442,6 +3594,89 @@ impl PaneoState {
 
         if let Some(c) = self.clients.get_mut(&client_id) {
             c.mode = ClientMode::RenameTab(rename);
+        }
+        self.dirty = true;
+        Vec::new()
+    }
+
+    fn handle_set_cwd_key(
+        &mut self,
+        client_id: ClientId,
+        mut prompt: SetCwdState,
+        key: KeyEvent,
+    ) -> Vec<CoreEffect> {
+        match key.code {
+            KeyCode::Esc => {
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.mode = ClientMode::Normal;
+                }
+                self.dirty = true;
+                return Vec::new();
+            }
+            KeyCode::Char('c') if key.modifiers.ctrl => {
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.mode = ClientMode::Normal;
+                }
+                self.dirty = true;
+                return Vec::new();
+            }
+            KeyCode::Enter => {
+                let trimmed = prompt.input.trim().to_string();
+                if trimmed.is_empty() {
+                    prompt.error = Some("Directory path cannot be empty".to_string());
+                } else if let Some(pane_id) = self.focused_pane_for_client(client_id) {
+                    prompt.error = None;
+                    if let Some(c) = self.clients.get_mut(&client_id) {
+                        c.mode = ClientMode::SetCwd(prompt);
+                    }
+                    self.dirty = true;
+                    return vec![CoreEffect::SetPaneCwd {
+                        client_id,
+                        pane_id,
+                        path: trimmed,
+                    }];
+                } else {
+                    if let Some(c) = self.clients.get_mut(&client_id) {
+                        c.mode = ClientMode::Normal;
+                    }
+                    self.dirty = true;
+                    return Vec::new();
+                }
+            }
+            KeyCode::Backspace => {
+                prompt.input.pop();
+                prompt.error = None;
+            }
+            KeyCode::Char('u') if key.modifiers.ctrl => {
+                prompt.input.clear();
+                prompt.error = None;
+            }
+            KeyCode::Char('w') if key.modifiers.ctrl => {
+                while prompt.input.ends_with('/') {
+                    prompt.input.pop();
+                }
+                while let Some(ch) = prompt.input.chars().last() {
+                    if ch == '/' {
+                        break;
+                    }
+                    prompt.input.pop();
+                }
+                prompt.error = None;
+            }
+            KeyCode::Char(ch) if !key.modifiers.ctrl && !key.modifiers.alt => {
+                let c_out = if key.modifiers.shift {
+                    ch.to_ascii_uppercase()
+                } else {
+                    ch
+                };
+                prompt.input.push(c_out);
+                prompt.error = None;
+            }
+            _ => {}
+        }
+
+        if let Some(c) = self.clients.get_mut(&client_id) {
+            c.mode = ClientMode::SetCwd(prompt);
         }
         self.dirty = true;
         Vec::new()
@@ -5627,5 +5862,132 @@ mod tests {
             restored.resolve_new_session_cwd(Some("/home/user/Projects".into())),
             Some("/home/user/Projects/tools/itsy".into())
         );
+    }
+
+    #[test]
+    fn manual_cwd_modal_and_proc_pinning_workflow() {
+        use paneo_protocol::KeyModifiers;
+        let mut state = PaneoState::new(Config::default());
+        let size = Size { cols: 110, rows: 30 };
+
+        let (cid, sid, _, _) = state
+            .attach_client(Some("work".into()), true, size, Some("/tmp/start".into()))
+            .unwrap();
+        let p1 = state.sessions[&sid].tabs[0].active_pane;
+        state.panes.get_mut(&p1).unwrap().title = Some("user@host:/tmp/start".into());
+
+        // Opening SetCwdPrompt prefills current CWD.
+        let _ = state.execute_action(cid, Action::SetCwdPrompt);
+        assert!(matches!(
+            &state.clients[&cid].mode,
+            ClientMode::SetCwd(s) if s.input == "/tmp/start"
+        ));
+
+        // Ctrl+U clears input; Enter on empty displays inline error without closing modal.
+        let _ = state.handle_key(
+            cid,
+            KeyEvent {
+                code: KeyCode::Char('u'),
+                modifiers: KeyModifiers {
+                    ctrl: true,
+                    ..KeyModifiers::NONE
+                },
+            },
+        );
+        let eff_empty = state.handle_key(
+            cid,
+            KeyEvent {
+                code: KeyCode::Enter,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert!(eff_empty.is_empty());
+        assert!(matches!(
+            &state.clients[&cid].mode,
+            ClientMode::SetCwd(s) if s.error.is_some()
+        ));
+
+        // Paste a new path and press Enter -> emits CoreEffect::SetPaneCwd.
+        let _ = state.handle_paste(cid, "/srv/custom\n".into());
+        let eff_submit = state.handle_key(
+            cid,
+            KeyEvent {
+                code: KeyCode::Enter,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert!(eff_submit.iter().any(|e| matches!(
+            e,
+            CoreEffect::SetPaneCwd {
+                client_id,
+                pane_id,
+                path,
+            } if *client_id == cid && *pane_id == p1 && path == "/srv/custom"
+        )));
+
+        // Server validation error keeps modal open with inline error message.
+        state.set_cwd_prompt_error(cid, "Directory not found: /srv/custom".into());
+        assert!(matches!(
+            &state.clients[&cid].mode,
+            ClientMode::SetCwd(s) if s.error.as_deref() == Some("Directory not found: /srv/custom")
+        ));
+
+        // Applying manual CWD closes modal, clears stale title, pins CWD, and pushes PassthroughEvent::Cwd.
+        let apply_eff = state.set_pane_cwd_manual(
+            Some(cid),
+            p1,
+            "/srv/custom".into(),
+            Some("/tmp/start".into()),
+        );
+        assert!(matches!(state.clients[&cid].mode, ClientMode::Normal));
+        assert_eq!(state.panes[&p1].cwd.as_deref(), Some("/srv/custom"));
+        assert!(state.panes[&p1].cwd_pinned);
+        assert_eq!(state.panes[&p1].title, None);
+        assert!(apply_eff.iter().any(|e| matches!(
+            e,
+            CoreEffect::Passthrough {
+                client_id,
+                event: PassthroughEvent::Cwd(d),
+            } if *client_id == cid && d == "/srv/custom"
+        )));
+
+        // Unchanged /proc poll and unchanged OSC 7 prompt redraw must NOT clobber manual CWD.
+        assert!(state.set_pane_cwd(p1, "/tmp/start".into()).is_empty());
+        let _ = state.feed_pty_output(p1, b"\x1b]7;file://localhost/tmp/start\x07");
+        assert_eq!(state.panes[&p1].cwd.as_deref(), Some("/srv/custom"));
+        assert!(state.panes[&p1].cwd_pinned);
+
+        // Hot-reload snapshot preserves manual pin against unchanged /proc polls.
+        let snap = state.export_snapshot();
+        let mut restored = PaneoState::from_snapshot(Config::default(), snap);
+        assert!(restored.set_pane_cwd(p1, "/tmp/start".into()).is_empty());
+        assert_eq!(restored.panes[&p1].cwd.as_deref(), Some("/srv/custom"));
+        assert!(restored.panes[&p1].cwd_pinned);
+
+        // New splits and Hyprland new-terminal resolution inherit the manual CWD.
+        assert_eq!(
+            state.resolve_new_session_cwd(Some("/tmp/start".into())),
+            Some("/srv/custom".into())
+        );
+        let split_eff = state.execute_action(cid, Action::SplitRight);
+        assert!(split_eff.iter().any(|e| matches!(
+            e,
+            CoreEffect::SpawnPane { cwd: Some(d), .. } if d == "/srv/custom"
+        )));
+
+        // When the process actually cds to a brand-new directory, pin automatically clears.
+        let unpin_eff = state.set_pane_cwd(p1, "/var/log".into());
+        assert_eq!(state.panes[&p1].cwd.as_deref(), Some("/var/log"));
+        assert!(!state.panes[&p1].cwd_pinned);
+        assert_eq!(state.panes[&p1].pinned_proc_cwd, None);
+        let _ = unpin_eff;
+
+        // resolve_pane_for_ctl respects explicit session, explicit pane_id, and focused client.
+        assert_eq!(state.resolve_pane_for_ctl(None, Some(p1)), Ok(p1));
+        assert_eq!(
+            state.resolve_pane_for_ctl(Some("work"), None),
+            Ok(state.sessions[&sid].tabs[0].active_pane)
+        );
+        assert!(state.resolve_pane_for_ctl(Some("missing"), None).is_err());
     }
 }

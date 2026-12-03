@@ -59,6 +59,16 @@ enum Commands {
         /// Session name or ID.
         name: String,
     },
+    /// Print or manually set the tracked working directory (CWD) of the active pane.
+    #[command(visible_alias = "cd")]
+    Cwd {
+        /// Directory path to set (omit to print the current tracked CWD).
+        #[arg(value_hint = clap::ValueHint::DirPath)]
+        path: Option<String>,
+        /// Target session name (defaults to current pane or focused session).
+        #[arg(short = 's', long)]
+        session: Option<String>,
+    },
     /// Transfer an already-running process from another terminal into a paneo session.
     #[command(visible_alias = "adopt", visible_alias = "take")]
     Grab {
@@ -170,6 +180,11 @@ enum CtlCmd {
     NewTab,
     /// Rename the active tab in the session.
     RenameTab { name: String },
+    /// Manually set the tracked working directory (CWD) of the active pane.
+    SetCwd {
+        #[arg(value_hint = clap::ValueHint::DirPath)]
+        path: String,
+    },
     /// Send literal keystrokes to the active pane.
     SendKeys { text: String },
     /// Execute any named paneo action (e.g. toggle_float, toggle_zoom, reload_config).
@@ -267,6 +282,51 @@ async fn main() -> Result<()> {
         Some(Commands::Kill { name }) => {
             let _ = rpc_call(&socket, "session.kill", serde_json::json!({ "name": name })).await?;
             println!("killed session '{name}'");
+        }
+        Some(Commands::Cwd { path, session }) => {
+            if UnixStream::connect(&socket).await.is_err() {
+                bail!("no running paneo daemon found (run `paneo` to start a session)");
+            }
+            let pane_id = if session.is_none() {
+                std::env::var("PANEO_PANE")
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok())
+            } else {
+                None
+            };
+            if let Some(raw_path) = path {
+                let base_dir = std::env::current_dir()
+                    .ok()
+                    .map(|p| p.to_string_lossy().into_owned());
+                let res = rpc_call(
+                    &socket,
+                    "pane.set_cwd",
+                    serde_json::json!({
+                        "session": session,
+                        "pane_id": pane_id,
+                        "path": raw_path,
+                        "base_dir": base_dir,
+                    }),
+                )
+                .await?;
+                let resolved = res["cwd"].as_str().unwrap_or(&raw_path);
+                println!("set cwd to {resolved}");
+            } else {
+                let res = rpc_call(
+                    &socket,
+                    "pane.get_cwd",
+                    serde_json::json!({
+                        "session": session,
+                        "pane_id": pane_id,
+                    }),
+                )
+                .await?;
+                if let Some(dir) = res["cwd"].as_str() {
+                    println!("{dir}");
+                } else {
+                    bail!("active pane has no tracked working directory");
+                }
+            }
         }
         Some(Commands::Grab {
             pid,
@@ -394,6 +454,27 @@ async fn main() -> Result<()> {
                     "tab.rename",
                     serde_json::json!({ "session": session, "name": name }),
                 ),
+                CtlCmd::SetCwd { path } => {
+                    let pane_id = if session.is_none() {
+                        std::env::var("PANEO_PANE")
+                            .ok()
+                            .and_then(|s| s.parse::<u64>().ok())
+                    } else {
+                        None
+                    };
+                    let base_dir = std::env::current_dir()
+                        .ok()
+                        .map(|p| p.to_string_lossy().into_owned());
+                    (
+                        "pane.set_cwd",
+                        serde_json::json!({
+                            "session": session,
+                            "pane_id": pane_id,
+                            "path": path,
+                            "base_dir": base_dir,
+                        }),
+                    )
+                }
                 CtlCmd::SendKeys { text } => (
                     "pane.send_keys",
                     serde_json::json!({ "session": session, "keys": text }),
@@ -900,7 +981,7 @@ _paneo_dynamic() {
                     return 0
                 fi
             fi
-        elif [[ ( "$sub" == "ctl" || "$sub" == "grab" || "$sub" == "adopt" || "$sub" == "take" ) && ( "$prev" == "-s" || "$prev" == "--session" ) ]]; then
+        elif [[ ( "$sub" == "ctl" || "$sub" == "grab" || "$sub" == "adopt" || "$sub" == "take" || "$sub" == "cwd" || "$sub" == "cd" ) && ( "$prev" == "-s" || "$prev" == "--session" ) ]]; then
             local sessions
             sessions=$(paneo "${sock_args[@]}" __complete sessions 2>/dev/null)
             if [[ -n "$sessions" ]]; then

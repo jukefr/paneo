@@ -9,6 +9,9 @@ paneo new -s build -d        # create a detached background session
 paneo ls                     # list active sessions (add --json for scripts)
 paneo attach work            # reattach to a session (alias: paneo a)
 paneo kill build             # kill a session and all of its panes
+paneo cwd                    # print the active pane's tracked working directory
+paneo cwd ~/Projects/app     # pin the active pane's tracked CWD manually (alias: paneo cd)
+paneo cwd -s work /srv/app   # pin CWD for a specific session
 paneo reload-server          # hot-reload the daemon binary in place
 paneo upgrade                # rebuild/install via cargo and hot-reload in place
 paneo kill-server            # stop the background daemon
@@ -21,6 +24,7 @@ paneo ctl -s work split
 paneo ctl -s work split --down
 paneo ctl -s work new-tab
 paneo ctl -s work rename-tab api
+paneo ctl -s work set-cwd ~/Projects/api
 paneo ctl -s work send-keys $'cargo test\r'
 paneo ctl -s work action toggle_float
 paneo ctl reload-config
@@ -48,6 +52,8 @@ Supported methods:
 - `session.kill` (`name`)
 - `pane.split` (`session`, `axis`: `"right"` or `"down"`)
 - `pane.send_keys` (`session`, `keys`)
+- `pane.set_cwd` (`path`; `session`, `pane_id`, `base_dir` optional)
+- `pane.get_cwd` (`session`, `pane_id` optional)
 - `pane.adopt_begin` / `pane.adopt_finish` / `pane.adopt_abort`
 - `tab.new` (`session`)
 - `tab.rename` (`session`, `name`)
