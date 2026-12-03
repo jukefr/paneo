@@ -1,0 +1,67 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/protocol",
+    "crates/config",
+    "crates/vt",
+    "crates/core",
+    "crates/server",
+    "crates/client",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/jukefr/paneo"
+authors = ["Kay"]
+
+[workspace.dependencies]
+paneo-protocol = { path = "crates/protocol" }
+paneo-config = { path = "crates/config" }
+paneo-vt = { path = "crates/vt" }
+paneo-core = { path = "crates/core" }
+paneo-server = { path = "crates/server" }
+paneo-client = { path = "crates/client" }
+
+alacritty_terminal = "0.26"
+portable-pty = "0.9"
+crossterm = "0.29"
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rmp-serde = "1"
+toml = "1"
+notify = "9"
+nucleo-matcher = "0.3"
+clap = { version = "4", features = ["derive"] }
+dirs = "7"
+unicode-width = "0.2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+thiserror = "2"
+anyhow = "1"
+
+[package]
+name = "paneo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "A modern, terminal-native multiplexer with floating panes, a command palette, and collision-free keybindings."
+
+[[bin]]
+name = "paneo"
+path = "src/main.rs"
+
+[dependencies]
+paneo-protocol.workspace = true
+paneo-config.workspace = true
+paneo-server.workspace = true
+paneo-client.workspace = true
+clap.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+tracing-subscriber.workspace = true

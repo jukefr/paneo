@@ -1,0 +1,12 @@
+[package]
+name = "paneo-config"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+paneo-protocol.workspace = true
+serde.workspace = true
+toml.workspace = true
+dirs.workspace = true
+thiserror.workspace = true

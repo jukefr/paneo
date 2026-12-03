@@ -1,0 +1,828 @@
+mod pty;
+
+use std::collections::HashMap;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use paneo_config::{Config, parse_action};
+use paneo_core::{CoreEffect, PaneoState};
+use paneo_protocol::{
+    Action, CLIENT_MAGIC, ClientId, ClientMessage, JsonRpcRequest, JsonRpcResponse, PaneId,
+    ServerMessage, Size, read_frame, write_frame, write_json_line,
+};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{mpsc, oneshot};
+use tracing::{debug, info, warn};
+
+use crate::pty::PtyHandle;
+
+pub fn default_socket_path() -> PathBuf {
+    if let Ok(custom) = std::env::var("PANEO_SOCKET")
+        && !custom.trim().is_empty()
+    {
+        return PathBuf::from(custom);
+    }
+    if let Some(runtime) = dirs::runtime_dir() {
+        return runtime.join("paneo").join("default.sock");
+    }
+    let user = std::env::var("USER").unwrap_or_else(|_| "user".to_string());
+    PathBuf::from(format!("/tmp/paneo-{user}/default.sock"))
+}
+
+pub(crate) enum ServerEvent {
+    ClientAttach {
+        session: Option<String>,
+        create_if_missing: bool,
+        size: Size,
+        cwd: Option<String>,
+        out_tx: mpsc::Sender<ServerMessage>,
+        reply: oneshot::Sender<Result<ClientId, String>>,
+    },
+    ClientMsg {
+        client_id: ClientId,
+        msg: ClientMessage,
+    },
+    ClientDisconnected {
+        client_id: ClientId,
+    },
+    PtyOutput {
+        pane_id: PaneId,
+        bytes: Vec<u8>,
+    },
+    PtyExited {
+        pane_id: PaneId,
+    },
+    JsonRpc {
+        req: JsonRpcRequest,
+        reply: oneshot::Sender<JsonRpcResponse>,
+    },
+    ConfigChanged,
+}
+
+pub async fn run_server(socket_path: PathBuf) -> Result<()> {
+    prepare_socket_path(&socket_path).await?;
+
+    let listener = UnixListener::bind(&socket_path)
+        .with_context(|| format!("failed to bind Unix socket at {}", socket_path.display()))?;
+    let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
+
+    info!("paneo daemon listening on {}", socket_path.display());
+
+    let config = Config::load_default().unwrap_or_else(|e| {
+        warn!("failed to load config, falling back to defaults: {e}");
+        Config::default()
+    });
+
+    let (event_tx, mut event_rx) = mpsc::channel::<ServerEvent>(1024);
+
+    // Watch config directory for live hot-reload.
+    let _watcher = spawn_config_watcher(event_tx.clone());
+
+    // Accept loop for both interactive MessagePack clients and JSON-RPC control connections.
+    let accept_tx = event_tx.clone();
+    let accept_handle = tokio::spawn(async move {
+        loop {
+            match listener.accept().await {
+                Ok((stream, _)) => {
+                    let tx = accept_tx.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = handle_connection(stream, tx).await {
+                            debug!("connection ended: {e}");
+                        }
+                    });
+                }
+                Err(e) => {
+                    warn!("accept error: {e}");
+                    break;
+                }
+            }
+        }
+    });
+
+    let mut state = PaneoState::new(config);
+    let mut ptys: HashMap<PaneId, PtyHandle> = HashMap::new();
+    let mut client_senders: HashMap<ClientId, mpsc::Sender<ServerMessage>> = HashMap::new();
+    let mut render_interval = tokio::time::interval(Duration::from_millis(16));
+    render_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let mut should_shutdown = false;
+
+    loop {
+        tokio::select! {
+            maybe_ev = event_rx.recv() => {
+                let Some(ev) = maybe_ev else {
+                    break;
+                };
+                match ev {
+                    ServerEvent::ClientAttach {
+                        session,
+                        create_if_missing,
+                        size,
+                        cwd,
+                        out_tx,
+                        reply,
+                    } => {
+                        match state.attach_client(session, create_if_missing, size, cwd) {
+                            Ok((cid, sid, sname, effects)) => {
+                                client_senders.insert(cid, out_tx.clone());
+                                let _ = out_tx.try_send(ServerMessage::Attached {
+                                    client_id: cid,
+                                    session_id: sid,
+                                    session_name: sname,
+                                });
+                                should_shutdown |= apply_effects(
+                                    effects,
+                                    &mut state,
+                                    &mut ptys,
+                                    &mut client_senders,
+                                    &socket_path,
+                                    &event_tx,
+                                );
+                                let _ = reply.send(Ok(cid));
+                                flush_renders(&mut state, &client_senders);
+                            }
+                            Err(msg) => {
+                                let _ = out_tx.try_send(ServerMessage::Error { message: msg.clone() });
+                                let _ = reply.send(Err(msg));
+                            }
+                        }
+                    }
+                    ServerEvent::ClientMsg { client_id, msg } => {
+                        let effects = match msg {
+                            ClientMessage::Resize(size) => state.resize_client(client_id, size),
+                            ClientMessage::Key(key) => state.handle_key(client_id, key),
+                            ClientMessage::Mouse(m) => state.handle_mouse(client_id, m),
+                            ClientMessage::Paste(text) => state.handle_paste(client_id, text),
+                            ClientMessage::Action(act) => state.execute_action(client_id, act),
+                            ClientMessage::Detach => state.execute_action(client_id, Action::Detach),
+                            ClientMessage::Ping => {
+                                if let Some(tx) = client_senders.get(&client_id) {
+                                    let _ = tx.try_send(ServerMessage::Pong);
+                                }
+                                Vec::new()
+                            }
+                            ClientMessage::Attach { .. } => Vec::new(),
+                        };
+                        should_shutdown |= apply_effects(
+                            effects,
+                            &mut state,
+                            &mut ptys,
+                            &mut client_senders,
+                            &socket_path,
+                            &event_tx,
+                        );
+                        // Immediate render on interactive client input for minimal perceived latency.
+                        if state.take_dirty() {
+                            flush_renders(&mut state, &client_senders);
+                        }
+                    }
+                    ServerEvent::ClientDisconnected { client_id } => {
+                        state.disconnect_client(client_id);
+                        client_senders.remove(&client_id);
+                    }
+                    ServerEvent::PtyOutput { pane_id, bytes } => {
+                        let effects = state.feed_pty_output(pane_id, &bytes);
+                        should_shutdown |= apply_effects(
+                            effects,
+                            &mut state,
+                            &mut ptys,
+                            &mut client_senders,
+                            &socket_path,
+                            &event_tx,
+                        );
+                    }
+                    ServerEvent::PtyExited { pane_id } => {
+                        ptys.remove(&pane_id);
+                        let effects = state.handle_pane_exited(pane_id);
+                        should_shutdown |= apply_effects(
+                            effects,
+                            &mut state,
+                            &mut ptys,
+                            &mut client_senders,
+                            &socket_path,
+                            &event_tx,
+                        );
+                        flush_renders(&mut state, &client_senders);
+                    }
+                    ServerEvent::JsonRpc { req, reply } => {
+                        let (resp, effects) = handle_json_rpc(&mut state, req);
+                        should_shutdown |= apply_effects(
+                            effects,
+                            &mut state,
+                            &mut ptys,
+                            &mut client_senders,
+                            &socket_path,
+                            &event_tx,
+                        );
+                        let _ = reply.send(resp);
+                        if state.take_dirty() {
+                            flush_renders(&mut state, &client_senders);
+                        }
+                    }
+                    ServerEvent::ConfigChanged => {
+                        match Config::load_default() {
+                            Ok(new_cfg) => {
+                                let eff = state.update_config(new_cfg);
+                                should_shutdown |= apply_effects(
+                                    eff,
+                                    &mut state,
+                                    &mut ptys,
+                                    &mut client_senders,
+                                    &socket_path,
+                                    &event_tx,
+                                );
+                                state.broadcast_toast("Config reloaded");
+                                flush_renders(&mut state, &client_senders);
+                            }
+                            Err(e) => {
+                                warn!("config reload failed: {e}");
+                                state.broadcast_toast(&format!("Config error: {e}"));
+                                flush_renders(&mut state, &client_senders);
+                            }
+                        }
+                    }
+                }
+
+                if should_shutdown {
+                    break;
+                }
+            }
+            _ = render_interval.tick() => {
+                if state.take_dirty() {
+                    flush_renders(&mut state, &client_senders);
+                }
+            }
+            _ = tokio::signal::ctrl_c() => {
+                info!("paneo daemon received Ctrl+C, shutting down");
+                break;
+            }
+        }
+    }
+
+    // Graceful teardown: stop accepting and unlink socket immediately, then tear down PTYs.
+    accept_handle.abort();
+    let _ = std::fs::remove_file(&socket_path);
+    for (_, tx) in client_senders.drain() {
+        let _ = tx.try_send(ServerMessage::Detached {
+            reason: "server stopped".to_string(),
+        });
+    }
+    for (_, pty) in ptys.drain() {
+        pty.kill();
+    }
+    info!("paneo daemon exited cleanly");
+    Ok(())
+}
+
+fn apply_effects(
+    effects: Vec<CoreEffect>,
+    state: &mut PaneoState,
+    ptys: &mut HashMap<PaneId, PtyHandle>,
+    client_senders: &mut HashMap<ClientId, mpsc::Sender<ServerMessage>>,
+    socket_path: &Path,
+    event_tx: &mpsc::Sender<ServerEvent>,
+) -> bool {
+    let mut shutdown = false;
+    for eff in effects {
+        match eff {
+            CoreEffect::SpawnPane { pane_id, size, cwd } => {
+                let shell = state.config.resolve_shell();
+                match PtyHandle::spawn(
+                    pane_id,
+                    size,
+                    &shell,
+                    cwd.as_deref(),
+                    socket_path,
+                    event_tx.clone(),
+                ) {
+                    Ok(handle) => {
+                        ptys.insert(pane_id, handle);
+                    }
+                    Err(e) => {
+                        warn!("failed to spawn PTY for pane {pane_id}: {e}");
+                        let _ = state.feed_pty_output(
+                            pane_id,
+                            format!("\r\n[paneo] failed to spawn shell '{shell}': {e}\r\n")
+                                .as_bytes(),
+                        );
+                    }
+                }
+            }
+            CoreEffect::KillPane { pane_id } => {
+                if let Some(handle) = ptys.remove(&pane_id) {
+                    handle.kill();
+                }
+            }
+            CoreEffect::ResizePty { pane_id, size } => {
+                if let Some(handle) = ptys.get(&pane_id) {
+                    handle.resize(size);
+                }
+            }
+            CoreEffect::WritePty { pane_id, bytes } => {
+                if let Some(handle) = ptys.get_mut(&pane_id) {
+                    handle.write_all(&bytes);
+                }
+            }
+            CoreEffect::Passthrough { client_id, event } => {
+                if let Some(tx) = client_senders.get(&client_id) {
+                    let _ = tx.try_send(ServerMessage::Passthrough(event));
+                }
+            }
+            CoreEffect::DetachClient { client_id, reason } => {
+                if let Some(tx) = client_senders.remove(&client_id) {
+                    let _ = tx.try_send(ServerMessage::Detached { reason });
+                }
+            }
+            CoreEffect::ReloadConfig => match Config::load_default() {
+                Ok(new_cfg) => {
+                    let resize_eff = state.update_config(new_cfg);
+                    for re in resize_eff {
+                        if let CoreEffect::ResizePty { pane_id, size } = re
+                            && let Some(handle) = ptys.get(&pane_id)
+                        {
+                            handle.resize(size);
+                        }
+                    }
+                    state.broadcast_toast("Config reloaded");
+                }
+                Err(e) => {
+                    state.broadcast_toast(&format!("Config error: {e}"));
+                }
+            },
+            CoreEffect::ShutdownServer => {
+                shutdown = true;
+            }
+        }
+    }
+    shutdown
+}
+
+fn flush_renders(
+    state: &mut PaneoState,
+    client_senders: &HashMap<ClientId, mpsc::Sender<ServerMessage>>,
+) {
+    let client_ids: Vec<ClientId> = client_senders.keys().copied().collect();
+    for cid in client_ids {
+        if let Some(frame) = state.render_client(cid) {
+            if !frame.full && frame.dirty_rows.is_empty() {
+                // Still send if cursor moved? RenderFrame always carries cursor;
+                // skip empty no-op frames only if nothing at all changed.
+                // Sending lightweight cursor-only frames is cheap and guarantees cursor accuracy.
+            }
+            if let Some(tx) = client_senders.get(&cid) {
+                let _ = tx.try_send(ServerMessage::Render(frame));
+            }
+        }
+    }
+}
+
+fn handle_json_rpc(
+    state: &mut PaneoState,
+    req: JsonRpcRequest,
+) -> (JsonRpcResponse, Vec<CoreEffect>) {
+    let id = req.id.clone();
+    match req.method.as_str() {
+        "server.ping" => (
+            JsonRpcResponse::ok(
+                id,
+                serde_json::json!({ "ok": true, "version": env!("CARGO_PKG_VERSION") }),
+            ),
+            Vec::new(),
+        ),
+        "server.shutdown" => (
+            JsonRpcResponse::ok(id, serde_json::json!({ "shutdown": true })),
+            vec![CoreEffect::ShutdownServer],
+        ),
+        "session.list" => {
+            let list = state.list_sessions();
+            (
+                JsonRpcResponse::ok(id, serde_json::to_value(list).unwrap_or_default()),
+                Vec::new(),
+            )
+        }
+        "session.new" => {
+            let name = req
+                .params
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let cwd = req
+                .params
+                .get("cwd")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let cols = req
+                .params
+                .get("cols")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(120) as u16;
+            let rows = req
+                .params
+                .get("rows")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(40) as u16;
+            if let Some(ref n) = name
+                && state.find_session_by_name(n).is_some()
+            {
+                return (
+                    JsonRpcResponse::err(id, -32001, format!("session '{n}' already exists")),
+                    Vec::new(),
+                );
+            }
+            let (sid, effects) = state.create_session(name, Size { cols, rows }, cwd);
+            let created_name = state
+                .sessions
+                .get(&sid)
+                .map(|s| s.name.clone())
+                .unwrap_or_default();
+            (
+                JsonRpcResponse::ok(id, serde_json::json!({ "id": sid, "name": created_name })),
+                effects,
+            )
+        }
+        "session.kill" => {
+            let Some(name) = req.params.get("name").and_then(|v| v.as_str()) else {
+                return (
+                    JsonRpcResponse::err(id, -32602, "missing required param 'name'"),
+                    Vec::new(),
+                );
+            };
+            match state.kill_session(name) {
+                Ok(effects) => (
+                    JsonRpcResponse::ok(id, serde_json::json!({ "killed": name })),
+                    effects,
+                ),
+                Err(msg) => (JsonRpcResponse::err(id, -32004, msg), Vec::new()),
+            }
+        }
+        "pane.split" => {
+            let session = req.params.get("session").and_then(|v| v.as_str());
+            let axis = req
+                .params
+                .get("axis")
+                .and_then(|v| v.as_str())
+                .unwrap_or("right");
+            let action = match axis {
+                "down" | "horizontal" => Action::SplitDown,
+                _ => Action::SplitRight,
+            };
+            match state.execute_ctl_action(session, action) {
+                Ok(eff) => (JsonRpcResponse::ok(id, serde_json::json!({ "ok": true })), eff),
+                Err(msg) => (JsonRpcResponse::err(id, -32000, msg), Vec::new()),
+            }
+        }
+        "pane.send_keys" => {
+            let session = req.params.get("session").and_then(|v| v.as_str());
+            let Some(keys) = req.params.get("keys").and_then(|v| v.as_str()) else {
+                return (
+                    JsonRpcResponse::err(id, -32602, "missing required param 'keys'"),
+                    Vec::new(),
+                );
+            };
+            match state.execute_ctl_action(session, Action::SendKeys(keys.to_string())) {
+                Ok(eff) => (JsonRpcResponse::ok(id, serde_json::json!({ "ok": true })), eff),
+                Err(msg) => (JsonRpcResponse::err(id, -32000, msg), Vec::new()),
+            }
+        }
+        "tab.new" => {
+            let session = req.params.get("session").and_then(|v| v.as_str());
+            match state.execute_ctl_action(session, Action::NewTab) {
+                Ok(eff) => (JsonRpcResponse::ok(id, serde_json::json!({ "ok": true })), eff),
+                Err(msg) => (JsonRpcResponse::err(id, -32000, msg), Vec::new()),
+            }
+        }
+        "action.run" => {
+            let session = req.params.get("session").and_then(|v| v.as_str());
+            let Some(act_str) = req.params.get("action").and_then(|v| v.as_str()) else {
+                return (
+                    JsonRpcResponse::err(id, -32602, "missing required param 'action'"),
+                    Vec::new(),
+                );
+            };
+            let action = match parse_action(act_str) {
+                Ok(a) => a,
+                Err(e) => return (JsonRpcResponse::err(id, -32602, e.to_string()), Vec::new()),
+            };
+            match state.execute_ctl_action(session, action) {
+                Ok(eff) => (JsonRpcResponse::ok(id, serde_json::json!({ "ok": true })), eff),
+                Err(msg) => (JsonRpcResponse::err(id, -32000, msg), Vec::new()),
+            }
+        }
+        "config.reload" => (
+            JsonRpcResponse::ok(id, serde_json::json!({ "reloaded": true })),
+            vec![CoreEffect::ReloadConfig],
+        ),
+        other => (
+            JsonRpcResponse::err(id, -32601, format!("unknown method '{other}'")),
+            Vec::new(),
+        ),
+    }
+}
+
+async fn handle_connection(
+    stream: UnixStream,
+    event_tx: mpsc::Sender<ServerEvent>,
+) -> Result<()> {
+    let (r, writer) = stream.into_split();
+    let mut reader = BufReader::new(r);
+    let buf = reader.fill_buf().await?;
+    if buf.is_empty() {
+        return Ok(());
+    }
+    if buf[0] == CLIENT_MAGIC[0] {
+        let mut magic = [0u8; 4];
+        reader.read_exact(&mut magic).await?;
+        if &magic != CLIENT_MAGIC {
+            bail!("invalid client magic header");
+        }
+        handle_interactive_client(reader, writer, event_tx).await
+    } else {
+        handle_json_rpc_stream(reader, writer, event_tx).await
+    }
+}
+
+async fn handle_interactive_client(
+    mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
+    mut writer: tokio::net::unix::OwnedWriteHalf,
+    event_tx: mpsc::Sender<ServerEvent>,
+) -> Result<()> {
+    let first: ClientMessage = read_frame(&mut reader).await?;
+    let ClientMessage::Attach {
+        session,
+        create_if_missing,
+        size,
+        cwd,
+    } = first
+    else {
+        let _ = write_frame(
+            &mut writer,
+            &ServerMessage::Error {
+                message: "first message must be Attach".to_string(),
+            },
+        )
+        .await;
+        return Ok(());
+    };
+
+    let (out_tx, mut out_rx) = mpsc::channel::<ServerMessage>(64);
+    let writer_task = tokio::spawn(async move {
+        while let Some(msg) = out_rx.recv().await {
+            let is_terminal = matches!(msg, ServerMessage::Detached { .. } | ServerMessage::Error { .. });
+            if write_frame(&mut writer, &msg).await.is_err() || is_terminal {
+                break;
+            }
+        }
+    });
+
+    let (reply_tx, reply_rx) = oneshot::channel();
+    if event_tx
+        .send(ServerEvent::ClientAttach {
+            session,
+            create_if_missing,
+            size,
+            cwd,
+            out_tx,
+            reply: reply_tx,
+        })
+        .await
+        .is_err()
+    {
+        return Ok(());
+    }
+
+    let client_id = match reply_rx.await {
+        Ok(Ok(cid)) => cid,
+        _ => {
+            let _ = writer_task.await;
+            return Ok(());
+        }
+    };
+
+    while let Ok(msg) = read_frame::<_, ClientMessage>(&mut reader).await {
+        let is_detach = matches!(msg, ClientMessage::Detach);
+        if event_tx
+            .send(ServerEvent::ClientMsg { client_id, msg })
+            .await
+            .is_err()
+        {
+            break;
+        }
+        if is_detach {
+            break;
+        }
+    }
+
+    let _ = event_tx
+        .send(ServerEvent::ClientDisconnected { client_id })
+        .await;
+    let _ = writer_task.await;
+    Ok(())
+}
+
+async fn handle_json_rpc_stream(
+    reader: BufReader<tokio::net::unix::OwnedReadHalf>,
+    mut writer: tokio::net::unix::OwnedWriteHalf,
+    event_tx: mpsc::Sender<ServerEvent>,
+) -> Result<()> {
+    let mut lines = reader.lines();
+
+    while let Some(line) = lines.next_line().await? {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let req: JsonRpcRequest = match serde_json::from_str(trimmed) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = write_json_line(
+                    &mut writer,
+                    &JsonRpcResponse::err(None, -32700, format!("parse error: {e}")),
+                )
+                .await;
+                continue;
+            }
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if event_tx
+            .send(ServerEvent::JsonRpc {
+                req,
+                reply: reply_tx,
+            })
+            .await
+            .is_err()
+        {
+            break;
+        }
+        if let Ok(resp) = reply_rx.await {
+            write_json_line(&mut writer, &resp).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn prepare_socket_path(socket_path: &Path) -> Result<()> {
+    if let Some(parent) = socket_path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create socket dir {}", parent.display()))?;
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+    }
+
+    if socket_path.exists() {
+        match UnixStream::connect(socket_path).await {
+            Ok(_) => {
+                bail!(
+                    "a paneo daemon is already listening on {}",
+                    socket_path.display()
+                );
+            }
+            Err(_) => {
+                std::fs::remove_file(socket_path).with_context(|| {
+                    format!("failed to clean stale socket {}", socket_path.display())
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn spawn_config_watcher(event_tx: mpsc::Sender<ServerEvent>) -> Option<RecommendedWatcher> {
+    let config_path = Config::default_path()?;
+    let watch_dir = config_path.parent()?.to_path_buf();
+    if !watch_dir.exists() {
+        return None;
+    }
+
+    let target_name = config_path.file_name()?.to_os_string();
+    let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+        if let Ok(ev) = res
+            && matches!(ev.kind, EventKind::Modify(_) | EventKind::Create(_))
+            && ev
+                .paths
+                .iter()
+                .any(|p| p.file_name() == Some(target_name.as_os_str()))
+        {
+            let _ = event_tx.try_send(ServerEvent::ConfigChanged);
+        }
+    })
+    .ok()?;
+
+    if watcher
+        .watch(&watch_dir, RecursiveMode::NonRecursive)
+        .is_err()
+    {
+        return None;
+    }
+    Some(watcher)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use paneo_protocol::read_json_line;
+
+    #[tokio::test]
+    async fn daemon_json_rpc_session_lifecycle_and_pty() {
+        let sock = std::env::temp_dir().join(format!(
+            "paneo-test-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+
+        let server_sock = sock.clone();
+        let server_task = tokio::spawn(async move { run_server(server_sock).await });
+
+        // Wait until socket is ready.
+        let mut connected = None;
+        for _ in 0..40 {
+            if let Ok(s) = UnixStream::connect(&sock).await {
+                connected = Some(s);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let stream = connected.expect("server did not start in time");
+        let (r, mut w) = stream.into_split();
+        let mut reader = BufReader::new(r);
+
+        // Ping.
+        write_json_line(
+            &mut w,
+            &JsonRpcRequest {
+                id: Some(serde_json::json!(1)),
+                method: "server.ping".into(),
+                params: serde_json::json!({}),
+            },
+        )
+        .await
+        .unwrap();
+        let resp: JsonRpcResponse = read_json_line(&mut reader).await.unwrap();
+        assert!(resp.error.is_none());
+
+        // Create session.
+        write_json_line(
+            &mut w,
+            &JsonRpcRequest {
+                id: Some(serde_json::json!(2)),
+                method: "session.new".into(),
+                params: serde_json::json!({ "name": "smoke" }),
+            },
+        )
+        .await
+        .unwrap();
+        let resp: JsonRpcResponse = read_json_line(&mut reader).await.unwrap();
+        assert_eq!(resp.result.unwrap()["name"], "smoke");
+
+        // Split pane.
+        write_json_line(
+            &mut w,
+            &JsonRpcRequest {
+                id: Some(serde_json::json!(3)),
+                method: "pane.split".into(),
+                params: serde_json::json!({ "session": "smoke", "axis": "right" }),
+            },
+        )
+        .await
+        .unwrap();
+        let resp: JsonRpcResponse = read_json_line(&mut reader).await.unwrap();
+        assert!(resp.error.is_none());
+
+        // Verify list reports 2 panes.
+        write_json_line(
+            &mut w,
+            &JsonRpcRequest {
+                id: Some(serde_json::json!(4)),
+                method: "session.list".into(),
+                params: serde_json::json!({}),
+            },
+        )
+        .await
+        .unwrap();
+        let resp: JsonRpcResponse = read_json_line(&mut reader).await.unwrap();
+        let sessions = resp.result.unwrap();
+        assert_eq!(sessions[0]["name"], "smoke");
+        assert_eq!(sessions[0]["pane_count"], 2);
+
+        // Shutdown cleanly.
+        write_json_line(
+            &mut w,
+            &JsonRpcRequest {
+                id: Some(serde_json::json!(5)),
+                method: "server.shutdown".into(),
+                params: serde_json::json!({}),
+            },
+        )
+        .await
+        .unwrap();
+        let _: JsonRpcResponse = read_json_line(&mut reader).await.unwrap();
+
+        server_task.await.unwrap().unwrap();
+        assert!(!sock.exists());
+    }
+}

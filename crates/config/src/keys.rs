@@ -1,0 +1,524 @@
+use std::collections::HashMap;
+
+use paneo_protocol::{Action, Direction, KeyCode, KeyEvent, KeyModifiers};
+use serde::{Deserialize, Serialize};
+
+use crate::{ConfigError, KeysConfig};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyPreset {
+    #[default]
+    Paneo,
+    LeaderOnly,
+    Tmux,
+}
+
+#[derive(Debug, Clone)]
+pub struct KeyMapEntry {
+    pub key_label: String,
+    pub action: Action,
+}
+
+#[derive(Debug, Clone)]
+pub struct KeyBindings {
+    pub leader: KeyEvent,
+    pub leader_label: String,
+    pub passthrough_lock: KeyEvent,
+    pub passthrough_lock_label: String,
+    pub direct_chords_enabled: bool,
+    pub which_key_popup: bool,
+    direct: HashMap<KeyEvent, Action>,
+    leader_map: HashMap<KeyEvent, Action>,
+    /// Ordered entries for the Which-Key bar and Command Palette hints.
+    pub leader_entries: Vec<KeyMapEntry>,
+    pub direct_entries: Vec<KeyMapEntry>,
+}
+
+impl KeyBindings {
+    pub fn from_config(cfg: &KeysConfig) -> Result<Self, ConfigError> {
+        let mut leader_str = cfg.leader.as_str();
+        let mut direct_enabled = cfg.direct_chords;
+
+        match cfg.preset {
+            KeyPreset::Paneo => {}
+            KeyPreset::LeaderOnly => {
+                direct_enabled = false;
+            }
+            KeyPreset::Tmux => {
+                if cfg.leader == "ctrl+space" {
+                    leader_str = "ctrl+b";
+                }
+                direct_enabled = false;
+            }
+        }
+
+        let leader = parse_key(leader_str)?;
+        let passthrough_lock = parse_key(&cfg.passthrough_lock)?;
+
+        let mut direct: HashMap<KeyEvent, Action> = HashMap::new();
+        let mut leader_map: HashMap<KeyEvent, Action> = HashMap::new();
+
+        // Populate preset defaults.
+        if direct_enabled {
+            let defaults = [
+                ("alt+shift+h", Action::FocusDirection(Direction::Left)),
+                ("alt+shift+j", Action::FocusDirection(Direction::Down)),
+                ("alt+shift+k", Action::FocusDirection(Direction::Up)),
+                ("alt+shift+l", Action::FocusDirection(Direction::Right)),
+                ("alt+shift+left", Action::FocusDirection(Direction::Left)),
+                ("alt+shift+down", Action::FocusDirection(Direction::Down)),
+                ("alt+shift+up", Action::FocusDirection(Direction::Up)),
+                ("alt+shift+right", Action::FocusDirection(Direction::Right)),
+                ("alt+shift+enter", Action::SplitRight),
+                ("alt+shift+\\", Action::SplitDown),
+                ("alt+shift+f", Action::ToggleFloat),
+                ("alt+shift+p", Action::ToggleCommandPalette),
+                ("alt+shift+s", Action::ToggleSessionSwitcher),
+                ("alt+shift+t", Action::NewTab),
+                ("alt+shift+w", Action::ClosePane),
+                ("alt+shift+z", Action::ToggleZoom),
+                ("alt+shift+[", Action::PrevTab),
+                ("alt+shift+]", Action::NextTab),
+            ];
+            for (k, act) in defaults {
+                direct.insert(parse_key(k)?, act);
+            }
+        }
+
+        let default_leader: Vec<(&str, Action)> = match cfg.preset {
+            KeyPreset::Tmux => vec![
+                ("%", Action::SplitRight),
+                ("\"", Action::SplitDown),
+                ("x", Action::ClosePane),
+                ("h", Action::FocusDirection(Direction::Left)),
+                ("j", Action::FocusDirection(Direction::Down)),
+                ("k", Action::FocusDirection(Direction::Up)),
+                ("l", Action::FocusDirection(Direction::Right)),
+                ("left", Action::FocusDirection(Direction::Left)),
+                ("down", Action::FocusDirection(Direction::Down)),
+                ("up", Action::FocusDirection(Direction::Up)),
+                ("right", Action::FocusDirection(Direction::Right)),
+                ("z", Action::ToggleZoom),
+                ("f", Action::ToggleFloat),
+                ("c", Action::NewTab),
+                ("n", Action::NextTab),
+                ("p", Action::PrevTab),
+                ("s", Action::ToggleSessionSwitcher),
+                (":", Action::ToggleCommandPalette),
+                ("[", Action::EnterCopyMode),
+                ("y", Action::YankLastCommandOutput),
+                ("g", Action::TogglePassthroughLock),
+                ("r", Action::ReloadConfig),
+                ("d", Action::Detach),
+                ("1", Action::SelectTab(0)),
+                ("2", Action::SelectTab(1)),
+                ("3", Action::SelectTab(2)),
+                ("4", Action::SelectTab(3)),
+                ("5", Action::SelectTab(4)),
+                ("6", Action::SelectTab(5)),
+                ("7", Action::SelectTab(6)),
+                ("8", Action::SelectTab(7)),
+                ("9", Action::SelectTab(8)),
+            ],
+            KeyPreset::Paneo | KeyPreset::LeaderOnly => vec![
+                ("v", Action::SplitRight),
+                ("|", Action::SplitRight),
+                ("s", Action::SplitDown),
+                ("-", Action::SplitDown),
+                ("x", Action::ClosePane),
+                ("h", Action::FocusDirection(Direction::Left)),
+                ("j", Action::FocusDirection(Direction::Down)),
+                ("k", Action::FocusDirection(Direction::Up)),
+                ("l", Action::FocusDirection(Direction::Right)),
+                ("left", Action::FocusDirection(Direction::Left)),
+                ("down", Action::FocusDirection(Direction::Down)),
+                ("up", Action::FocusDirection(Direction::Up)),
+                ("right", Action::FocusDirection(Direction::Right)),
+                (
+                    "shift+h",
+                    Action::ResizePane {
+                        direction: Direction::Left,
+                        delta: 4,
+                    },
+                ),
+                (
+                    "shift+j",
+                    Action::ResizePane {
+                        direction: Direction::Down,
+                        delta: 2,
+                    },
+                ),
+                (
+                    "shift+k",
+                    Action::ResizePane {
+                        direction: Direction::Up,
+                        delta: 2,
+                    },
+                ),
+                (
+                    "shift+l",
+                    Action::ResizePane {
+                        direction: Direction::Right,
+                        delta: 4,
+                    },
+                ),
+                ("z", Action::ToggleZoom),
+                ("f", Action::ToggleFloat),
+                ("t", Action::NewTab),
+                ("n", Action::NextTab),
+                ("b", Action::PrevTab),
+                ("p", Action::ToggleCommandPalette),
+                ("w", Action::ToggleSessionSwitcher),
+                ("[", Action::EnterCopyMode),
+                ("y", Action::YankLastCommandOutput),
+                ("g", Action::TogglePassthroughLock),
+                ("r", Action::ReloadConfig),
+                ("d", Action::Detach),
+                ("q", Action::QuitServer),
+                ("1", Action::SelectTab(0)),
+                ("2", Action::SelectTab(1)),
+                ("3", Action::SelectTab(2)),
+                ("4", Action::SelectTab(3)),
+                ("5", Action::SelectTab(4)),
+                ("6", Action::SelectTab(5)),
+                ("7", Action::SelectTab(6)),
+                ("8", Action::SelectTab(7)),
+                ("9", Action::SelectTab(8)),
+            ],
+        };
+
+        for (k, act) in default_leader {
+            leader_map.insert(parse_key(k)?, act);
+        }
+
+        // Apply user overrides.
+        for (k_str, act_str) in &cfg.direct {
+            let key = parse_key(k_str)?;
+            let action = parse_action(act_str)?;
+            if action == Action::Noop {
+                direct.remove(&key);
+            } else {
+                direct.insert(key, action);
+            }
+        }
+        for (k_str, act_str) in &cfg.leader_map {
+            let key = parse_key(k_str)?;
+            let action = parse_action(act_str)?;
+            if action == Action::Noop {
+                leader_map.remove(&key);
+            } else {
+                leader_map.insert(key, action);
+            }
+        }
+
+        let mut leader_entries: Vec<KeyMapEntry> = leader_map
+            .iter()
+            .map(|(k, a)| KeyMapEntry {
+                key_label: format_key(k),
+                action: a.clone(),
+            })
+            .collect();
+        leader_entries.sort_by(|a, b| a.key_label.cmp(&b.key_label));
+
+        let mut direct_entries: Vec<KeyMapEntry> = direct
+            .iter()
+            .map(|(k, a)| KeyMapEntry {
+                key_label: format_key(k),
+                action: a.clone(),
+            })
+            .collect();
+        direct_entries.sort_by(|a, b| a.key_label.cmp(&b.key_label));
+
+        Ok(Self {
+            leader_label: format_key(&leader),
+            leader,
+            passthrough_lock_label: format_key(&passthrough_lock),
+            passthrough_lock,
+            direct_chords_enabled: direct_enabled,
+            which_key_popup: cfg.which_key_popup,
+            direct,
+            leader_map,
+            leader_entries,
+            direct_entries,
+        })
+    }
+
+    pub fn lookup_direct(&self, key: &KeyEvent) -> Option<&Action> {
+        if !self.direct_chords_enabled {
+            return None;
+        }
+        let norm = normalize_key(key);
+        self.direct.get(&norm)
+    }
+
+    pub fn lookup_leader(&self, key: &KeyEvent) -> Option<&Action> {
+        let norm = normalize_key(key);
+        self.leader_map.get(&norm)
+    }
+
+    pub fn is_leader(&self, key: &KeyEvent) -> bool {
+        normalize_key(key) == self.leader
+    }
+
+    pub fn is_passthrough_lock(&self, key: &KeyEvent) -> bool {
+        normalize_key(key) == self.passthrough_lock
+    }
+
+    /// Returns the shortest human-readable keybinding hint for a given action.
+    pub fn hint_for(&self, action: &Action) -> Option<String> {
+        if let Some(e) = self.direct_entries.iter().find(|e| &e.action == action) {
+            return Some(e.key_label.clone());
+        }
+        if let Some(e) = self.leader_entries.iter().find(|e| &e.action == action) {
+            return Some(format!("{} {}", self.leader_label, e.key_label));
+        }
+        None
+    }
+}
+
+/// Normalize terminal key variations (legacy xterm vs Kitty CSI u) into a canonical form.
+pub fn normalize_key(key: &KeyEvent) -> KeyEvent {
+    let mut modifiers = key.modifiers;
+    let code = match key.code {
+        KeyCode::Char(c) if c.is_ascii_uppercase() => {
+            modifiers.shift = true;
+            KeyCode::Char(c.to_ascii_lowercase())
+        }
+        // Terminals often report shifted punctuation differently (e.g. `|` with or without SHIFT).
+        // When no ctrl/alt is pressed, strip shift on non-alphabetic punctuation so `|` or `[` match cleanly.
+        KeyCode::Char(c) if !c.is_ascii_alphabetic() && !modifiers.ctrl && !modifiers.alt => {
+            modifiers.shift = false;
+            KeyCode::Char(c)
+        }
+        // Handle shifted punctuation under alt+shift (e.g., alt+shift+[ arrives as alt+{ or alt+shift+{).
+        KeyCode::Char('{') if modifiers.alt => {
+            modifiers.shift = true;
+            KeyCode::Char('[')
+        }
+        KeyCode::Char('}') if modifiers.alt => {
+            modifiers.shift = true;
+            KeyCode::Char(']')
+        }
+        KeyCode::Char('|') if modifiers.alt => {
+            modifiers.shift = true;
+            KeyCode::Char('\\')
+        }
+        other => other,
+    };
+    KeyEvent { code, modifiers }
+}
+
+pub fn parse_key(spec: &str) -> Result<KeyEvent, ConfigError> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err(ConfigError::InvalidKey {
+            key: spec.to_string(),
+            reason: "empty key specification".to_string(),
+        });
+    }
+
+    // Single literal character like "+" or "[" or "|" or "\""
+    if trimmed.chars().count() == 1 {
+        let ch = trimmed.chars().next().unwrap();
+        return Ok(normalize_key(&KeyEvent {
+            code: KeyCode::Char(ch),
+            modifiers: KeyModifiers::NONE,
+        }));
+    }
+
+    let mut modifiers = KeyModifiers::NONE;
+    let parts: Vec<&str> = trimmed.split('+').collect();
+    if parts.is_empty() {
+        return Err(ConfigError::InvalidKey {
+            key: spec.to_string(),
+            reason: "missing key".to_string(),
+        });
+    }
+
+    for &mod_part in &parts[..parts.len() - 1] {
+        match mod_part.trim().to_ascii_lowercase().as_str() {
+            "ctrl" | "control" | "c" => modifiers.ctrl = true,
+            "alt" | "meta" | "opt" | "m" => modifiers.alt = true,
+            "shift" | "s" => modifiers.shift = true,
+            "super" | "cmd" | "win" => modifiers.super_key = true,
+            other => {
+                return Err(ConfigError::InvalidKey {
+                    key: spec.to_string(),
+                    reason: format!("unknown modifier '{other}'"),
+                });
+            }
+        }
+    }
+
+    let key_part = parts[parts.len() - 1].trim();
+    let lower = key_part.to_ascii_lowercase();
+    let code = match lower.as_str() {
+        "space" => KeyCode::Char(' '),
+        "enter" | "return" | "cr" => KeyCode::Enter,
+        "tab" => KeyCode::Tab,
+        "backtab" => KeyCode::BackTab,
+        "backspace" | "bs" => KeyCode::Backspace,
+        "esc" | "escape" => KeyCode::Esc,
+        "left" => KeyCode::Left,
+        "right" => KeyCode::Right,
+        "up" => KeyCode::Up,
+        "down" => KeyCode::Down,
+        "home" => KeyCode::Home,
+        "end" => KeyCode::End,
+        "pageup" | "pgup" => KeyCode::PageUp,
+        "pagedown" | "pgdn" => KeyCode::PageDown,
+        "insert" | "ins" => KeyCode::Insert,
+        "delete" | "del" => KeyCode::Delete,
+        "plus" => KeyCode::Char('+'),
+        "backslash" => KeyCode::Char('\\'),
+        "slash" => KeyCode::Char('/'),
+        "minus" => KeyCode::Char('-'),
+        s if s.starts_with('f') && s.len() >= 2 && s[1..].chars().all(|c| c.is_ascii_digit()) => {
+            let n: u8 = s[1..].parse().map_err(|_| ConfigError::InvalidKey {
+                key: spec.to_string(),
+                reason: "invalid function key".to_string(),
+            })?;
+            KeyCode::F(n)
+        }
+        _ if key_part.chars().count() == 1 => KeyCode::Char(key_part.chars().next().unwrap()),
+        _ => {
+            return Err(ConfigError::InvalidKey {
+                key: spec.to_string(),
+                reason: format!("unknown key '{key_part}'"),
+            });
+        }
+    };
+
+    Ok(normalize_key(&KeyEvent { code, modifiers }))
+}
+
+pub fn format_key(key: &KeyEvent) -> String {
+    let mut parts = Vec::new();
+    if key.modifiers.ctrl {
+        parts.push("Ctrl".to_string());
+    }
+    if key.modifiers.alt {
+        parts.push("Alt".to_string());
+    }
+    if key.modifiers.super_key {
+        parts.push("Super".to_string());
+    }
+    if key.modifiers.shift {
+        parts.push("Shift".to_string());
+    }
+    let key_str = match key.code {
+        KeyCode::Char(' ') => "Space".to_string(),
+        KeyCode::Char(c) => {
+            if key.modifiers.shift && c.is_ascii_lowercase() {
+                c.to_ascii_uppercase().to_string()
+            } else {
+                c.to_string()
+            }
+        }
+        KeyCode::Enter => "Enter".to_string(),
+        KeyCode::Tab => "Tab".to_string(),
+        KeyCode::BackTab => "BackTab".to_string(),
+        KeyCode::Backspace => "BS".to_string(),
+        KeyCode::Esc => "Esc".to_string(),
+        KeyCode::Left => "Left".to_string(),
+        KeyCode::Right => "Right".to_string(),
+        KeyCode::Up => "Up".to_string(),
+        KeyCode::Down => "Down".to_string(),
+        KeyCode::Home => "Home".to_string(),
+        KeyCode::End => "End".to_string(),
+        KeyCode::PageUp => "PgUp".to_string(),
+        KeyCode::PageDown => "PgDn".to_string(),
+        KeyCode::Insert => "Ins".to_string(),
+        KeyCode::Delete => "Del".to_string(),
+        KeyCode::F(n) => format!("F{n}"),
+    };
+    parts.push(key_str);
+    parts.join("+")
+}
+
+pub fn parse_action(raw: &str) -> Result<Action, ConfigError> {
+    let s = raw.trim().to_ascii_lowercase();
+    let act = match s.as_str() {
+        "split_right" | "split_vertical" => Action::SplitRight,
+        "split_down" | "split_horizontal" => Action::SplitDown,
+        "close_pane" => Action::ClosePane,
+        "focus_left" => Action::FocusDirection(Direction::Left),
+        "focus_down" => Action::FocusDirection(Direction::Down),
+        "focus_up" => Action::FocusDirection(Direction::Up),
+        "focus_right" => Action::FocusDirection(Direction::Right),
+        "focus_next" | "focus_next_pane" => Action::FocusNextPane,
+        "focus_prev" | "focus_prev_pane" => Action::FocusPrevPane,
+        "resize_left" => Action::ResizePane {
+            direction: Direction::Left,
+            delta: 4,
+        },
+        "resize_down" => Action::ResizePane {
+            direction: Direction::Down,
+            delta: 2,
+        },
+        "resize_up" => Action::ResizePane {
+            direction: Direction::Up,
+            delta: 2,
+        },
+        "resize_right" => Action::ResizePane {
+            direction: Direction::Right,
+            delta: 4,
+        },
+        "toggle_zoom" | "zoom" => Action::ToggleZoom,
+        "toggle_float" | "float" | "scratchpad" => Action::ToggleFloat,
+        "new_tab" => Action::NewTab,
+        "close_tab" => Action::CloseTab,
+        "next_tab" => Action::NextTab,
+        "prev_tab" => Action::PrevTab,
+        "detach" => Action::Detach,
+        "command_palette" | "toggle_command_palette" => Action::ToggleCommandPalette,
+        "session_switcher" | "toggle_session_switcher" => Action::ToggleSessionSwitcher,
+        "copy_mode" | "enter_copy_mode" => Action::EnterCopyMode,
+        "toggle_lock" | "toggle_passthrough_lock" | "lock" => Action::TogglePassthroughLock,
+        "yank_last_output" | "yank_last_command_output" => Action::YankLastCommandOutput,
+        "reload_config" => Action::ReloadConfig,
+        "quit_server" => Action::QuitServer,
+        "noop" | "none" | "unbind" => Action::Noop,
+        other if other.starts_with("tab_") => {
+            let idx: usize = other[4..]
+                .parse::<usize>()
+                .ok()
+                .and_then(|n| n.checked_sub(1))
+                .ok_or_else(|| ConfigError::InvalidAction(raw.to_string()))?;
+            Action::SelectTab(idx)
+        }
+        _ => return Err(ConfigError::InvalidAction(raw.to_string())),
+    };
+    Ok(act)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_and_normalize_alt_shift() {
+        let a = parse_key("alt+shift+h").unwrap();
+        let b = normalize_key(&KeyEvent {
+            code: KeyCode::Char('H'),
+            modifiers: KeyModifiers {
+                alt: true,
+                shift: false,
+                ctrl: false,
+                super_key: false,
+            },
+        });
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn parse_ctrl_space_and_f12() {
+        let leader = parse_key("ctrl+space").unwrap();
+        assert_eq!(leader.code, KeyCode::Char(' '));
+        assert!(leader.modifiers.ctrl);
+
+        let f12 = parse_key("f12").unwrap();
+        assert_eq!(f12.code, KeyCode::F(12));
+    }
+}

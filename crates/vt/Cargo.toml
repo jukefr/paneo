@@ -1,0 +1,9 @@
+[package]
+name = "paneo-vt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+paneo-protocol.workspace = true
+alacritty_terminal.workspace = true

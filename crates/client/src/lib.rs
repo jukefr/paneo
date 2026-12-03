@@ -1,0 +1,227 @@
+mod input;
+mod renderer;
+
+use std::io::{self, Write};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use crossterm::event::{
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
+use crossterm::execute;
+use crossterm::terminal::{
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+};
+use paneo_protocol::{
+    CLIENT_MAGIC, ClientMessage, JsonRpcRequest, JsonRpcResponse, ServerMessage, Size, read_frame,
+    read_json_line, write_frame, write_json_line,
+};
+use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+use tokio::sync::mpsc;
+
+use crate::input::translate_event;
+use crate::renderer::AnsiRenderer;
+
+struct TerminalGuard {
+    kitty_pushed: bool,
+    mouse_enabled: bool,
+}
+
+impl TerminalGuard {
+    fn enter() -> Result<Self> {
+        enable_raw_mode().context("failed to enable terminal raw mode")?;
+        let mut stdout = io::stdout();
+        execute!(
+            stdout,
+            EnterAlternateScreen,
+            EnableBracketedPaste,
+            EnableMouseCapture
+        )
+        .context("failed to initialize alternate screen")?;
+
+        let term = std::env::var("TERM").unwrap_or_default();
+        let allow_kitty = !matches!(term.as_str(), "" | "dumb" | "linux" | "vt100");
+        let kitty_pushed = allow_kitty
+            && execute!(
+                stdout,
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            )
+            .is_ok();
+
+        Ok(Self {
+            kitty_pushed,
+            mouse_enabled: true,
+        })
+    }
+
+    fn set_mouse(&mut self, enabled: bool) {
+        if self.mouse_enabled == enabled {
+            return;
+        }
+        let mut stdout = io::stdout();
+        let res = if enabled {
+            execute!(stdout, EnableMouseCapture)
+        } else {
+            execute!(stdout, DisableMouseCapture)
+        };
+        if res.is_ok() {
+            self.mouse_enabled = enabled;
+        }
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let mut stdout = io::stdout();
+        let _ = stdout.write_all(b"\x1b[?2026l\x1b[0 q\x1b[?25h\x1b[0m");
+        if self.kitty_pushed {
+            let _ = execute!(stdout, PopKeyboardEnhancementFlags);
+        }
+        if self.mouse_enabled {
+            let _ = execute!(stdout, DisableMouseCapture);
+        }
+        let _ = execute!(stdout, DisableBracketedPaste, LeaveAlternateScreen);
+        let _ = stdout.flush();
+        let _ = disable_raw_mode();
+    }
+}
+
+pub async fn run_attach(
+    socket_path: &Path,
+    session: Option<String>,
+    create_if_missing: bool,
+) -> Result<Option<String>> {
+    let mut stream = UnixStream::connect(socket_path)
+        .await
+        .with_context(|| format!("failed to connect to paneo daemon at {}", socket_path.display()))?;
+
+    let (cols, rows) = crossterm::terminal::size().unwrap_or((120, 40));
+    let cwd = std::env::current_dir()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned());
+
+    stream.write_all(CLIENT_MAGIC).await?;
+    let (mut reader, mut writer) = stream.into_split();
+
+    write_frame(
+        &mut writer,
+        &ClientMessage::Attach {
+            session,
+            create_if_missing,
+            size: Size { cols, rows },
+            cwd,
+        },
+    )
+    .await?;
+
+    // Wait for server handshake before entering alternate screen so errors print cleanly.
+    let first: ServerMessage = read_frame(&mut reader).await?;
+    match first {
+        ServerMessage::Attached { .. } => {}
+        ServerMessage::Error { message } => bail!("{message}"),
+        other => bail!("unexpected handshake response: {other:?}"),
+    }
+
+    let mut term_guard = TerminalGuard::enter()?;
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let (input_tx, mut input_rx) = mpsc::channel::<ClientMessage>(256);
+
+    // Spawn blocking terminal input thread using poll so shutdown is clean and responsive.
+    let stop_input = Arc::clone(&stop_flag);
+    let input_thread = std::thread::Builder::new()
+        .name("paneo-input".to_string())
+        .spawn(move || {
+            while !stop_input.load(Ordering::Relaxed) {
+                match crossterm::event::poll(Duration::from_millis(50)) {
+                    Ok(true) => match crossterm::event::read() {
+                        Ok(ev) => {
+                            if let Some(msg) = translate_event(ev)
+                                && input_tx.blocking_send(msg).is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    },
+                    Ok(false) => {}
+                    Err(_) => break,
+                }
+            }
+        })?;
+
+    let mut renderer = AnsiRenderer::new();
+    let mut stdout = io::stdout();
+    let mut detach_reason: Option<String> = None;
+
+    loop {
+        tokio::select! {
+            server_msg = read_frame::<_, ServerMessage>(&mut reader) => {
+                match server_msg {
+                    Ok(ServerMessage::Render(frame)) => {
+                        term_guard.set_mouse(frame.mouse_tracking);
+                        renderer.render(&mut stdout, &frame)?;
+                    }
+                    Ok(ServerMessage::Passthrough(ev)) => {
+                        renderer.emit_passthrough(&mut stdout, &ev)?;
+                    }
+                    Ok(ServerMessage::Detached { reason }) => {
+                        detach_reason = Some(reason);
+                        break;
+                    }
+                    Ok(ServerMessage::Error { message }) => {
+                        detach_reason = Some(format!("error: {message}"));
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        detach_reason = Some("disconnected from daemon".to_string());
+                        break;
+                    }
+                }
+            }
+            maybe_input = input_rx.recv() => {
+                let Some(msg) = maybe_input else {
+                    break;
+                };
+                if write_frame(&mut writer, &msg).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+
+    stop_flag.store(true, Ordering::Relaxed);
+    drop(term_guard);
+    let _ = input_thread.join();
+
+    Ok(detach_reason)
+}
+
+pub async fn rpc_call(
+    socket_path: &Path,
+    method: &str,
+    params: serde_json::Value,
+) -> Result<serde_json::Value> {
+    let stream = UnixStream::connect(socket_path)
+        .await
+        .with_context(|| format!("could not connect to paneo daemon at {}", socket_path.display()))?;
+    let (r, mut w) = stream.into_split();
+    let mut reader = BufReader::new(r);
+
+    let req = JsonRpcRequest {
+        id: Some(serde_json::json!(1)),
+        method: method.to_string(),
+        params,
+    };
+    write_json_line(&mut w, &req).await?;
+    let resp: JsonRpcResponse = read_json_line(&mut reader).await?;
+    if let Some(err) = resp.error {
+        bail!("{}", err.message);
+    }
+    Ok(resp.result.unwrap_or(serde_json::Value::Null))
+}

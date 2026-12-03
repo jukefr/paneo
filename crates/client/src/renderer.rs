@@ -1,0 +1,381 @@
+use std::io::Write;
+
+use paneo_protocol::{Cell, Color, CursorShape, CursorState, PassthroughEvent, RenderFrame, cell_flags};
+
+pub struct AnsiRenderer {
+    cols: u16,
+    rows: u16,
+    prev_cells: Vec<Cell>,
+    last_title: Option<String>,
+    last_cursor: Option<CursorState>,
+    buf: Vec<u8>,
+}
+
+impl Default for AnsiRenderer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AnsiRenderer {
+    pub fn new() -> Self {
+        Self {
+            cols: 0,
+            rows: 0,
+            prev_cells: Vec::new(),
+            last_title: None,
+            last_cursor: None,
+            buf: Vec::with_capacity(64 * 1024),
+        }
+    }
+
+    pub fn render<W: Write>(&mut self, out: &mut W, frame: &RenderFrame) -> std::io::Result<()> {
+        let size_changed = self.cols != frame.cols || self.rows != frame.rows;
+        if !size_changed
+            && !frame.full
+            && frame.dirty_rows.is_empty()
+            && self.last_cursor == Some(frame.cursor)
+            && self.last_title == frame.title
+        {
+            return Ok(());
+        }
+
+        self.buf.clear();
+
+        // Begin DEC 2026 Synchronized Update (prevents tearing & flicker).
+        self.buf.extend_from_slice(b"\x1b[?2026h");
+        // Hide cursor while drawing.
+        self.buf.extend_from_slice(b"\x1b[?25l");
+
+        if size_changed || frame.full {
+            self.cols = frame.cols;
+            self.rows = frame.rows;
+            self.prev_cells = vec![Cell::default(); (frame.cols as usize) * (frame.rows as usize)];
+            if size_changed {
+                self.buf.extend_from_slice(b"\x1b[0m\x1b[2J");
+            }
+        }
+
+        let mut cur_fg = Color::Default;
+        let mut cur_bg = Color::Default;
+        let mut cur_ul: Option<Color> = None;
+        let mut cur_flags = 0u16;
+        let mut style_initialized = false;
+
+        let cols = frame.cols as usize;
+        for dirty_row in &frame.dirty_rows {
+            let y = dirty_row.y;
+            if y >= frame.rows {
+                continue;
+            }
+            let row_offset = (y as usize) * cols;
+            let mut cursor_x: Option<u16> = None;
+
+            for (x_idx, cell) in dirty_row.cells.iter().enumerate() {
+                if x_idx >= cols {
+                    break;
+                }
+                let x = x_idx as u16;
+                let idx = row_offset + x_idx;
+                let changed = frame.full || size_changed || self.prev_cells[idx] != *cell;
+                if !changed {
+                    continue;
+                }
+                self.prev_cells[idx] = *cell;
+
+                if (cell.flags & cell_flags::WIDE_CHAR_SPACER) != 0 {
+                    continue;
+                }
+
+                if cursor_x != Some(x) {
+                    let _ = write!(self.buf, "\x1b[{};{}H", y + 1, x + 1);
+                }
+
+                let style_flags = cell.flags & !(cell_flags::WIDE_CHAR | cell_flags::WIDE_CHAR_SPACER);
+                if !style_initialized
+                    || cur_fg != cell.fg
+                    || cur_bg != cell.bg
+                    || cur_ul != cell.underline_color
+                    || cur_flags != style_flags
+                {
+                    emit_sgr(&mut self.buf, cell.fg, cell.bg, cell.underline_color, style_flags);
+                    cur_fg = cell.fg;
+                    cur_bg = cell.bg;
+                    cur_ul = cell.underline_color;
+                    cur_flags = style_flags;
+                    style_initialized = true;
+                }
+
+                let ch = if cell.ch == '\0' { ' ' } else { cell.ch };
+                let mut utf8 = [0u8; 4];
+                self.buf
+                    .extend_from_slice(ch.encode_utf8(&mut utf8).as_bytes());
+
+                let advance = if (cell.flags & cell_flags::WIDE_CHAR) != 0 {
+                    2
+                } else {
+                    1
+                };
+                cursor_x = Some(x + advance);
+            }
+        }
+
+        // Reset SGR after frame cells.
+        self.buf.extend_from_slice(b"\x1b[0m");
+
+        // Update outer terminal title if changed.
+        if frame.title != self.last_title {
+            if let Some(title) = &frame.title {
+                let sanitized: String = title
+                    .chars()
+                    .filter(|&c| c != '\x07' && c != '\x1b' && !c.is_control())
+                    .collect();
+                let _ = write!(self.buf, "\x1b]0;{sanitized}\x07");
+            }
+            self.last_title = frame.title.clone();
+        }
+
+        // Position & show cursor according to active pane / overlay.
+        if frame.cursor.visible && frame.cursor.shape != CursorShape::Hidden {
+            let shape_code = match frame.cursor.shape {
+                CursorShape::Block => 2,
+                CursorShape::Underline => 4,
+                CursorShape::Beam => 6,
+                CursorShape::Hidden => 2,
+            };
+            let _ = write!(
+                self.buf,
+                "\x1b[{shape_code} q\x1b[{};{}H\x1b[?25h",
+                frame.cursor.y + 1,
+                frame.cursor.x + 1
+            );
+        }
+
+        self.last_cursor = Some(frame.cursor);
+
+        // End DEC 2026 Synchronized Update.
+        self.buf.extend_from_slice(b"\x1b[?2026l");
+
+        out.write_all(&self.buf)?;
+        out.flush()
+    }
+
+    pub fn emit_passthrough<W: Write>(
+        &mut self,
+        out: &mut W,
+        event: &PassthroughEvent,
+    ) -> std::io::Result<()> {
+        match event {
+            PassthroughEvent::Osc52Clipboard {
+                selection,
+                data_base64,
+            } => {
+                write!(out, "\x1b]52;{selection};{data_base64}\x07")?;
+                if let Some(decoded) = base64_decode(data_base64) {
+                    copy_to_local_clipboard(decoded);
+                }
+            }
+            PassthroughEvent::Bell => {
+                out.write_all(b"\x07")?;
+            }
+            PassthroughEvent::Title(t) => {
+                write!(out, "\x1b]0;{t}\x07")?;
+            }
+            PassthroughEvent::Raw(bytes) => {
+                out.write_all(bytes)?;
+            }
+        }
+        out.flush()
+    }
+}
+
+/// Best-effort local clipboard sync (Wayland `wl-copy` or X11 `xclip`/`xsel`)
+/// running off the render thread so OSC 52 works over SSH and local paste works everywhere.
+fn copy_to_local_clipboard(bytes: Vec<u8>) {
+    use std::process::{Command, Stdio};
+
+    let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    let has_x11 = std::env::var_os("DISPLAY").is_some();
+    if !has_wayland && !has_x11 {
+        return;
+    }
+
+    std::thread::spawn(move || {
+        let candidates: Vec<(&str, &[&str])> = if has_wayland {
+            vec![
+                ("wl-copy", &[]),
+                ("xclip", &["-selection", "clipboard"]),
+                ("xsel", &["--clipboard", "--input"]),
+            ]
+        } else {
+            vec![
+                ("xclip", &["-selection", "clipboard"]),
+                ("xsel", &["--clipboard", "--input"]),
+            ]
+        };
+
+        for (bin, args) in candidates {
+            if let Ok(mut child) = Command::new(bin)
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(&bytes);
+                }
+                let _ = child.wait();
+                break;
+            }
+        }
+    });
+}
+
+fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    for &b in input.as_bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\r' | b'\n' | b' ' => continue,
+            _ => return None,
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn emit_sgr(buf: &mut Vec<u8>, fg: Color, bg: Color, ul_color: Option<Color>, flags: u16) {
+    buf.extend_from_slice(b"\x1b[0");
+
+    if (flags & cell_flags::BOLD) != 0 {
+        buf.extend_from_slice(b";1");
+    }
+    if (flags & cell_flags::DIM) != 0 {
+        buf.extend_from_slice(b";2");
+    }
+    if (flags & cell_flags::ITALIC) != 0 {
+        buf.extend_from_slice(b";3");
+    }
+    if (flags & cell_flags::UNDERCURL) != 0 {
+        buf.extend_from_slice(b";4:3");
+    } else if (flags & cell_flags::DOUBLE_UNDERLINE) != 0 {
+        buf.extend_from_slice(b";4:2");
+    } else if (flags & cell_flags::UNDERLINE) != 0 {
+        buf.extend_from_slice(b";4");
+    }
+    if (flags & cell_flags::BLINK) != 0 {
+        buf.extend_from_slice(b";5");
+    }
+    if (flags & cell_flags::INVERSE) != 0 {
+        buf.extend_from_slice(b";7");
+    }
+    if (flags & cell_flags::HIDDEN) != 0 {
+        buf.extend_from_slice(b";8");
+    }
+    if (flags & cell_flags::STRIKETHROUGH) != 0 {
+        buf.extend_from_slice(b";9");
+    }
+
+    match fg {
+        Color::Default => {}
+        Color::Indexed(idx) if idx < 8 => {
+            let _ = write!(buf, ";{}", 30 + idx);
+        }
+        Color::Indexed(idx) if idx < 16 => {
+            let _ = write!(buf, ";{}", 90 + (idx - 8));
+        }
+        Color::Indexed(idx) => {
+            let _ = write!(buf, ";38;5;{idx}");
+        }
+        Color::Rgb(r, g, b) => {
+            let _ = write!(buf, ";38;2;{r};{g};{b}");
+        }
+    }
+
+    match bg {
+        Color::Default => {}
+        Color::Indexed(idx) if idx < 8 => {
+            let _ = write!(buf, ";{}", 40 + idx);
+        }
+        Color::Indexed(idx) if idx < 16 => {
+            let _ = write!(buf, ";{}", 100 + (idx - 8));
+        }
+        Color::Indexed(idx) => {
+            let _ = write!(buf, ";48;5;{idx}");
+        }
+        Color::Rgb(r, g, b) => {
+            let _ = write!(buf, ";48;2;{r};{g};{b}");
+        }
+    }
+
+    if let Some(ul) = ul_color {
+        match ul {
+            Color::Default => {}
+            Color::Indexed(idx) => {
+                let _ = write!(buf, ";58;5;{idx}");
+            }
+            Color::Rgb(r, g, b) => {
+                let _ = write!(buf, ";58;2;{r};{g};{b}");
+            }
+        }
+    }
+
+    buf.push(b'm');
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use paneo_protocol::{CursorState, DirtyRow};
+
+    #[test]
+    fn renderer_wraps_in_dec2026_and_skips_unchanged_cells() {
+        let mut r = AnsiRenderer::new();
+        let row = DirtyRow {
+            y: 0,
+            cells: vec![
+                Cell {
+                    ch: 'A',
+                    fg: Color::Rgb(255, 0, 128),
+                    bg: Color::Default,
+                    underline_color: None,
+                    flags: cell_flags::BOLD,
+                },
+                Cell::default(),
+            ],
+        };
+        let frame = RenderFrame {
+            cols: 2,
+            rows: 1,
+            full: true,
+            dirty_rows: vec![row],
+            cursor: CursorState {
+                x: 1,
+                y: 0,
+                shape: CursorShape::Beam,
+                visible: true,
+            },
+            title: Some("paneo".into()),
+            mouse_tracking: true,
+        };
+        let mut out = Vec::new();
+        r.render(&mut out, &frame).unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.starts_with("\x1b[?2026h"));
+        assert!(s.ends_with("\x1b[?2026l"));
+        assert!(s.contains("38;2;255;0;128"));
+        assert!(s.contains('A'));
+    }
+}

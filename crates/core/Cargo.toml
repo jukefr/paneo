@@ -1,0 +1,12 @@
+[package]
+name = "paneo-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+paneo-protocol.workspace = true
+paneo-config.workspace = true
+paneo-vt.workspace = true
+nucleo-matcher.workspace = true
+unicode-width.workspace = true

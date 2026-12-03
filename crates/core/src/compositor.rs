@@ -1,0 +1,1209 @@
+use std::collections::HashMap;
+
+use paneo_config::{BorderChars, BorderStyle, Config, PaneFrames, ResolvedTheme, StatusBarPosition};
+use paneo_protocol::{
+    Cell, Color, CursorShape, CursorState, PaneId, Rect, Size, SplitAxis, cell_flags,
+};
+use paneo_vt::TerminalSnapshot;
+use unicode_width::UnicodeWidthChar;
+
+use crate::layout::DividerHit;
+use crate::overlay::{ClientMode, CopyModeState, PaletteState, SwitcherState};
+
+pub struct PaneRenderInput<'a> {
+    pub id: PaneId,
+    pub rect: Rect,
+    pub is_active: bool,
+    pub is_floating: bool,
+    pub is_zoomed: bool,
+    pub has_bell: bool,
+    pub exited: bool,
+    pub label: String,
+    pub snapshot: TerminalSnapshot,
+    pub copy_state: Option<&'a CopyModeState>,
+    /// Optional mouse drag selection range `((start_abs_line, start_col), (end_abs_line, end_col))`.
+    pub mouse_selection: Option<((usize, u16), (usize, u16))>,
+}
+
+pub struct TabBarItem {
+    pub index: usize,
+    pub name: String,
+    pub active: bool,
+    pub has_bell: bool,
+    pub pane_count: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct TabHitbox {
+    pub tab_index: usize,
+    pub x_start: u16,
+    pub x_end: u16,
+    pub row: u16,
+}
+
+pub struct ComposeContext<'a> {
+    pub screen_size: Size,
+    pub config: &'a Config,
+    pub session_name: &'a str,
+    pub tabs: &'a [TabBarItem],
+    pub tiled_panes: Vec<PaneRenderInput<'a>>,
+    pub dividers: Vec<DividerHit>,
+    pub floating_pane: Option<PaneRenderInput<'a>>,
+    pub mode: &'a ClientMode,
+    pub toast: Option<&'a str>,
+    pub active_title: Option<String>,
+    pub active_pane_label: Option<String>,
+    pub mouse_tracking: bool,
+}
+
+pub struct ComposedFrame {
+    pub cols: u16,
+    pub rows: u16,
+    pub cells: Vec<Cell>,
+    pub cursor: CursorState,
+    pub title: Option<String>,
+    pub mouse_tracking: bool,
+    pub tab_hitboxes: Vec<TabHitbox>,
+}
+
+pub fn workspace_rect(screen: Size, status_bar: StatusBarPosition) -> Rect {
+    if screen.rows <= 1 || status_bar == StatusBarPosition::Hidden {
+        return Rect {
+            x: 0,
+            y: 0,
+            cols: screen.cols,
+            rows: screen.rows,
+        };
+    }
+    match status_bar {
+        StatusBarPosition::Bottom => Rect {
+            x: 0,
+            y: 0,
+            cols: screen.cols,
+            rows: screen.rows - 1,
+        },
+        StatusBarPosition::Top => Rect {
+            x: 0,
+            y: 1,
+            cols: screen.cols,
+            rows: screen.rows - 1,
+        },
+        StatusBarPosition::Hidden => unreachable!(),
+    }
+}
+
+pub fn status_bar_row(screen: Size, status_bar: StatusBarPosition) -> Option<u16> {
+    if screen.rows <= 1 {
+        return None;
+    }
+    match status_bar {
+        StatusBarPosition::Bottom => Some(screen.rows - 1),
+        StatusBarPosition::Top => Some(0),
+        StatusBarPosition::Hidden => None,
+    }
+}
+
+struct Canvas {
+    cols: u16,
+    rows: u16,
+    cells: Vec<Cell>,
+}
+
+impl Canvas {
+    fn new(cols: u16, rows: u16) -> Self {
+        Self {
+            cols,
+            rows,
+            cells: vec![Cell::default(); (cols as usize) * (rows as usize)],
+        }
+    }
+
+    fn set(&mut self, x: u16, y: u16, cell: Cell) {
+        if x < self.cols && y < self.rows {
+            self.cells[(y as usize) * (self.cols as usize) + (x as usize)] = cell;
+        }
+    }
+
+    fn get_mut(&mut self, x: u16, y: u16) -> Option<&mut Cell> {
+        if x < self.cols && y < self.rows {
+            Some(&mut self.cells[(y as usize) * (self.cols as usize) + (x as usize)])
+        } else {
+            None
+        }
+    }
+
+    fn fill_rect(&mut self, rect: Rect, fg: Color, bg: Color) {
+        let cell = Cell::blank(fg, bg);
+        for y in rect.y..rect.y.saturating_add(rect.rows).min(self.rows) {
+            for x in rect.x..rect.x.saturating_add(rect.cols).min(self.cols) {
+                self.set(x, y, cell);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text(
+        &mut self,
+        x: u16,
+        y: u16,
+        max_cols: u16,
+        text: &str,
+        fg: Color,
+        bg: Color,
+        flags: u16,
+    ) -> u16 {
+        if y >= self.rows || max_cols == 0 {
+            return 0;
+        }
+        let mut dx = 0u16;
+        for ch in text.chars() {
+            let w = UnicodeWidthChar::width(ch).unwrap_or(0) as u16;
+            if w == 0 {
+                continue;
+            }
+            if dx + w > max_cols || x + dx >= self.cols {
+                break;
+            }
+            let mut cflags = flags;
+            if w == 2 {
+                cflags |= cell_flags::WIDE_CHAR;
+            }
+            self.set(
+                x + dx,
+                y,
+                Cell {
+                    ch,
+                    fg,
+                    bg,
+                    underline_color: None,
+                    flags: cflags,
+                },
+            );
+            if w == 2 && x + dx + 1 < self.cols && dx + 1 < max_cols {
+                self.set(
+                    x + dx + 1,
+                    y,
+                    Cell {
+                        ch: ' ',
+                        fg,
+                        bg,
+                        underline_color: None,
+                        flags: cell_flags::WIDE_CHAR_SPACER,
+                    },
+                );
+            }
+            dx += w;
+        }
+        dx
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_box(
+        &mut self,
+        rect: Rect,
+        chars: BorderChars,
+        border_fg: Color,
+        bg: Color,
+        title: Option<&str>,
+        title_fg: Color,
+        bold_title: bool,
+    ) {
+        if rect.cols < 2 || rect.rows < 2 {
+            return;
+        }
+        let right = rect.x + rect.cols - 1;
+        let bottom = rect.y + rect.rows - 1;
+
+        let bcell = |ch: char| Cell {
+            ch,
+            fg: border_fg,
+            bg,
+            underline_color: None,
+            flags: 0,
+        };
+
+        self.set(rect.x, rect.y, bcell(chars.top_left));
+        self.set(right, rect.y, bcell(chars.top_right));
+        self.set(rect.x, bottom, bcell(chars.bottom_left));
+        self.set(right, bottom, bcell(chars.bottom_right));
+
+        for x in (rect.x + 1)..right {
+            self.set(x, rect.y, bcell(chars.horizontal));
+            self.set(x, bottom, bcell(chars.horizontal));
+        }
+        for y in (rect.y + 1)..bottom {
+            self.set(rect.x, y, bcell(chars.vertical));
+            self.set(right, y, bcell(chars.vertical));
+        }
+
+        if let Some(t) = title
+            && rect.cols > 6
+        {
+            let avail = rect.cols.saturating_sub(4);
+            let title_text = truncate_str(t, avail as usize);
+            let flags = if bold_title { cell_flags::BOLD } else { 0 };
+            self.draw_text(rect.x + 2, rect.y, avail, &title_text, title_fg, bg, flags);
+        }
+    }
+}
+
+pub fn compose_frame(ctx: ComposeContext<'_>) -> ComposedFrame {
+    let cols = ctx.screen_size.cols.max(1);
+    let rows = ctx.screen_size.rows.max(1);
+    let theme = &ctx.config.theme;
+    let border_chars = ctx.config.general.border_style.chars();
+    let pane_frames = ctx.config.general.pane_frames;
+
+    let mut canvas = Canvas::new(cols, rows);
+    let mut cursor = CursorState {
+        x: 0,
+        y: 0,
+        shape: CursorShape::Block,
+        visible: false,
+    };
+
+    // 1. Draw tiled panes (edge-to-edge by default, or boxed when pane_frames = "boxes").
+    let active_tiled_rect = ctx
+        .tiled_panes
+        .iter()
+        .find(|p| p.is_active)
+        .map(|p| p.rect);
+
+    for pane in &ctx.tiled_panes {
+        match pane_frames {
+            PaneFrames::Boxes => {
+                draw_pane_boxed(&mut canvas, pane, border_chars, theme, &mut cursor);
+            }
+            PaneFrames::Dividers | PaneFrames::None => {
+                draw_pane_frameless(&mut canvas, pane, theme, &mut cursor);
+            }
+        }
+    }
+
+    // 2. Draw shared 1-cell hairline dividers with connected box-drawing junctions.
+    if pane_frames == PaneFrames::Dividers && !ctx.dividers.is_empty() {
+        draw_shared_dividers(
+            &mut canvas,
+            &ctx.dividers,
+            active_tiled_rect,
+            ctx.config.general.border_style,
+            theme,
+        );
+    }
+
+    // 3. Floating scratchpad always renders with a crisp 1-cell border so it pops visually.
+    if let Some(float_pane) = &ctx.floating_pane {
+        canvas.fill_rect(float_pane.rect, theme.overlay_fg, Color::Default);
+        draw_pane_boxed(&mut canvas, float_pane, border_chars, theme, &mut cursor);
+    }
+
+    // 4. Draw status bar.
+    let mut tab_hitboxes = Vec::new();
+    if let Some(bar_y) = status_bar_row(ctx.screen_size, ctx.config.general.status_bar) {
+        draw_status_bar(
+            &mut canvas,
+            bar_y,
+            cols,
+            theme,
+            ctx.session_name,
+            ctx.tabs,
+            ctx.mode,
+            ctx.toast,
+            ctx.active_pane_label.as_deref(),
+            &ctx.config.keys.leader_label,
+            &mut tab_hitboxes,
+        );
+    }
+
+    // 5. Draw mode overlays (Which-Key, Command Palette, Session Switcher).
+    let work = workspace_rect(ctx.screen_size, ctx.config.general.status_bar);
+    match ctx.mode {
+        ClientMode::Leader if ctx.config.keys.which_key_popup => {
+            draw_which_key(&mut canvas, work, ctx.config, border_chars);
+        }
+        ClientMode::CommandPalette(palette) => {
+            draw_command_palette(&mut canvas, work, palette, theme, border_chars, &mut cursor);
+        }
+        ClientMode::SessionSwitcher(switcher) => {
+            draw_session_switcher(&mut canvas, work, switcher, theme, border_chars, &mut cursor);
+        }
+        _ => {}
+    }
+
+    ComposedFrame {
+        cols,
+        rows,
+        cells: canvas.cells,
+        cursor,
+        title: ctx.active_title,
+        mouse_tracking: ctx.mouse_tracking,
+        tab_hitboxes,
+    }
+}
+
+fn draw_pane_frameless(
+    canvas: &mut Canvas,
+    pane: &PaneRenderInput<'_>,
+    theme: &ResolvedTheme,
+    cursor_out: &mut CursorState,
+) {
+    let rect = pane.rect;
+    if rect.cols == 0 || rect.rows == 0 {
+        return;
+    }
+
+    blit_pane_cells(canvas, rect, pane, theme);
+
+    // Compact corner pill only when scrolled, in copy mode, or zoomed (zero permanent chrome).
+    let pill = if pane.copy_state.is_some() {
+        Some((
+            format!(
+                " COPY +{}/{} ",
+                pane.snapshot.scroll_offset, pane.snapshot.history_lines
+            ),
+            theme.accent_fg,
+            theme.mode_copy,
+        ))
+    } else if pane.snapshot.scroll_offset > 0 {
+        Some((
+            format!(" +{} ", pane.snapshot.scroll_offset),
+            theme.accent_fg,
+            theme.accent,
+        ))
+    } else if pane.is_zoomed {
+        Some((" ZOOM ".to_string(), theme.accent_fg, theme.accent))
+    } else {
+        None
+    };
+
+    if let Some((text, fg, bg)) = pill {
+        let w = text.chars().count() as u16;
+        if rect.cols >= w {
+            canvas.draw_text(
+                rect.x + rect.cols - w,
+                rect.y,
+                w,
+                &text,
+                fg,
+                bg,
+                cell_flags::BOLD,
+            );
+        }
+    }
+
+    if let Some(cm) = pane.copy_state
+        && let Some(query) = &cm.search_input
+        && rect.cols > 4
+    {
+        let prompt = format!(" /{query} ");
+        canvas.draw_text(
+            rect.x,
+            rect.y + rect.rows - 1,
+            rect.cols,
+            &prompt,
+            theme.accent_fg,
+            theme.mode_copy,
+            cell_flags::BOLD,
+        );
+    }
+
+    if pane.is_active {
+        place_pane_cursor(canvas, rect, pane, cursor_out);
+    }
+}
+
+fn draw_pane_boxed(
+    canvas: &mut Canvas,
+    pane: &PaneRenderInput<'_>,
+    border_chars: BorderChars,
+    theme: &ResolvedTheme,
+    cursor_out: &mut CursorState,
+) {
+    let rect = pane.rect;
+    if rect.cols < 2 || rect.rows < 2 {
+        return;
+    }
+
+    let inner = rect.inner(1);
+    let snap = &pane.snapshot;
+    blit_pane_cells(canvas, inner, pane, theme);
+
+    let mut badges = String::new();
+    if pane.is_floating {
+        badges.push_str("◫ ");
+    }
+    badges.push_str(&pane.label);
+    if pane.is_zoomed {
+        badges.push_str(" [ZOOM]");
+    }
+    if pane.copy_state.is_some() {
+        badges.push_str(&format!(" [COPY +{}/{}]", snap.scroll_offset, snap.history_lines));
+    } else if snap.scroll_offset > 0 {
+        badges.push_str(&format!(" [+{}]", snap.scroll_offset));
+    }
+    if pane.has_bell {
+        badges.push_str(" ●");
+    }
+    if pane.exited {
+        badges.push_str(" [EXITED]");
+    }
+    let formatted_title = format!(" {badges} ");
+
+    let border_fg = if pane.is_floating {
+        theme.accent
+    } else if pane.is_active {
+        if pane.copy_state.is_some() {
+            theme.mode_copy
+        } else {
+            theme.border_active
+        }
+    } else {
+        theme.border_inactive
+    };
+
+    let title_fg = if pane.is_active {
+        border_fg
+    } else {
+        theme.status_muted
+    };
+
+    canvas.draw_box(
+        rect,
+        border_chars,
+        border_fg,
+        Color::Default,
+        Some(&formatted_title),
+        title_fg,
+        pane.is_active,
+    );
+
+    if let Some(cm) = pane.copy_state
+        && let Some(query) = &cm.search_input
+        && rect.cols > 6
+    {
+        let prompt = format!(" /{query} ");
+        let max_w = rect.cols.saturating_sub(4);
+        canvas.draw_text(
+            rect.x + 2,
+            rect.y + rect.rows - 1,
+            max_w,
+            &prompt,
+            theme.accent_fg,
+            theme.mode_copy,
+            cell_flags::BOLD,
+        );
+    }
+
+    if pane.is_active && inner.cols > 0 && inner.rows > 0 {
+        place_pane_cursor(canvas, inner, pane, cursor_out);
+    }
+}
+
+fn blit_pane_cells(
+    canvas: &mut Canvas,
+    target: Rect,
+    pane: &PaneRenderInput<'_>,
+    theme: &ResolvedTheme,
+) {
+    let snap = &pane.snapshot;
+    let copy_rows = target.rows.min(snap.rows);
+    let copy_cols = target.cols.min(snap.cols);
+    for y in 0..copy_rows {
+        for x in 0..copy_cols {
+            let src_idx = (y as usize) * (snap.cols as usize) + (x as usize);
+            let mut cell = snap.cells[src_idx];
+
+            let selected = pane
+                .copy_state
+                .is_some_and(|cm| is_in_copy_selection(cm, snap, x, y))
+                || pane
+                    .mouse_selection
+                    .is_some_and(|(a, b)| is_in_abs_selection(a, b, snap, x, y));
+
+            if selected {
+                if theme.selection_bg == Color::Default {
+                    cell.flags ^= cell_flags::INVERSE;
+                } else {
+                    cell.bg = theme.selection_bg;
+                }
+            }
+
+            canvas.set(target.x + x, target.y + y, cell);
+        }
+    }
+}
+
+fn place_pane_cursor(
+    canvas: &mut Canvas,
+    target: Rect,
+    pane: &PaneRenderInput<'_>,
+    cursor_out: &mut CursorState,
+) {
+    if target.cols == 0 || target.rows == 0 {
+        return;
+    }
+    if let Some(cm) = pane.copy_state {
+        let cx = target.x + cm.cursor_col.min(target.cols - 1);
+        let cy = target.y + cm.cursor_row.min(target.rows - 1);
+        if let Some(cell) = canvas.get_mut(cx, cy) {
+            cell.flags ^= cell_flags::INVERSE;
+        }
+        *cursor_out = CursorState {
+            x: cx,
+            y: cy,
+            shape: CursorShape::Block,
+            visible: true,
+        };
+    } else {
+        let snap = &pane.snapshot;
+        *cursor_out = CursorState {
+            x: target.x + snap.cursor.x.min(target.cols - 1),
+            y: target.y + snap.cursor.y.min(target.rows - 1),
+            shape: snap.cursor.shape,
+            visible: snap.cursor.visible,
+        };
+    }
+}
+
+/// Draw crisp 1-cell shared dividers with connected junctions (`┬ ┴ ├ ┤ ┼`)
+/// and active-pane edge highlighting.
+fn draw_shared_dividers(
+    canvas: &mut Canvas,
+    dividers: &[DividerHit],
+    active_rect: Option<Rect>,
+    style: BorderStyle,
+    theme: &ResolvedTheme,
+) {
+    const UP: u8 = 1;
+    const DOWN: u8 = 2;
+    const LEFT: u8 = 4;
+    const RIGHT: u8 = 8;
+
+    let mut grid: HashMap<(u16, u16), u8> = HashMap::new();
+
+    // First pass: mark every divider cell along its primary axis.
+    for d in dividers {
+        match d.axis {
+            SplitAxis::Vertical => {
+                for y in d.span_start..d.span_end {
+                    *grid.entry((d.seam, y)).or_insert(0) |= UP | DOWN;
+                }
+            }
+            SplitAxis::Horizontal => {
+                for x in d.span_start..d.span_end {
+                    *grid.entry((x, d.seam)).or_insert(0) |= LEFT | RIGHT;
+                }
+            }
+        }
+    }
+
+    // Second pass: connect endpoints that meet an existing perpendicular divider.
+    for d in dividers {
+        match d.axis {
+            SplitAxis::Vertical => {
+                if d.span_start > 0
+                    && let Some(mask) = grid.get_mut(&(d.seam, d.span_start - 1))
+                {
+                    *mask |= DOWN;
+                }
+                if let Some(mask) = grid.get_mut(&(d.seam, d.span_end)) {
+                    *mask |= UP;
+                }
+            }
+            SplitAxis::Horizontal => {
+                if d.span_start > 0
+                    && let Some(mask) = grid.get_mut(&(d.span_start - 1, d.seam))
+                {
+                    *mask |= RIGHT;
+                }
+                if let Some(mask) = grid.get_mut(&(d.span_end, d.seam)) {
+                    *mask |= LEFT;
+                }
+            }
+        }
+    }
+
+    let is_double = style == BorderStyle::Double;
+
+    for ((x, y), mask) in grid {
+        let ch = match (mask, is_double) {
+            (m, false) if m == (UP | DOWN | LEFT | RIGHT) => '┼',
+            (m, false) if m == (UP | DOWN | RIGHT) => '├',
+            (m, false) if m == (UP | DOWN | LEFT) => '┤',
+            (m, false) if m == (LEFT | RIGHT | DOWN) => '┬',
+            (m, false) if m == (LEFT | RIGHT | UP) => '┴',
+            (m, false) if (m & (UP | DOWN)) != 0 && (m & (LEFT | RIGHT)) == 0 => '│',
+            (m, false) if (m & (LEFT | RIGHT)) != 0 && (m & (UP | DOWN)) == 0 => '─',
+            (m, true) if m == (UP | DOWN | LEFT | RIGHT) => '╬',
+            (m, true) if m == (UP | DOWN | RIGHT) => '╠',
+            (m, true) if m == (UP | DOWN | LEFT) => '╣',
+            (m, true) if m == (LEFT | RIGHT | DOWN) => '╦',
+            (m, true) if m == (LEFT | RIGHT | UP) => '╩',
+            (m, true) if (m & (UP | DOWN)) != 0 && (m & (LEFT | RIGHT)) == 0 => '║',
+            (m, true) if (m & (LEFT | RIGHT)) != 0 && (m & (UP | DOWN)) == 0 => '═',
+            _ => '┼',
+        };
+
+        let touches_active = active_rect.is_some_and(|r| cell_touches_rect(x, y, r));
+        let fg = if touches_active {
+            theme.border_active
+        } else {
+            theme.border_inactive
+        };
+
+        canvas.set(
+            x,
+            y,
+            Cell {
+                ch,
+                fg,
+                bg: Color::Default,
+                underline_color: None,
+                flags: 0,
+            },
+        );
+    }
+}
+
+fn cell_touches_rect(x: u16, y: u16, r: Rect) -> bool {
+    let r_right = r.x.saturating_add(r.cols);
+    let r_bottom = r.y.saturating_add(r.rows);
+    let beside_x = (x.saturating_add(1) == r.x || x == r_right) && y >= r.y && y < r_bottom;
+    let beside_y = (y.saturating_add(1) == r.y || y == r_bottom) && x >= r.x && x < r_right;
+    beside_x || beside_y
+}
+
+fn is_in_copy_selection(cm: &CopyModeState, snap: &TerminalSnapshot, col: u16, row: u16) -> bool {
+    let Some((anchor_abs, anchor_col)) = cm.anchor else {
+        return false;
+    };
+    let top_abs = snap.history_lines.saturating_sub(snap.scroll_offset);
+    let cur_abs = top_abs + cm.cursor_row as usize;
+    is_in_abs_selection((anchor_abs, anchor_col), (cur_abs, cm.cursor_col), snap, col, row)
+}
+
+fn is_in_abs_selection(
+    a: (usize, u16),
+    b: (usize, u16),
+    snap: &TerminalSnapshot,
+    col: u16,
+    row: u16,
+) -> bool {
+    let top_abs = snap.history_lines.saturating_sub(snap.scroll_offset);
+    let cell_abs = top_abs + row as usize;
+    let (start, end) = if a <= b { (a, b) } else { (b, a) };
+    let pos = (cell_abs, col);
+    pos >= start && pos <= end
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_status_bar(
+    canvas: &mut Canvas,
+    y: u16,
+    cols: u16,
+    theme: &ResolvedTheme,
+    session_name: &str,
+    tabs: &[TabBarItem],
+    mode: &ClientMode,
+    toast: Option<&str>,
+    active_pane_label: Option<&str>,
+    leader_label: &str,
+    tab_hitboxes: &mut Vec<TabHitbox>,
+) {
+    canvas.fill_rect(
+        Rect {
+            x: 0,
+            y,
+            cols,
+            rows: 1,
+        },
+        theme.status_fg,
+        theme.status_bg,
+    );
+
+    let mut x = 0u16;
+
+    // Mode pill.
+    let mode_bg = match mode {
+        ClientMode::Normal => theme.accent,
+        ClientMode::Leader => theme.mode_leader,
+        ClientMode::CopyMode(_) => theme.mode_copy,
+        ClientMode::PassthroughLocked => theme.mode_locked,
+        ClientMode::CommandPalette(_) | ClientMode::SessionSwitcher(_) => theme.accent,
+    };
+    let pill = format!(" {} ", mode.label());
+    x += canvas.draw_text(
+        x,
+        y,
+        cols.saturating_sub(x),
+        &pill,
+        theme.accent_fg,
+        mode_bg,
+        cell_flags::BOLD,
+    );
+
+    // Session badge.
+    let sess = format!(" ◆ {session_name} ");
+    x += canvas.draw_text(
+        x,
+        y,
+        cols.saturating_sub(x),
+        &sess,
+        theme.status_fg,
+        theme.status_bg,
+        cell_flags::BOLD,
+    );
+
+    // Subtle separator.
+    x += canvas.draw_text(
+        x,
+        y,
+        cols.saturating_sub(x),
+        "│ ",
+        theme.status_muted,
+        theme.status_bg,
+        0,
+    );
+
+    // Right-hand section (toast, active pane label, or compact help hint).
+    let right_text = if let Some(msg) = toast {
+        format!(" {msg} ")
+    } else {
+        match mode {
+            ClientMode::PassthroughLocked => " LOCKED · F12 to unlock ".to_string(),
+            ClientMode::CopyMode(_) => {
+                " hjkl move · v select · y yank · / search · q exit ".to_string()
+            }
+            _ => {
+                if let Some(label) = active_pane_label {
+                    format!(" {} · {leader_label} menu ", truncate_str(label, 28))
+                } else {
+                    format!(" {leader_label} menu · Alt+Shift+P palette ")
+                }
+            }
+        }
+    };
+    let right_w = right_text.chars().count().min(cols as usize / 2) as u16;
+    let tab_budget = cols.saturating_sub(right_w + 1);
+
+    // Tabs.
+    for tab in tabs {
+        if x >= tab_budget {
+            break;
+        }
+        let bell = if tab.has_bell && !tab.active { "●" } else { "" };
+        let label = format!(" {}: {}{} ", tab.index + 1, tab.name, bell);
+        let (fg, bg, flags) = if tab.active {
+            (theme.accent_fg, theme.accent, cell_flags::BOLD)
+        } else {
+            (theme.status_muted, theme.status_bg, 0)
+        };
+        let start = x;
+        let drawn = canvas.draw_text(x, y, tab_budget.saturating_sub(x), &label, fg, bg, flags);
+        x += drawn;
+        tab_hitboxes.push(TabHitbox {
+            tab_index: tab.index,
+            x_start: start,
+            x_end: x,
+            row: y,
+        });
+        x += canvas.draw_text(
+            x,
+            y,
+            tab_budget.saturating_sub(x),
+            " ",
+            theme.status_fg,
+            theme.status_bg,
+            0,
+        );
+    }
+
+    // Draw right text.
+    if cols > right_w {
+        let rx = cols - right_w;
+        let (rfg, rbg, rflags) = if toast.is_some() {
+            (theme.accent_fg, theme.mode_leader, cell_flags::BOLD)
+        } else if matches!(mode, ClientMode::PassthroughLocked) {
+            (theme.mode_locked, theme.status_bg, cell_flags::BOLD)
+        } else {
+            (theme.status_muted, theme.status_bg, 0)
+        };
+        canvas.draw_text(rx, y, right_w, &right_text, rfg, rbg, rflags);
+    }
+}
+
+fn draw_which_key(
+    canvas: &mut Canvas,
+    work: Rect,
+    config: &Config,
+    border_chars: BorderChars,
+) {
+    if work.cols < 24 || work.rows < 5 {
+        return;
+    }
+    let theme = &config.theme;
+    let hints: [(&str, &str); 12] = [
+        ("v", "split right"),
+        ("s", "split down"),
+        ("f", "float pane"),
+        ("z", "zoom pane"),
+        ("p", "palette"),
+        ("w", "sessions"),
+        ("t", "new tab"),
+        ("n/b", "next/prev tab"),
+        ("[", "copy mode"),
+        ("y", "yank last cmd"),
+        ("g", "lock keys"),
+        ("d", "detach"),
+    ];
+
+    let card_cols = work.cols.min(76);
+    let card_rows = 5u16.min(work.rows);
+    let x = work.x + work.cols.saturating_sub(card_cols) / 2;
+    let y = work.y + work.rows.saturating_sub(card_rows);
+    let rect = Rect {
+        x,
+        y,
+        cols: card_cols,
+        rows: card_rows,
+    };
+
+    canvas.fill_rect(rect, theme.overlay_fg, theme.overlay_bg);
+    let title = format!(" {} — Which Key (Esc to cancel) ", config.keys.leader_label);
+    canvas.draw_box(
+        rect,
+        border_chars,
+        theme.mode_leader,
+        theme.overlay_bg,
+        Some(&title),
+        theme.mode_leader,
+        true,
+    );
+
+    let inner = rect.inner(1);
+    let col_count = (inner.cols / 18).clamp(2, 4) as usize;
+    let col_w = inner.cols / (col_count as u16);
+
+    for (idx, (k, desc)) in hints.iter().enumerate() {
+        let r = (idx / col_count) as u16;
+        let c = (idx % col_count) as u16;
+        if r >= inner.rows {
+            break;
+        }
+        let cx = inner.x + c * col_w;
+        let cy = inner.y + r;
+        let kw = canvas.draw_text(
+            cx,
+            cy,
+            col_w,
+            &format!(" {k} "),
+            theme.accent_fg,
+            theme.mode_leader,
+            cell_flags::BOLD,
+        );
+        canvas.draw_text(
+            cx + kw,
+            cy,
+            col_w.saturating_sub(kw),
+            &format!(" {desc}"),
+            theme.overlay_fg,
+            theme.overlay_bg,
+            0,
+        );
+    }
+}
+
+fn draw_command_palette(
+    canvas: &mut Canvas,
+    work: Rect,
+    palette: &PaletteState,
+    theme: &ResolvedTheme,
+    border_chars: BorderChars,
+    cursor_out: &mut CursorState,
+) {
+    if work.cols < 20 || work.rows < 7 {
+        return;
+    }
+    let card_cols = (work.cols * 7 / 10).clamp(36, 72).min(work.cols);
+    let card_rows = (work.rows * 7 / 10).clamp(9, 18).min(work.rows);
+    let x = work.x + work.cols.saturating_sub(card_cols) / 2;
+    let y = work.y + work.rows.saturating_sub(card_rows) / 2;
+    let rect = Rect {
+        x,
+        y,
+        cols: card_cols,
+        rows: card_rows,
+    };
+
+    canvas.fill_rect(rect, theme.overlay_fg, theme.overlay_bg);
+    canvas.draw_box(
+        rect,
+        border_chars,
+        theme.accent,
+        theme.overlay_bg,
+        Some(" Command Palette "),
+        theme.accent,
+        true,
+    );
+
+    let inner = rect.inner(1);
+    if inner.rows < 3 || inner.cols < 8 {
+        return;
+    }
+
+    let prompt_w = canvas.draw_text(
+        inner.x,
+        inner.y,
+        inner.cols,
+        "▸ ",
+        theme.accent,
+        theme.overlay_bg,
+        cell_flags::BOLD,
+    );
+    let query_w = canvas.draw_text(
+        inner.x + prompt_w,
+        inner.y,
+        inner.cols.saturating_sub(prompt_w),
+        &palette.query,
+        theme.overlay_fg,
+        theme.overlay_bg,
+        0,
+    );
+
+    for dx in 0..inner.cols {
+        canvas.set(
+            inner.x + dx,
+            inner.y + 1,
+            Cell {
+                ch: '─',
+                fg: theme.border_inactive,
+                bg: theme.overlay_bg,
+                underline_color: None,
+                flags: 0,
+            },
+        );
+    }
+
+    let items = palette.filtered();
+    let list_rows = inner.rows.saturating_sub(2) as usize;
+    let scroll_start = if palette.selected >= list_rows {
+        palette.selected + 1 - list_rows
+    } else {
+        0
+    };
+
+    for (row_offset, item) in items
+        .iter()
+        .skip(scroll_start)
+        .take(list_rows)
+        .enumerate()
+    {
+        let idx = scroll_start + row_offset;
+        let ry = inner.y + 2 + row_offset as u16;
+        let selected = idx == palette.selected;
+        let (fg, bg, flags) = if selected {
+            (theme.overlay_fg, theme.overlay_select_bg, cell_flags::BOLD)
+        } else {
+            (theme.overlay_fg, theme.overlay_bg, 0)
+        };
+        canvas.fill_rect(
+            Rect {
+                x: inner.x,
+                y: ry,
+                cols: inner.cols,
+                rows: 1,
+            },
+            fg,
+            bg,
+        );
+        let prefix = if selected { "▸ " } else { "  " };
+        let pw = canvas.draw_text(inner.x, ry, inner.cols, prefix, theme.accent, bg, flags);
+        let hint_len = item.key_hint.chars().count() as u16;
+        let label_budget = inner.cols.saturating_sub(pw + hint_len + 2);
+        canvas.draw_text(inner.x + pw, ry, label_budget, &item.label, fg, bg, flags);
+        if hint_len > 0 && inner.cols > hint_len + 2 {
+            let hx = inner.x + inner.cols - hint_len - 1;
+            canvas.draw_text(hx, ry, hint_len, &item.key_hint, theme.status_muted, bg, 0);
+        }
+    }
+
+    if items.is_empty() {
+        canvas.draw_text(
+            inner.x + 2,
+            inner.y + 2,
+            inner.cols.saturating_sub(2),
+            "No matching commands",
+            theme.status_muted,
+            theme.overlay_bg,
+            cell_flags::ITALIC,
+        );
+    }
+
+    *cursor_out = CursorState {
+        x: (inner.x + prompt_w + query_w).min(inner.x + inner.cols - 1),
+        y: inner.y,
+        shape: CursorShape::Beam,
+        visible: true,
+    };
+}
+
+fn draw_session_switcher(
+    canvas: &mut Canvas,
+    work: Rect,
+    switcher: &SwitcherState,
+    theme: &ResolvedTheme,
+    border_chars: BorderChars,
+    cursor_out: &mut CursorState,
+) {
+    if work.cols < 20 || work.rows < 7 {
+        return;
+    }
+    let card_cols = (work.cols * 6 / 10).clamp(34, 64).min(work.cols);
+    let card_rows = (work.rows * 6 / 10).clamp(8, 16).min(work.rows);
+    let x = work.x + work.cols.saturating_sub(card_cols) / 2;
+    let y = work.y + work.rows.saturating_sub(card_rows) / 2;
+    let rect = Rect {
+        x,
+        y,
+        cols: card_cols,
+        rows: card_rows,
+    };
+
+    canvas.fill_rect(rect, theme.overlay_fg, theme.overlay_bg);
+    canvas.draw_box(
+        rect,
+        border_chars,
+        theme.accent,
+        theme.overlay_bg,
+        Some(" Sessions (Enter switch / type new name) "),
+        theme.accent,
+        true,
+    );
+
+    let inner = rect.inner(1);
+    if inner.rows < 3 || inner.cols < 8 {
+        return;
+    }
+
+    let prompt_w = canvas.draw_text(
+        inner.x,
+        inner.y,
+        inner.cols,
+        "◆ ",
+        theme.accent,
+        theme.overlay_bg,
+        cell_flags::BOLD,
+    );
+    let query_w = canvas.draw_text(
+        inner.x + prompt_w,
+        inner.y,
+        inner.cols.saturating_sub(prompt_w),
+        &switcher.query,
+        theme.overlay_fg,
+        theme.overlay_bg,
+        0,
+    );
+
+    for dx in 0..inner.cols {
+        canvas.set(
+            inner.x + dx,
+            inner.y + 1,
+            Cell {
+                ch: '─',
+                fg: theme.border_inactive,
+                bg: theme.overlay_bg,
+                underline_color: None,
+                flags: 0,
+            },
+        );
+    }
+
+    let sessions = switcher.filtered();
+    let list_rows = inner.rows.saturating_sub(2) as usize;
+    let has_create = !switcher.query.trim().is_empty()
+        && !switcher
+            .sessions
+            .iter()
+            .any(|s| s.name == switcher.query.trim());
+
+    let mut rows_to_draw: Vec<(String, String)> = sessions
+        .iter()
+        .map(|s| {
+            let meta = format!("{}t · {}p", s.tab_count, s.pane_count);
+            (s.name.clone(), meta)
+        })
+        .collect();
+    if has_create {
+        rows_to_draw.push((
+            format!("+ Create session \"{}\"", switcher.query.trim()),
+            "new".to_string(),
+        ));
+    }
+
+    let scroll_start = if switcher.selected >= list_rows {
+        switcher.selected + 1 - list_rows
+    } else {
+        0
+    };
+
+    for (row_offset, (label, meta)) in rows_to_draw
+        .iter()
+        .skip(scroll_start)
+        .take(list_rows)
+        .enumerate()
+    {
+        let idx = scroll_start + row_offset;
+        let ry = inner.y + 2 + row_offset as u16;
+        let selected = idx == switcher.selected;
+        let (fg, bg, flags) = if selected {
+            (theme.overlay_fg, theme.overlay_select_bg, cell_flags::BOLD)
+        } else {
+            (theme.overlay_fg, theme.overlay_bg, 0)
+        };
+        canvas.fill_rect(
+            Rect {
+                x: inner.x,
+                y: ry,
+                cols: inner.cols,
+                rows: 1,
+            },
+            fg,
+            bg,
+        );
+        let prefix = if selected { "▸ " } else { "  " };
+        let pw = canvas.draw_text(inner.x, ry, inner.cols, prefix, theme.accent, bg, flags);
+        let meta_w = meta.chars().count() as u16;
+        canvas.draw_text(
+            inner.x + pw,
+            ry,
+            inner.cols.saturating_sub(pw + meta_w + 2),
+            label,
+            fg,
+            bg,
+            flags,
+        );
+        if inner.cols > meta_w + 2 {
+            let mx = inner.x + inner.cols - meta_w - 1;
+            canvas.draw_text(mx, ry, meta_w, meta, theme.status_muted, bg, 0);
+        }
+    }
+
+    *cursor_out = CursorState {
+        x: (inner.x + prompt_w + query_w).min(inner.x + inner.cols - 1),
+        y: inner.y,
+        shape: CursorShape::Beam,
+        visible: true,
+    };
+}
+
+fn truncate_str(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    if max_chars <= 1 {
+        return "…".to_string();
+    }
+    let mut out: String = s.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
+}

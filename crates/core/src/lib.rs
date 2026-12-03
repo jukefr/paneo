@@ -1,0 +1,2611 @@
+pub mod compositor;
+pub mod layout;
+pub mod overlay;
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use paneo_config::{Config, PaneFrames};
+use paneo_protocol::{
+    Action, Cell, ClientId, DirtyRow, KeyCode, KeyEvent, MouseButton, MouseEvent,
+    MouseEventKind, PaneId, PassthroughEvent, Rect, RenderFrame, SessionId, SessionSummary, Size,
+    SplitAxis, TabId,
+};
+use paneo_vt::{
+    AlacrittyBackend, TerminalBackend, VtEvent, encode_key_to_pty, encode_mouse_to_pty,
+    encode_paste_to_pty,
+};
+
+use crate::compositor::{
+    ComposeContext, PaneRenderInput, TabBarItem, TabHitbox, compose_frame, workspace_rect,
+};
+use crate::layout::{DividerHit, LayoutNode, centered_float_rect};
+use crate::overlay::{ClientMode, CopyModeState, PaletteState, SwitcherState};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CoreEffect {
+    SpawnPane {
+        pane_id: PaneId,
+        size: Size,
+        cwd: Option<String>,
+    },
+    KillPane {
+        pane_id: PaneId,
+    },
+    ResizePty {
+        pane_id: PaneId,
+        size: Size,
+    },
+    WritePty {
+        pane_id: PaneId,
+        bytes: Vec<u8>,
+    },
+    Passthrough {
+        client_id: ClientId,
+        event: PassthroughEvent,
+    },
+    DetachClient {
+        client_id: ClientId,
+        reason: String,
+    },
+    ReloadConfig,
+    ShutdownServer,
+}
+
+pub struct Pane {
+    pub id: PaneId,
+    pub backend: Box<dyn TerminalBackend>,
+    pub title: Option<String>,
+    pub cwd: Option<String>,
+    pub has_bell: bool,
+    pub exited: bool,
+}
+
+impl Pane {
+    pub fn display_label(&self) -> String {
+        if let Some(t) = &self.title
+            && !t.trim().is_empty()
+        {
+            return t.clone();
+        }
+        if let Some(cwd) = &self.cwd {
+            return shorten_path(cwd);
+        }
+        format!("pane {}", self.id)
+    }
+}
+
+pub struct Tab {
+    pub id: TabId,
+    pub name: String,
+    pub layout: LayoutNode,
+    pub active_pane: PaneId,
+    pub zoomed_pane: Option<PaneId>,
+    pub floating_pane: Option<PaneId>,
+    pub floating_visible: bool,
+}
+
+impl Tab {
+    pub fn focused_pane(&self) -> PaneId {
+        if self.floating_visible
+            && let Some(fp) = self.floating_pane
+        {
+            return fp;
+        }
+        self.active_pane
+    }
+
+    pub fn all_pane_ids(&self) -> Vec<PaneId> {
+        let mut ids = self.layout.pane_ids();
+        if let Some(fp) = self.floating_pane {
+            ids.push(fp);
+        }
+        ids
+    }
+}
+
+pub struct Session {
+    pub id: SessionId,
+    pub name: String,
+    pub tabs: Vec<Tab>,
+    pub active_tab: usize,
+}
+
+struct DragState {
+    path: Vec<bool>,
+    axis: SplitAxis,
+    container: Rect,
+}
+
+#[derive(Debug, Clone)]
+pub struct MouseSelection {
+    pub pane_id: PaneId,
+    pub inner_rect: Rect,
+    pub start: (usize, u16),
+    pub end: (usize, u16),
+    pub active_drag: bool,
+    pub multi_click: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ClickTracker {
+    at: Instant,
+    pane_id: PaneId,
+    abs_line: usize,
+    col: u16,
+    count: u8,
+}
+
+pub struct ClientView {
+    pub id: ClientId,
+    pub session_id: SessionId,
+    pub active_tab: usize,
+    pub size: Size,
+    pub mode: ClientMode,
+    pub toast: Option<String>,
+    prev_size: Size,
+    prev_cells: Vec<Cell>,
+    tab_hitboxes: Vec<TabHitbox>,
+    drag: Option<DragState>,
+    selection: Option<MouseSelection>,
+    last_click: Option<ClickTracker>,
+}
+
+pub struct PaneoState {
+    pub config: Config,
+    next_session_id: SessionId,
+    next_tab_id: TabId,
+    next_pane_id: PaneId,
+    next_client_id: ClientId,
+    pub sessions: HashMap<SessionId, Session>,
+    pub session_order: Vec<SessionId>,
+    pub panes: HashMap<PaneId, Pane>,
+    pub clients: HashMap<ClientId, ClientView>,
+    dirty: bool,
+}
+
+impl PaneoState {
+    pub fn new(config: Config) -> Self {
+        Self {
+            config,
+            next_session_id: 1,
+            next_tab_id: 1,
+            next_pane_id: 1,
+            next_client_id: 1,
+            sessions: HashMap::new(),
+            session_order: Vec::new(),
+            panes: HashMap::new(),
+            clients: HashMap::new(),
+            dirty: true,
+        }
+    }
+
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    pub fn take_dirty(&mut self) -> bool {
+        std::mem::replace(&mut self.dirty, false)
+    }
+
+    pub fn update_config(&mut self, config: Config) -> Vec<CoreEffect> {
+        self.config = config;
+        for client in self.clients.values_mut() {
+            client.prev_cells.clear();
+        }
+        let targets: Vec<(SessionId, usize, Size)> = self
+            .clients
+            .values()
+            .map(|c| (c.session_id, c.active_tab, c.size))
+            .collect();
+        let mut effects = Vec::new();
+        for (sid, tab_idx, size) in targets {
+            effects.extend(self.sync_layout_sizes(sid, tab_idx, size));
+        }
+        self.dirty = true;
+        effects
+    }
+
+    fn tiled_gap(&self) -> u16 {
+        match self.config.general.pane_frames {
+            PaneFrames::Dividers => 1,
+            PaneFrames::Boxes | PaneFrames::None => 0,
+        }
+    }
+
+    fn tiled_inner_rect(&self, outer: Rect) -> Rect {
+        match self.config.general.pane_frames {
+            PaneFrames::Boxes => outer.inner(1),
+            PaneFrames::Dividers | PaneFrames::None => outer,
+        }
+    }
+
+    fn tiled_inner_size(&self, outer: Rect) -> Size {
+        let inner = self.tiled_inner_rect(outer);
+        Size {
+            cols: inner.cols.max(2),
+            rows: inner.rows.max(1),
+        }
+    }
+
+    pub fn list_sessions(&self) -> Vec<SessionSummary> {
+        self.session_order
+            .iter()
+            .filter_map(|id| self.sessions.get(id))
+            .map(|s| {
+                let pane_count: usize = s.tabs.iter().map(|t| t.all_pane_ids().len()).sum();
+                let attached_clients = self
+                    .clients
+                    .values()
+                    .filter(|c| c.session_id == s.id)
+                    .count();
+                let active_tab_name = s
+                    .tabs
+                    .get(s.active_tab)
+                    .map(|t| t.name.clone())
+                    .unwrap_or_default();
+                SessionSummary {
+                    id: s.id,
+                    name: s.name.clone(),
+                    tab_count: s.tabs.len(),
+                    pane_count,
+                    attached_clients,
+                    active_tab_name,
+                }
+            })
+            .collect()
+    }
+
+    pub fn find_session_by_name(&self, name: &str) -> Option<SessionId> {
+        self.sessions
+            .values()
+            .find(|s| s.name == name)
+            .map(|s| s.id)
+    }
+
+    fn allocate_pane(&mut self, size: Size, cwd: Option<String>) -> (PaneId, CoreEffect) {
+        let pane_id = self.next_pane_id;
+        self.next_pane_id += 1;
+        let inner = Size {
+            cols: size.cols.max(2),
+            rows: size.rows.max(1),
+        };
+        let backend = Box::new(AlacrittyBackend::new(
+            inner,
+            self.config.general.scrollback_lines,
+        ));
+        let pane = Pane {
+            id: pane_id,
+            backend,
+            title: None,
+            cwd: cwd.clone(),
+            has_bell: false,
+            exited: false,
+        };
+        self.panes.insert(pane_id, pane);
+        (
+            pane_id,
+            CoreEffect::SpawnPane {
+                pane_id,
+                size: inner,
+                cwd,
+            },
+        )
+    }
+
+    pub fn create_session(
+        &mut self,
+        requested_name: Option<String>,
+        viewport: Size,
+        cwd: Option<String>,
+    ) -> (SessionId, Vec<CoreEffect>) {
+        let session_id = self.next_session_id;
+        self.next_session_id += 1;
+
+        let name = requested_name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if self.sessions.is_empty() {
+                    "main".to_string()
+                } else {
+                    format!("session-{session_id}")
+                }
+            });
+
+        let work = workspace_rect(viewport, self.config.general.status_bar);
+        let pty_size = self.tiled_inner_size(work);
+        let (pane_id, spawn_effect) = self.allocate_pane(pty_size, cwd);
+
+        let tab_id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let tab = Tab {
+            id: tab_id,
+            name: "shell".to_string(),
+            layout: LayoutNode::single(pane_id),
+            active_pane: pane_id,
+            zoomed_pane: None,
+            floating_pane: None,
+            floating_visible: false,
+        };
+
+        let session = Session {
+            id: session_id,
+            name,
+            tabs: vec![tab],
+            active_tab: 0,
+        };
+        self.sessions.insert(session_id, session);
+        self.session_order.push(session_id);
+        self.dirty = true;
+        (session_id, vec![spawn_effect])
+    }
+
+    pub fn kill_session(&mut self, name_or_id: &str) -> Result<Vec<CoreEffect>, String> {
+        let target_id = self
+            .find_session_by_name(name_or_id)
+            .or_else(|| name_or_id.parse::<SessionId>().ok().filter(|id| self.sessions.contains_key(id)))
+            .ok_or_else(|| format!("session '{name_or_id}' not found"))?;
+
+        let session = self.sessions.remove(&target_id).unwrap();
+        self.session_order.retain(|&id| id != target_id);
+
+        let mut effects = Vec::new();
+        for tab in session.tabs {
+            for pid in tab.all_pane_ids() {
+                self.panes.remove(&pid);
+                effects.push(CoreEffect::KillPane { pane_id: pid });
+            }
+        }
+
+        let affected_clients: Vec<ClientId> = self
+            .clients
+            .values()
+            .filter(|c| c.session_id == target_id)
+            .map(|c| c.id)
+            .collect();
+        for cid in affected_clients {
+            if let Some(&fallback) = self.session_order.first() {
+                if let Some(c) = self.clients.get_mut(&cid) {
+                    c.session_id = fallback;
+                    c.active_tab = 0;
+                    c.prev_cells.clear();
+                }
+            } else {
+                self.clients.remove(&cid);
+                effects.push(CoreEffect::DetachClient {
+                    client_id: cid,
+                    reason: format!("session '{}' killed", session.name),
+                });
+            }
+        }
+        self.dirty = true;
+        Ok(effects)
+    }
+
+    pub fn attach_client(
+        &mut self,
+        requested_session: Option<String>,
+        create_if_missing: bool,
+        size: Size,
+        cwd: Option<String>,
+    ) -> Result<(ClientId, SessionId, String, Vec<CoreEffect>), String> {
+        let mut effects = Vec::new();
+        let session_id = match requested_session {
+            Some(name) => {
+                if let Some(id) = self.find_session_by_name(&name) {
+                    id
+                } else if create_if_missing {
+                    let (id, eff) = self.create_session(Some(name), size, cwd);
+                    effects.extend(eff);
+                    id
+                } else {
+                    return Err(format!("session '{name}' does not exist"));
+                }
+            }
+            None => {
+                if let Some(&id) = self.session_order.first() {
+                    id
+                } else if create_if_missing {
+                    let (id, eff) = self.create_session(None, size, cwd);
+                    effects.extend(eff);
+                    id
+                } else {
+                    return Err("no active sessions".to_string());
+                }
+            }
+        };
+
+        let client_id = self.next_client_id;
+        self.next_client_id += 1;
+
+        let active_tab = self
+            .sessions
+            .get(&session_id)
+            .map(|s| s.active_tab)
+            .unwrap_or(0);
+        let session_name = self
+            .sessions
+            .get(&session_id)
+            .map(|s| s.name.clone())
+            .unwrap_or_default();
+
+        self.clients.insert(
+            client_id,
+            ClientView {
+                id: client_id,
+                session_id,
+                active_tab,
+                size,
+                mode: ClientMode::Normal,
+                toast: None,
+                prev_size: Size::default(),
+                prev_cells: Vec::new(),
+                tab_hitboxes: Vec::new(),
+                drag: None,
+                selection: None,
+                last_click: None,
+            },
+        );
+
+        effects.extend(self.sync_layout_sizes(session_id, active_tab, size));
+        self.dirty = true;
+        Ok((client_id, session_id, session_name, effects))
+    }
+
+    pub fn disconnect_client(&mut self, client_id: ClientId) {
+        self.clients.remove(&client_id);
+        self.dirty = true;
+    }
+
+    pub fn resize_client(&mut self, client_id: ClientId, size: Size) -> Vec<CoreEffect> {
+        let Some(client) = self.clients.get_mut(&client_id) else {
+            return Vec::new();
+        };
+        client.size = size;
+        client.prev_cells.clear();
+        let session_id = client.session_id;
+        let tab_idx = client.active_tab;
+        self.dirty = true;
+        self.sync_layout_sizes(session_id, tab_idx, size)
+    }
+
+    pub fn feed_pty_output(&mut self, pane_id: PaneId, bytes: &[u8]) -> Vec<CoreEffect> {
+        let Some(pane) = self.panes.get_mut(&pane_id) else {
+            return Vec::new();
+        };
+        let events = pane.backend.feed(bytes);
+        let mut effects = Vec::new();
+
+        for ev in events {
+            match ev {
+                VtEvent::TitleChanged(t) => pane.title = t,
+                VtEvent::CwdChanged(cwd) => pane.cwd = Some(cwd),
+                VtEvent::Bell => {
+                    pane.has_bell = true;
+                    for &cid in self.clients.keys() {
+                        effects.push(CoreEffect::Passthrough {
+                            client_id: cid,
+                            event: PassthroughEvent::Bell,
+                        });
+                    }
+                }
+                VtEvent::ClipboardCopy(text) => {
+                    let b64 = base64_encode(text.as_bytes());
+                    for &cid in self.clients.keys() {
+                        effects.push(CoreEffect::Passthrough {
+                            client_id: cid,
+                            event: PassthroughEvent::Osc52Clipboard {
+                                selection: "c".to_string(),
+                                data_base64: b64.clone(),
+                            },
+                        });
+                    }
+                }
+                VtEvent::PtyWrite(reply) => {
+                    effects.push(CoreEffect::WritePty {
+                        pane_id,
+                        bytes: reply,
+                    });
+                }
+                VtEvent::CommandFinished { .. } => {}
+            }
+        }
+        self.dirty = true;
+        effects
+    }
+
+    pub fn handle_pane_exited(&mut self, pane_id: PaneId) -> Vec<CoreEffect> {
+        if let Some(p) = self.panes.get_mut(&pane_id) {
+            p.exited = true;
+        }
+        self.close_pane_by_id(pane_id)
+    }
+
+    pub fn handle_paste(&mut self, client_id: ClientId, text: String) -> Vec<CoreEffect> {
+        let Some(client) = self.clients.get_mut(&client_id) else {
+            return Vec::new();
+        };
+        match &mut client.mode {
+            ClientMode::CommandPalette(p) => {
+                p.query.push_str(&text);
+                p.clamp_selection();
+                self.dirty = true;
+                Vec::new()
+            }
+            ClientMode::SessionSwitcher(s) => {
+                s.query.push_str(&text);
+                s.clamp_selection();
+                self.dirty = true;
+                Vec::new()
+            }
+            ClientMode::CopyMode(_) => Vec::new(),
+            ClientMode::Normal | ClientMode::Leader | ClientMode::PassthroughLocked => {
+                client.mode = if matches!(client.mode, ClientMode::PassthroughLocked) {
+                    ClientMode::PassthroughLocked
+                } else {
+                    ClientMode::Normal
+                };
+                if let Some(pid) = self.focused_pane_for_client(client_id)
+                    && let Some(pane) = self.panes.get_mut(&pid)
+                {
+                    pane.backend.reset_scroll();
+                    let modes = pane.backend.modes();
+                    let bytes = encode_paste_to_pty(&text, modes);
+                    return vec![CoreEffect::WritePty {
+                        pane_id: pid,
+                        bytes,
+                    }];
+                }
+                Vec::new()
+            }
+        }
+    }
+
+    pub fn handle_key(&mut self, client_id: ClientId, key: KeyEvent) -> Vec<CoreEffect> {
+        let Some(mode) = self.clients.get(&client_id).map(|c| c.mode.clone()) else {
+            return Vec::new();
+        };
+        if let Some(c) = self.clients.get_mut(&client_id) {
+            c.toast = None;
+            if c.selection.take().is_some() {
+                self.dirty = true;
+            }
+        }
+
+        // Passthrough lock toggle works even while locked.
+        if self.config.keys.is_passthrough_lock(&key) {
+            return self.execute_action(client_id, Action::TogglePassthroughLock);
+        }
+
+        match mode {
+            ClientMode::PassthroughLocked => self.forward_key_to_focused_pane(client_id, &key),
+            ClientMode::Leader => {
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.mode = ClientMode::Normal;
+                }
+                self.dirty = true;
+                if key.code == KeyCode::Esc {
+                    return Vec::new();
+                }
+                // Pressing leader twice sends the literal leader key to the active pane.
+                if self.config.keys.is_leader(&key) {
+                    return self.forward_key_to_focused_pane(client_id, &key);
+                }
+                if let Some(action) = self.config.keys.lookup_leader(&key).cloned() {
+                    return self.execute_action(client_id, action);
+                }
+                Vec::new()
+            }
+            ClientMode::CommandPalette(palette) => {
+                self.handle_palette_key(client_id, palette, key)
+            }
+            ClientMode::SessionSwitcher(switcher) => {
+                self.handle_switcher_key(client_id, switcher, key)
+            }
+            ClientMode::CopyMode(cm) => self.handle_copy_mode_key(client_id, cm, key),
+            ClientMode::Normal => {
+                if self.config.keys.is_leader(&key) {
+                    if let Some(c) = self.clients.get_mut(&client_id) {
+                        c.mode = ClientMode::Leader;
+                    }
+                    self.dirty = true;
+                    return Vec::new();
+                }
+                if let Some(action) = self.config.keys.lookup_direct(&key).cloned() {
+                    return self.execute_action(client_id, action);
+                }
+                self.forward_key_to_focused_pane(client_id, &key)
+            }
+        }
+    }
+
+    pub fn handle_mouse(&mut self, client_id: ClientId, ev: MouseEvent) -> Vec<CoreEffect> {
+        if !self.config.general.mouse {
+            return Vec::new();
+        }
+        let Some((session_id, tab_idx, screen_size, mode, hitboxes)) =
+            self.clients.get(&client_id).map(|c| {
+                (
+                    c.session_id,
+                    c.active_tab,
+                    c.size,
+                    c.mode.clone(),
+                    c.tab_hitboxes.clone(),
+                )
+            })
+        else {
+            return Vec::new();
+        };
+
+        // Ignore mouse while modal overlays are open (click outside closes).
+        if matches!(
+            mode,
+            ClientMode::CommandPalette(_) | ClientMode::SessionSwitcher(_)
+        ) {
+            if matches!(ev.kind, MouseEventKind::Down(_)) {
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.mode = ClientMode::Normal;
+                }
+                self.dirty = true;
+            }
+            return Vec::new();
+        }
+
+        // 1. Handle active divider border drag or active mouse text selection drag/release.
+        match ev.kind {
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some(drag) = self
+                    .clients
+                    .get(&client_id)
+                    .and_then(|c| c.drag.as_ref())
+                    .map(|d| (d.path.clone(), d.axis, d.container))
+                {
+                    let ratio = match drag.1 {
+                        SplitAxis::Vertical => {
+                            let rel = ev.col.saturating_sub(drag.2.x) as f32;
+                            rel / drag.2.cols.max(1) as f32
+                        }
+                        SplitAxis::Horizontal => {
+                            let rel = ev.row.saturating_sub(drag.2.y) as f32;
+                            rel / drag.2.rows.max(1) as f32
+                        }
+                    };
+                    if let Some(session) = self.sessions.get_mut(&session_id)
+                        && let Some(tab) = session.tabs.get_mut(tab_idx)
+                    {
+                        tab.layout.set_ratio_at_path(&drag.0, ratio);
+                    }
+                    self.dirty = true;
+                    return self.sync_layout_sizes(session_id, tab_idx, screen_size);
+                }
+
+                if let Some((sel_pane_id, inner_rect)) = self
+                    .clients
+                    .get(&client_id)
+                    .and_then(|c| c.selection.as_ref())
+                    .filter(|s| s.active_drag)
+                    .map(|s| (s.pane_id, s.inner_rect))
+                {
+                    self.update_mouse_selection_drag(client_id, sel_pane_id, inner_rect, ev);
+                    return Vec::new();
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                if let Some(c) = self.clients.get_mut(&client_id)
+                    && c.drag.is_some()
+                {
+                    c.drag = None;
+                    return Vec::new();
+                }
+                if self
+                    .clients
+                    .get(&client_id)
+                    .and_then(|c| c.selection.as_ref())
+                    .is_some_and(|s| s.active_drag)
+                {
+                    return self.finish_mouse_selection(client_id);
+                }
+            }
+            _ => {}
+        }
+
+        // 2. Click on status bar tab switches tab immediately.
+        if matches!(ev.kind, MouseEventKind::Down(MouseButton::Left)) {
+            for hb in &hitboxes {
+                if ev.row == hb.row && ev.col >= hb.x_start && ev.col < hb.x_end {
+                    return self.execute_action(client_id, Action::SelectTab(hb.tab_index));
+                }
+            }
+        }
+
+        let work = workspace_rect(screen_size, self.config.general.status_bar);
+
+        // 3. Check floating pane hit first if visible.
+        let float_rect_and_id = self
+            .sessions
+            .get(&session_id)
+            .and_then(|s| s.tabs.get(tab_idx))
+            .and_then(|t| {
+                if t.floating_visible {
+                    t.floating_pane.map(|pid| {
+                        (
+                            pid,
+                            centered_float_rect(
+                                work,
+                                self.config.general.float_width_percent,
+                                self.config.general.float_height_percent,
+                            ),
+                        )
+                    })
+                } else {
+                    None
+                }
+            });
+
+        if let Some((fp_id, frect)) = float_rect_and_id {
+            if frect.contains(ev.col, ev.row) {
+                return self.dispatch_mouse_to_pane(client_id, fp_id, frect.inner(1), ev);
+            } else if matches!(ev.kind, MouseEventKind::Down(MouseButton::Left)) {
+                // Clicking outside the floating pane dismisses it.
+                if let Some(s) = self.sessions.get_mut(&session_id)
+                    && let Some(t) = s.tabs.get_mut(tab_idx)
+                {
+                    t.floating_visible = false;
+                }
+                self.dirty = true;
+            }
+        }
+
+        // 4. Check tiled pane divider grab.
+        if matches!(ev.kind, MouseEventKind::Down(MouseButton::Left))
+            && let Some(hit) = self.find_divider_hit(session_id, tab_idx, work, ev.col, ev.row)
+        {
+            if let Some(c) = self.clients.get_mut(&client_id) {
+                c.drag = Some(DragState {
+                    path: hit.path,
+                    axis: hit.axis,
+                    container: hit.container,
+                });
+            }
+            return Vec::new();
+        }
+
+        // 5. Hit test tiled panes.
+        let pane_rects = self.visible_tiled_rects(session_id, tab_idx, work);
+        for (pid, rect) in pane_rects {
+            if rect.contains(ev.col, ev.row) {
+                if matches!(ev.kind, MouseEventKind::Down(_)) {
+                    if let Some(s) = self.sessions.get_mut(&session_id)
+                        && let Some(t) = s.tabs.get_mut(tab_idx)
+                    {
+                        t.active_pane = pid;
+                    }
+                    if let Some(p) = self.panes.get_mut(&pid) {
+                        p.has_bell = false;
+                    }
+                    self.dirty = true;
+                }
+                let inner = self.tiled_inner_rect(rect);
+                return self.dispatch_mouse_to_pane(client_id, pid, inner, ev);
+            }
+        }
+
+        Vec::new()
+    }
+
+    fn dispatch_mouse_to_pane(
+        &mut self,
+        client_id: ClientId,
+        pane_id: PaneId,
+        inner: Rect,
+        ev: MouseEvent,
+    ) -> Vec<CoreEffect> {
+        if !inner.contains(ev.col, ev.row) {
+            return Vec::new();
+        }
+        let local_col = ev.col - inner.x;
+        let local_row = ev.row - inner.y;
+
+        let Some(pane) = self.panes.get_mut(&pane_id) else {
+            return Vec::new();
+        };
+        let modes = pane.backend.modes();
+        if let Some(bytes) = encode_mouse_to_pty(ev, local_col, local_row, modes) {
+            return vec![CoreEffect::WritePty { pane_id, bytes }];
+        }
+
+        // Native pane-aware text selection and scrollback when the inner app does not capture mouse.
+        match ev.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                let top_abs = pane
+                    .backend
+                    .history_lines()
+                    .saturating_sub(pane.backend.display_offset());
+                let abs_line = top_abs + local_row as usize;
+                let now = Instant::now();
+                let click_count = self
+                    .clients
+                    .get(&client_id)
+                    .and_then(|c| c.last_click.as_ref())
+                    .filter(|prev| {
+                        prev.pane_id == pane_id
+                            && prev.abs_line == abs_line
+                            && prev.col.abs_diff(local_col) <= 1
+                            && now.duration_since(prev.at) <= Duration::from_millis(400)
+                    })
+                    .map(|prev| (prev.count % 3) + 1)
+                    .unwrap_or(1);
+
+                let (start, end, multi_click) = match click_count {
+                    2 => {
+                        let line = pane.backend.all_lines_text().get(abs_line).cloned().unwrap_or_default();
+                        let (w0, w1) = word_bounds_at(&line, local_col as usize);
+                        ((abs_line, w0 as u16), (abs_line, w1 as u16), true)
+                    }
+                    3 => {
+                        let max_col = pane.backend.size().cols.saturating_sub(1);
+                        ((abs_line, 0), (abs_line, max_col), true)
+                    }
+                    _ => ((abs_line, local_col), (abs_line, local_col), false),
+                };
+
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.last_click = Some(ClickTracker {
+                        at: now,
+                        pane_id,
+                        abs_line,
+                        col: local_col,
+                        count: click_count,
+                    });
+                    c.selection = Some(MouseSelection {
+                        pane_id,
+                        inner_rect: inner,
+                        start,
+                        end,
+                        active_drag: !multi_click,
+                        multi_click,
+                    });
+                }
+                self.dirty = true;
+                if multi_click {
+                    return self.copy_active_mouse_selection(client_id);
+                }
+            }
+            MouseEventKind::ScrollUp => {
+                pane.backend.scroll_display(3);
+                self.dirty = true;
+            }
+            MouseEventKind::ScrollDown => {
+                pane.backend.scroll_display(-3);
+                self.dirty = true;
+            }
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    fn update_mouse_selection_drag(
+        &mut self,
+        client_id: ClientId,
+        pane_id: PaneId,
+        inner: Rect,
+        ev: MouseEvent,
+    ) {
+        if inner.cols == 0 || inner.rows == 0 {
+            return;
+        }
+        let Some(pane) = self.panes.get_mut(&pane_id) else {
+            return;
+        };
+
+        // Auto-scroll when dragging past the top or bottom edge of the pane.
+        let bottom_row = inner.y + inner.rows - 1;
+        if ev.row < inner.y {
+            pane.backend.scroll_display(1);
+        } else if ev.row > bottom_row {
+            pane.backend.scroll_display(-1);
+        }
+
+        let clamped_col = ev
+            .col
+            .clamp(inner.x, inner.x + inner.cols - 1)
+            .saturating_sub(inner.x);
+        let clamped_row = ev
+            .row
+            .clamp(inner.y, bottom_row)
+            .saturating_sub(inner.y);
+
+        let top_abs = pane
+            .backend
+            .history_lines()
+            .saturating_sub(pane.backend.display_offset());
+        let abs_line = top_abs + clamped_row as usize;
+
+        if let Some(c) = self.clients.get_mut(&client_id)
+            && let Some(sel) = c.selection.as_mut()
+        {
+            sel.end = (abs_line, clamped_col);
+        }
+        self.dirty = true;
+    }
+
+    fn finish_mouse_selection(&mut self, client_id: ClientId) -> Vec<CoreEffect> {
+        let should_copy = if let Some(c) = self.clients.get_mut(&client_id)
+            && let Some(sel) = c.selection.as_mut()
+        {
+            sel.active_drag = false;
+            if sel.start == sel.end && !sel.multi_click {
+                c.selection = None;
+                false
+            } else {
+                // A completed drag should not combine with the next press as a double-click.
+                c.last_click = None;
+                true
+            }
+        } else {
+            false
+        };
+        self.dirty = true;
+        if should_copy {
+            self.copy_active_mouse_selection(client_id)
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn copy_active_mouse_selection(&mut self, client_id: ClientId) -> Vec<CoreEffect> {
+        let Some((pane_id, start, end)) = self
+            .clients
+            .get(&client_id)
+            .and_then(|c| c.selection.as_ref())
+            .map(|s| (s.pane_id, s.start, s.end))
+        else {
+            return Vec::new();
+        };
+        let Some(pane) = self.panes.get(&pane_id) else {
+            return Vec::new();
+        };
+        let raw = extract_abs_range(pane, start, end);
+        let text = format_copied_text(raw, self.config.general.trim_copied_whitespace);
+        if text.is_empty() {
+            return Vec::new();
+        }
+        let line_count = text.lines().count();
+        let summary = if line_count > 1 {
+            format!("Copied {line_count} lines")
+        } else {
+            format!("Copied {} chars", text.chars().count())
+        };
+        if let Some(c) = self.clients.get_mut(&client_id) {
+            c.toast = Some(summary);
+        }
+        self.dirty = true;
+        vec![CoreEffect::Passthrough {
+            client_id,
+            event: PassthroughEvent::Osc52Clipboard {
+                selection: "c".to_string(),
+                data_base64: base64_encode(text.as_bytes()),
+            },
+        }]
+    }
+
+    pub fn execute_action(&mut self, client_id: ClientId, action: Action) -> Vec<CoreEffect> {
+        let Some((session_id, tab_idx, screen_size)) = self
+            .clients
+            .get(&client_id)
+            .map(|c| (c.session_id, c.active_tab, c.size))
+        else {
+            return Vec::new();
+        };
+
+        let work = workspace_rect(screen_size, self.config.general.status_bar);
+        let mut effects = Vec::new();
+
+        match action {
+            Action::SplitRight | Action::SplitDown => {
+                let axis = if matches!(action, Action::SplitRight) {
+                    SplitAxis::Vertical
+                } else {
+                    SplitAxis::Horizontal
+                };
+                let target_and_cwd = self
+                    .sessions
+                    .get(&session_id)
+                    .and_then(|s| s.tabs.get(tab_idx))
+                    .map(|t| {
+                        let pid = t.active_pane;
+                        let cwd = self.panes.get(&pid).and_then(|p| p.cwd.clone());
+                        (pid, cwd)
+                    });
+                if let Some((target_pid, cwd)) = target_and_cwd {
+                    let (new_pid, spawn) = self.allocate_pane(self.tiled_inner_size(work), cwd);
+                    effects.push(spawn);
+                    if let Some(s) = self.sessions.get_mut(&session_id)
+                        && let Some(t) = s.tabs.get_mut(tab_idx)
+                    {
+                        t.zoomed_pane = None;
+                        t.floating_visible = false;
+                        t.layout.split_pane(target_pid, axis, new_pid);
+                        t.active_pane = new_pid;
+                    }
+                    effects.extend(self.sync_layout_sizes(session_id, tab_idx, screen_size));
+                    self.dirty = true;
+                }
+            }
+            Action::ClosePane => {
+                if let Some(pid) = self.focused_pane_for_client(client_id) {
+                    effects.extend(self.close_pane_by_id(pid));
+                }
+            }
+            Action::FocusDirection(dir) => {
+                let gap = self.tiled_gap();
+                if let Some(s) = self.sessions.get_mut(&session_id)
+                    && let Some(t) = s.tabs.get_mut(tab_idx)
+                {
+                    if t.floating_visible {
+                        t.floating_visible = false;
+                    } else if t.zoomed_pane.is_none()
+                        && let Some(next) = t.layout.find_neighbor(work, t.active_pane, dir, gap)
+                    {
+                        t.active_pane = next;
+                        if let Some(p) = self.panes.get_mut(&next) {
+                            p.has_bell = false;
+                        }
+                    }
+                }
+                self.dirty = true;
+            }
+            Action::FocusNextPane | Action::FocusPrevPane => {
+                if let Some(s) = self.sessions.get_mut(&session_id)
+                    && let Some(t) = s.tabs.get_mut(tab_idx)
+                {
+                    let ids = t.layout.pane_ids();
+                    if let Some(pos) = ids.iter().position(|&id| id == t.active_pane)
+                        && !ids.is_empty()
+                    {
+                        let next_pos = if matches!(action, Action::FocusNextPane) {
+                            (pos + 1) % ids.len()
+                        } else {
+                            (pos + ids.len() - 1) % ids.len()
+                        };
+                        t.active_pane = ids[next_pos];
+                        t.floating_visible = false;
+                    }
+                }
+                self.dirty = true;
+            }
+            Action::ResizePane { direction, delta } => {
+                let gap = self.tiled_gap();
+                if let Some(s) = self.sessions.get_mut(&session_id)
+                    && let Some(t) = s.tabs.get_mut(tab_idx)
+                    && t.zoomed_pane.is_none()
+                    && !t.floating_visible
+                {
+                    t.layout
+                        .resize_pane(t.active_pane, direction, delta, work, gap);
+                }
+                effects.extend(self.sync_layout_sizes(session_id, tab_idx, screen_size));
+                self.dirty = true;
+            }
+            Action::ToggleZoom => {
+                if let Some(s) = self.sessions.get_mut(&session_id)
+                    && let Some(t) = s.tabs.get_mut(tab_idx)
+                {
+                    t.floating_visible = false;
+                    if t.zoomed_pane.is_some() {
+                        t.zoomed_pane = None;
+                    } else {
+                        t.zoomed_pane = Some(t.active_pane);
+                    }
+                }
+                effects.extend(self.sync_layout_sizes(session_id, tab_idx, screen_size));
+                self.dirty = true;
+            }
+            Action::ToggleFloat => {
+                let float_rect = centered_float_rect(
+                    work,
+                    self.config.general.float_width_percent,
+                    self.config.general.float_height_percent,
+                );
+                let needs_spawn = self
+                    .sessions
+                    .get(&session_id)
+                    .and_then(|s| s.tabs.get(tab_idx))
+                    .map(|t| (t.floating_pane.is_none(), t.active_pane));
+
+                if let Some((true, active_pid)) = needs_spawn {
+                    let cwd = self.panes.get(&active_pid).and_then(|p| p.cwd.clone());
+                    let (fp_id, spawn) = self.allocate_pane(pane_inner_size(float_rect), cwd);
+                    effects.push(spawn);
+                    if let Some(s) = self.sessions.get_mut(&session_id)
+                        && let Some(t) = s.tabs.get_mut(tab_idx)
+                    {
+                        t.floating_pane = Some(fp_id);
+                        t.floating_visible = true;
+                    }
+                } else if let Some(s) = self.sessions.get_mut(&session_id)
+                    && let Some(t) = s.tabs.get_mut(tab_idx)
+                {
+                    t.floating_visible = !t.floating_visible;
+                }
+                effects.extend(self.sync_layout_sizes(session_id, tab_idx, screen_size));
+                self.dirty = true;
+            }
+            Action::NewTab => {
+                let cwd = self
+                    .focused_pane_for_client(client_id)
+                    .and_then(|pid| self.panes.get(&pid))
+                    .and_then(|p| p.cwd.clone());
+                let (pane_id, spawn) = self.allocate_pane(self.tiled_inner_size(work), cwd);
+                effects.push(spawn);
+                let tab_id = self.next_tab_id;
+                self.next_tab_id += 1;
+                let mut new_idx = 0;
+                if let Some(s) = self.sessions.get_mut(&session_id) {
+                    let label = format!("tab-{}", s.tabs.len() + 1);
+                    s.tabs.push(Tab {
+                        id: tab_id,
+                        name: label,
+                        layout: LayoutNode::single(pane_id),
+                        active_pane: pane_id,
+                        zoomed_pane: None,
+                        floating_pane: None,
+                        floating_visible: false,
+                    });
+                    new_idx = s.tabs.len() - 1;
+                    s.active_tab = new_idx;
+                }
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.active_tab = new_idx;
+                    c.prev_cells.clear();
+                }
+                effects.extend(self.sync_layout_sizes(session_id, new_idx, screen_size));
+                self.dirty = true;
+            }
+            Action::CloseTab => {
+                let pane_ids: Vec<PaneId> = self
+                    .sessions
+                    .get(&session_id)
+                    .and_then(|s| s.tabs.get(tab_idx))
+                    .map(|t| t.all_pane_ids())
+                    .unwrap_or_default();
+                for pid in pane_ids {
+                    effects.extend(self.close_pane_by_id(pid));
+                }
+            }
+            Action::NextTab | Action::PrevTab => {
+                if let Some(tab_count) = self.sessions.get(&session_id).map(|s| s.tabs.len())
+                    && tab_count > 1
+                {
+                    let next_idx = if matches!(action, Action::NextTab) {
+                        (tab_idx + 1) % tab_count
+                    } else {
+                        (tab_idx + tab_count - 1) % tab_count
+                    };
+                    if let Some(s) = self.sessions.get_mut(&session_id) {
+                        s.active_tab = next_idx;
+                    }
+                    if let Some(c) = self.clients.get_mut(&client_id) {
+                        c.active_tab = next_idx;
+                        c.prev_cells.clear();
+                    }
+                    effects.extend(self.sync_layout_sizes(session_id, next_idx, screen_size));
+                    self.dirty = true;
+                }
+            }
+            Action::SelectTab(target_idx) => {
+                if let Some(tab_count) = self.sessions.get(&session_id).map(|s| s.tabs.len())
+                    && target_idx < tab_count
+                {
+                    if let Some(s) = self.sessions.get_mut(&session_id) {
+                        s.active_tab = target_idx;
+                    }
+                    if let Some(c) = self.clients.get_mut(&client_id) {
+                        c.active_tab = target_idx;
+                        c.prev_cells.clear();
+                    }
+                    effects.extend(self.sync_layout_sizes(session_id, target_idx, screen_size));
+                    self.dirty = true;
+                }
+            }
+            Action::RenameTab(name) => {
+                if !name.trim().is_empty()
+                    && let Some(s) = self.sessions.get_mut(&session_id)
+                    && let Some(t) = s.tabs.get_mut(tab_idx)
+                {
+                    t.name = name.trim().to_string();
+                    self.dirty = true;
+                }
+            }
+            Action::NewSession(name) => {
+                let cwd = self
+                    .focused_pane_for_client(client_id)
+                    .and_then(|pid| self.panes.get(&pid))
+                    .and_then(|p| p.cwd.clone());
+                let (new_sid, eff) = self.create_session(name, screen_size, cwd);
+                effects.extend(eff);
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.session_id = new_sid;
+                    c.active_tab = 0;
+                    c.mode = ClientMode::Normal;
+                    c.prev_cells.clear();
+                }
+                self.dirty = true;
+            }
+            Action::SwitchSession(name) => {
+                if let Some(target_sid) = self.find_session_by_name(&name) {
+                    let target_tab = self
+                        .sessions
+                        .get(&target_sid)
+                        .map(|s| s.active_tab)
+                        .unwrap_or(0);
+                    if let Some(c) = self.clients.get_mut(&client_id) {
+                        c.session_id = target_sid;
+                        c.active_tab = target_tab;
+                        c.mode = ClientMode::Normal;
+                        c.prev_cells.clear();
+                    }
+                    effects.extend(self.sync_layout_sizes(target_sid, target_tab, screen_size));
+                    self.dirty = true;
+                }
+            }
+            Action::Detach => {
+                self.clients.remove(&client_id);
+                effects.push(CoreEffect::DetachClient {
+                    client_id,
+                    reason: "detached".to_string(),
+                });
+                self.dirty = true;
+            }
+            Action::ToggleCommandPalette => {
+                let palette = PaletteState::new(&self.config.keys);
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.mode = if matches!(c.mode, ClientMode::CommandPalette(_)) {
+                        ClientMode::Normal
+                    } else {
+                        ClientMode::CommandPalette(palette)
+                    };
+                }
+                self.dirty = true;
+            }
+            Action::ToggleSessionSwitcher => {
+                let switcher = SwitcherState::new(self.list_sessions());
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.mode = if matches!(c.mode, ClientMode::SessionSwitcher(_)) {
+                        ClientMode::Normal
+                    } else {
+                        ClientMode::SessionSwitcher(switcher)
+                    };
+                }
+                self.dirty = true;
+            }
+            Action::EnterCopyMode => {
+                if let Some(pid) = self.focused_pane_for_client(client_id)
+                    && let Some(pane) = self.panes.get(&pid)
+                {
+                    let snap = pane.backend.snapshot();
+                    let cm = CopyModeState::new(snap.cursor.x, snap.cursor.y);
+                    if let Some(c) = self.clients.get_mut(&client_id) {
+                        c.mode = ClientMode::CopyMode(cm);
+                    }
+                    self.dirty = true;
+                }
+            }
+            Action::TogglePassthroughLock => {
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    if matches!(c.mode, ClientMode::PassthroughLocked) {
+                        c.mode = ClientMode::Normal;
+                        c.toast = Some("Passthrough unlocked".to_string());
+                    } else {
+                        c.mode = ClientMode::PassthroughLocked;
+                        c.toast = Some(format!(
+                            "Passthrough locked ({} to unlock)",
+                            self.config.keys.passthrough_lock_label
+                        ));
+                    }
+                }
+                self.dirty = true;
+            }
+            Action::YankLastCommandOutput => {
+                let text = self
+                    .focused_pane_for_client(client_id)
+                    .and_then(|pid| self.panes.get(&pid))
+                    .and_then(|p| p.backend.last_command_output().map(str::to_string))
+                    .map(|s| format_copied_text(s, self.config.general.trim_copied_whitespace));
+                match text {
+                    Some(output) => {
+                        let b64 = base64_encode(output.as_bytes());
+                        effects.push(CoreEffect::Passthrough {
+                            client_id,
+                            event: PassthroughEvent::Osc52Clipboard {
+                                selection: "c".to_string(),
+                                data_base64: b64,
+                            },
+                        });
+                        if let Some(c) = self.clients.get_mut(&client_id) {
+                            let lines = output.lines().count();
+                            c.toast = Some(format!("Yanked {lines} line(s) from last command"));
+                        }
+                    }
+                    None => {
+                        if let Some(c) = self.clients.get_mut(&client_id) {
+                            c.toast = Some(
+                                "No OSC 133 command output captured yet in this pane".to_string(),
+                            );
+                        }
+                    }
+                }
+                self.dirty = true;
+            }
+            Action::ReloadConfig => {
+                effects.push(CoreEffect::ReloadConfig);
+            }
+            Action::QuitServer => {
+                effects.push(CoreEffect::ShutdownServer);
+            }
+            Action::SendKeys(text) => {
+                if let Some(pid) = self.focused_pane_for_client(client_id) {
+                    effects.push(CoreEffect::WritePty {
+                        pane_id: pid,
+                        bytes: text.into_bytes(),
+                    });
+                }
+            }
+            Action::Noop => {}
+        }
+
+        effects
+    }
+
+    /// Execute an external CLI/JSON-RPC control action against a named or first session.
+    pub fn execute_ctl_action(
+        &mut self,
+        session_name: Option<&str>,
+        action: Action,
+    ) -> Result<Vec<CoreEffect>, String> {
+        let session_id = match session_name {
+            Some(name) => self
+                .find_session_by_name(name)
+                .ok_or_else(|| format!("session '{name}' not found"))?,
+            None => *self
+                .session_order
+                .first()
+                .ok_or_else(|| "no active sessions".to_string())?,
+        };
+
+        // Reuse an attached client on that session if one exists, otherwise operate headlessly.
+        if let Some(cid) = self
+            .clients
+            .values()
+            .find(|c| c.session_id == session_id)
+            .map(|c| c.id)
+        {
+            return Ok(self.execute_action(cid, action));
+        }
+
+        let default_size = Size { cols: 120, rows: 40 };
+        let tab_idx = self
+            .sessions
+            .get(&session_id)
+            .map(|s| s.active_tab)
+            .unwrap_or(0);
+        let work = workspace_rect(default_size, self.config.general.status_bar);
+
+        match action {
+            Action::SplitRight | Action::SplitDown => {
+                let axis = if matches!(action, Action::SplitRight) {
+                    SplitAxis::Vertical
+                } else {
+                    SplitAxis::Horizontal
+                };
+                let (target_pid, cwd) = self
+                    .sessions
+                    .get(&session_id)
+                    .and_then(|s| s.tabs.get(tab_idx))
+                    .map(|t| {
+                        let pid = t.active_pane;
+                        (pid, self.panes.get(&pid).and_then(|p| p.cwd.clone()))
+                    })
+                    .ok_or_else(|| "active tab not found".to_string())?;
+                let (new_pid, spawn) = self.allocate_pane(self.tiled_inner_size(work), cwd);
+                if let Some(s) = self.sessions.get_mut(&session_id)
+                    && let Some(t) = s.tabs.get_mut(tab_idx)
+                {
+                    t.layout.split_pane(target_pid, axis, new_pid);
+                    t.active_pane = new_pid;
+                }
+                let mut eff = vec![spawn];
+                eff.extend(self.sync_layout_sizes(session_id, tab_idx, default_size));
+                self.dirty = true;
+                Ok(eff)
+            }
+            Action::SendKeys(text) => {
+                let pid = self
+                    .sessions
+                    .get(&session_id)
+                    .and_then(|s| s.tabs.get(tab_idx))
+                    .map(|t| t.focused_pane())
+                    .ok_or_else(|| "active pane not found".to_string())?;
+                Ok(vec![CoreEffect::WritePty {
+                    pane_id: pid,
+                    bytes: text.into_bytes(),
+                }])
+            }
+            Action::NewTab => {
+                let (pid, spawn) = self.allocate_pane(self.tiled_inner_size(work), None);
+                let tab_id = self.next_tab_id;
+                self.next_tab_id += 1;
+                if let Some(s) = self.sessions.get_mut(&session_id) {
+                    let name = format!("tab-{}", s.tabs.len() + 1);
+                    s.tabs.push(Tab {
+                        id: tab_id,
+                        name,
+                        layout: LayoutNode::single(pid),
+                        active_pane: pid,
+                        zoomed_pane: None,
+                        floating_pane: None,
+                        floating_visible: false,
+                    });
+                    s.active_tab = s.tabs.len() - 1;
+                }
+                self.dirty = true;
+                Ok(vec![spawn])
+            }
+            Action::ReloadConfig => Ok(vec![CoreEffect::ReloadConfig]),
+            Action::QuitServer => Ok(vec![CoreEffect::ShutdownServer]),
+            other => Err(format!(
+                "action '{}' requires an attached client",
+                other.display_name()
+            )),
+        }
+    }
+
+    pub fn render_client(&mut self, client_id: ClientId) -> Option<RenderFrame> {
+        let client = self.clients.get(&client_id)?;
+        let session_id = client.session_id;
+        let tab_idx = client.active_tab;
+        let screen_size = client.size;
+        let mode = client.mode.clone();
+        let toast = client.toast.clone();
+
+        let session = self.sessions.get(&session_id)?;
+        let active_tab_idx = tab_idx.min(session.tabs.len().saturating_sub(1));
+        let tab = session.tabs.get(active_tab_idx)?;
+
+        let work = workspace_rect(screen_size, self.config.general.status_bar);
+        let gap = self.tiled_gap();
+        let (tiled_rects, dividers) = if let Some(zoom_pid) = tab.zoomed_pane {
+            (vec![(zoom_pid, work)], Vec::new())
+        } else {
+            (
+                tab.layout.compute_rects(work, gap),
+                tab.layout.compute_dividers(work, gap),
+            )
+        };
+
+        let copy_state = match &mode {
+            ClientMode::CopyMode(cm) => Some(cm),
+            _ => None,
+        };
+        let active_mouse_sel = client.selection.as_ref().and_then(|s| {
+            if s.start == s.end && !s.multi_click {
+                None
+            } else {
+                Some((s.pane_id, (s.start, s.end)))
+            }
+        });
+
+        let focused_id = tab.focused_pane();
+        let mut tiled_panes = Vec::with_capacity(tiled_rects.len());
+        for (pid, rect) in tiled_rects {
+            if let Some(pane) = self.panes.get(&pid) {
+                let is_active = !tab.floating_visible && pid == tab.active_pane;
+                let mouse_selection = active_mouse_sel
+                    .filter(|(sel_pid, _)| *sel_pid == pid)
+                    .map(|(_, range)| range);
+                tiled_panes.push(PaneRenderInput {
+                    id: pid,
+                    rect,
+                    is_active,
+                    is_floating: false,
+                    is_zoomed: tab.zoomed_pane == Some(pid),
+                    has_bell: pane.has_bell,
+                    exited: pane.exited,
+                    label: pane.display_label(),
+                    snapshot: pane.backend.snapshot(),
+                    copy_state: if is_active { copy_state } else { None },
+                    mouse_selection,
+                });
+            }
+        }
+
+        let floating_pane = if tab.floating_visible
+            && let Some(fp_id) = tab.floating_pane
+            && let Some(pane) = self.panes.get(&fp_id)
+        {
+            let rect = centered_float_rect(
+                work,
+                self.config.general.float_width_percent,
+                self.config.general.float_height_percent,
+            );
+            let mouse_selection = active_mouse_sel
+                .filter(|(sel_pid, _)| *sel_pid == fp_id)
+                .map(|(_, range)| range);
+            Some(PaneRenderInput {
+                id: fp_id,
+                rect,
+                is_active: true,
+                is_floating: true,
+                is_zoomed: false,
+                has_bell: pane.has_bell,
+                exited: pane.exited,
+                label: pane.display_label(),
+                snapshot: pane.backend.snapshot(),
+                copy_state,
+                mouse_selection,
+            })
+        } else {
+            None
+        };
+
+        let tab_items: Vec<TabBarItem> = session
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let has_bell = t
+                    .all_pane_ids()
+                    .iter()
+                    .any(|pid| self.panes.get(pid).is_some_and(|p| p.has_bell));
+                TabBarItem {
+                    index: i,
+                    name: t.name.clone(),
+                    active: i == active_tab_idx,
+                    has_bell,
+                    pane_count: t.all_pane_ids().len(),
+                }
+            })
+            .collect();
+
+        let active_pane_label = self.panes.get(&focused_id).map(Pane::display_label);
+        let active_title = active_pane_label
+            .as_ref()
+            .map(|lbl| format!("paneo · {} — {}", session.name, lbl));
+
+        let mouse_tracking = self.config.general.mouse;
+
+        let composed = compose_frame(ComposeContext {
+            screen_size,
+            config: &self.config,
+            session_name: &session.name,
+            tabs: &tab_items,
+            tiled_panes,
+            dividers,
+            floating_pane,
+            mode: &mode,
+            toast: toast.as_deref(),
+            active_title,
+            active_pane_label,
+            mouse_tracking,
+        });
+
+        let client = self.clients.get_mut(&client_id)?;
+        client.tab_hitboxes = composed.tab_hitboxes;
+
+        let new_size = Size {
+            cols: composed.cols,
+            rows: composed.rows,
+        };
+        let full = client.prev_size != new_size
+            || client.prev_cells.len() != composed.cells.len();
+
+        let cols = composed.cols as usize;
+        let rows = composed.rows as usize;
+        let mut dirty_rows = Vec::new();
+
+        if full {
+            for y in 0..rows {
+                let start = y * cols;
+                dirty_rows.push(DirtyRow {
+                    y: y as u16,
+                    cells: composed.cells[start..start + cols].to_vec(),
+                });
+            }
+        } else {
+            for y in 0..rows {
+                let start = y * cols;
+                let end = start + cols;
+                if composed.cells[start..end] != client.prev_cells[start..end] {
+                    dirty_rows.push(DirtyRow {
+                        y: y as u16,
+                        cells: composed.cells[start..end].to_vec(),
+                    });
+                }
+            }
+        }
+
+        client.prev_size = new_size;
+        client.prev_cells = composed.cells;
+
+        Some(RenderFrame {
+            cols: composed.cols,
+            rows: composed.rows,
+            full,
+            dirty_rows,
+            cursor: composed.cursor,
+            title: composed.title,
+            mouse_tracking: composed.mouse_tracking,
+        })
+    }
+
+    pub fn set_client_toast(&mut self, client_id: ClientId, msg: String) {
+        if let Some(c) = self.clients.get_mut(&client_id) {
+            c.toast = Some(msg);
+            self.dirty = true;
+        }
+    }
+
+    pub fn broadcast_toast(&mut self, msg: &str) {
+        for c in self.clients.values_mut() {
+            c.toast = Some(msg.to_string());
+        }
+        self.dirty = true;
+    }
+
+    fn focused_pane_for_client(&self, client_id: ClientId) -> Option<PaneId> {
+        let client = self.clients.get(&client_id)?;
+        let session = self.sessions.get(&client.session_id)?;
+        let tab = session.tabs.get(client.active_tab)?;
+        Some(tab.focused_pane())
+    }
+
+    fn forward_key_to_focused_pane(
+        &mut self,
+        client_id: ClientId,
+        key: &KeyEvent,
+    ) -> Vec<CoreEffect> {
+        let Some(pid) = self.focused_pane_for_client(client_id) else {
+            return Vec::new();
+        };
+        let Some(pane) = self.panes.get_mut(&pid) else {
+            return Vec::new();
+        };
+        if pane.backend.display_offset() > 0 {
+            pane.backend.reset_scroll();
+            self.dirty = true;
+        }
+        pane.has_bell = false;
+        let modes = pane.backend.modes();
+        let bytes = encode_key_to_pty(key, modes);
+        if bytes.is_empty() {
+            Vec::new()
+        } else {
+            vec![CoreEffect::WritePty {
+                pane_id: pid,
+                bytes,
+            }]
+        }
+    }
+
+    fn handle_palette_key(
+        &mut self,
+        client_id: ClientId,
+        mut palette: PaletteState,
+        key: KeyEvent,
+    ) -> Vec<CoreEffect> {
+        match key.code {
+            KeyCode::Esc => {
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.mode = ClientMode::Normal;
+                }
+                self.dirty = true;
+                Vec::new()
+            }
+            KeyCode::Up => {
+                palette.selected = palette.selected.saturating_sub(1);
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.mode = ClientMode::CommandPalette(palette);
+                }
+                self.dirty = true;
+                Vec::new()
+            }
+            KeyCode::Down => {
+                let len = palette.filtered().len();
+                if len > 0 {
+                    palette.selected = (palette.selected + 1).min(len - 1);
+                }
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.mode = ClientMode::CommandPalette(palette);
+                }
+                self.dirty = true;
+                Vec::new()
+            }
+            KeyCode::Char('p') if key.modifiers.ctrl => {
+                palette.selected = palette.selected.saturating_sub(1);
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.mode = ClientMode::CommandPalette(palette);
+                }
+                self.dirty = true;
+                Vec::new()
+            }
+            KeyCode::Char('n') if key.modifiers.ctrl => {
+                let len = palette.filtered().len();
+                if len > 0 {
+                    palette.selected = (palette.selected + 1).min(len - 1);
+                }
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.mode = ClientMode::CommandPalette(palette);
+                }
+                self.dirty = true;
+                Vec::new()
+            }
+            KeyCode::Enter => {
+                let chosen = palette.filtered().get(palette.selected).map(|i| i.action.clone());
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.mode = ClientMode::Normal;
+                }
+                self.dirty = true;
+                if let Some(action) = chosen {
+                    self.execute_action(client_id, action)
+                } else {
+                    Vec::new()
+                }
+            }
+            KeyCode::Backspace => {
+                palette.query.pop();
+                palette.clamp_selection();
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.mode = ClientMode::CommandPalette(palette);
+                }
+                self.dirty = true;
+                Vec::new()
+            }
+            KeyCode::Char(ch) if !key.modifiers.ctrl && !key.modifiers.alt => {
+                let c_out = if key.modifiers.shift {
+                    ch.to_ascii_uppercase()
+                } else {
+                    ch
+                };
+                palette.query.push(c_out);
+                palette.selected = 0;
+                palette.clamp_selection();
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.mode = ClientMode::CommandPalette(palette);
+                }
+                self.dirty = true;
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn handle_switcher_key(
+        &mut self,
+        client_id: ClientId,
+        mut switcher: SwitcherState,
+        key: KeyEvent,
+    ) -> Vec<CoreEffect> {
+        match key.code {
+            KeyCode::Esc => {
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.mode = ClientMode::Normal;
+                }
+                self.dirty = true;
+                Vec::new()
+            }
+            KeyCode::Up => {
+                switcher.selected = switcher.selected.saturating_sub(1);
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.mode = ClientMode::SessionSwitcher(switcher);
+                }
+                self.dirty = true;
+                Vec::new()
+            }
+            KeyCode::Down => {
+                let total = switcher.total_rows();
+                if total > 0 {
+                    switcher.selected = (switcher.selected + 1).min(total - 1);
+                }
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.mode = ClientMode::SessionSwitcher(switcher);
+                }
+                self.dirty = true;
+                Vec::new()
+            }
+            KeyCode::Enter => {
+                let matched = switcher.filtered();
+                let action = if let Some(s) = matched.get(switcher.selected) {
+                    Some(Action::SwitchSession(s.name.clone()))
+                } else if !switcher.query.trim().is_empty() {
+                    Some(Action::NewSession(Some(switcher.query.trim().to_string())))
+                } else {
+                    None
+                };
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.mode = ClientMode::Normal;
+                }
+                self.dirty = true;
+                if let Some(act) = action {
+                    self.execute_action(client_id, act)
+                } else {
+                    Vec::new()
+                }
+            }
+            KeyCode::Backspace => {
+                switcher.query.pop();
+                switcher.clamp_selection();
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.mode = ClientMode::SessionSwitcher(switcher);
+                }
+                self.dirty = true;
+                Vec::new()
+            }
+            KeyCode::Char(ch) if !key.modifiers.ctrl && !key.modifiers.alt => {
+                let c_out = if key.modifiers.shift {
+                    ch.to_ascii_uppercase()
+                } else {
+                    ch
+                };
+                switcher.query.push(c_out);
+                switcher.selected = 0;
+                switcher.clamp_selection();
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.mode = ClientMode::SessionSwitcher(switcher);
+                }
+                self.dirty = true;
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn handle_copy_mode_key(
+        &mut self,
+        client_id: ClientId,
+        mut cm: CopyModeState,
+        key: KeyEvent,
+    ) -> Vec<CoreEffect> {
+        let Some(pid) = self.focused_pane_for_client(client_id) else {
+            return Vec::new();
+        };
+        let Some(pane) = self.panes.get_mut(&pid) else {
+            return Vec::new();
+        };
+        let size = pane.backend.size();
+        let max_col = size.cols.saturating_sub(1);
+        let max_row = size.rows.saturating_sub(1);
+
+        // Search input sub-mode inside copy mode.
+        if let Some(mut query) = cm.search_input.take() {
+            match key.code {
+                KeyCode::Esc => {
+                    cm.search_input = None;
+                }
+                KeyCode::Enter => {
+                    if !query.is_empty() {
+                        jump_to_search_match(pane, &mut cm, &query, true);
+                        cm.last_search = Some(query);
+                    }
+                }
+                KeyCode::Backspace => {
+                    query.pop();
+                    cm.search_input = Some(query);
+                }
+                KeyCode::Char(ch) if !key.modifiers.ctrl && !key.modifiers.alt => {
+                    query.push(ch);
+                    cm.search_input = Some(query);
+                }
+                _ => {
+                    cm.search_input = Some(query);
+                }
+            }
+            if let Some(c) = self.clients.get_mut(&client_id) {
+                c.mode = ClientMode::CopyMode(cm);
+            }
+            self.dirty = true;
+            return Vec::new();
+        }
+
+        let mut effects = Vec::new();
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                pane.backend.reset_scroll();
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.mode = ClientMode::Normal;
+                }
+                self.dirty = true;
+                return Vec::new();
+            }
+            KeyCode::Char('h') | KeyCode::Left => {
+                cm.cursor_col = cm.cursor_col.saturating_sub(1);
+            }
+            KeyCode::Char('l') | KeyCode::Right => {
+                cm.cursor_col = (cm.cursor_col + 1).min(max_col);
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                if cm.cursor_row > 0 {
+                    cm.cursor_row -= 1;
+                } else {
+                    pane.backend.scroll_display(1);
+                }
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                if cm.cursor_row < max_row {
+                    cm.cursor_row += 1;
+                } else {
+                    pane.backend.scroll_display(-1);
+                }
+            }
+            KeyCode::Char('u') if key.modifiers.ctrl => {
+                pane.backend.scroll_display((size.rows / 2).max(1) as i32);
+            }
+            KeyCode::Char('d') if key.modifiers.ctrl => {
+                pane.backend.scroll_display(-((size.rows / 2).max(1) as i32));
+            }
+            KeyCode::PageUp => {
+                pane.backend.scroll_display(size.rows.max(1) as i32);
+            }
+            KeyCode::PageDown => {
+                pane.backend.scroll_display(-(size.rows.max(1) as i32));
+            }
+            KeyCode::Char('g') => {
+                let hist = pane.backend.history_lines() as i32;
+                pane.backend.scroll_display(hist);
+                cm.cursor_row = 0;
+            }
+            KeyCode::Char('G') => {
+                pane.backend.reset_scroll();
+                cm.cursor_row = max_row;
+            }
+            KeyCode::Char('0') | KeyCode::Home => {
+                cm.cursor_col = 0;
+            }
+            KeyCode::Char('$') | KeyCode::End => {
+                cm.cursor_col = max_col;
+            }
+            KeyCode::Char('/') => {
+                cm.search_input = Some(String::new());
+            }
+            KeyCode::Char('n') => {
+                if let Some(q) = cm.last_search.clone() {
+                    jump_to_search_match(pane, &mut cm, &q, true);
+                }
+            }
+            KeyCode::Char('N') => {
+                if let Some(q) = cm.last_search.clone() {
+                    jump_to_search_match(pane, &mut cm, &q, false);
+                }
+            }
+            KeyCode::Char('v') | KeyCode::Char(' ') => {
+                if cm.anchor.is_some() {
+                    cm.anchor = None;
+                } else {
+                    let top_abs = pane
+                        .backend
+                        .history_lines()
+                        .saturating_sub(pane.backend.display_offset());
+                    cm.anchor = Some((top_abs + cm.cursor_row as usize, cm.cursor_col));
+                }
+            }
+            KeyCode::Char('y') | KeyCode::Enter => {
+                let trim = self.config.general.trim_copied_whitespace;
+                let yanked = format_copied_text(extract_copy_selection(pane, &cm), trim);
+                pane.backend.reset_scroll();
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.mode = ClientMode::Normal;
+                    if !yanked.is_empty() {
+                        c.toast = Some(format!("Copied {} chars to clipboard", yanked.len()));
+                    }
+                }
+                if !yanked.is_empty() {
+                    effects.push(CoreEffect::Passthrough {
+                        client_id,
+                        event: PassthroughEvent::Osc52Clipboard {
+                            selection: "c".to_string(),
+                            data_base64: base64_encode(yanked.as_bytes()),
+                        },
+                    });
+                }
+                self.dirty = true;
+                return effects;
+            }
+            _ => {}
+        }
+
+        if let Some(c) = self.clients.get_mut(&client_id) {
+            c.mode = ClientMode::CopyMode(cm);
+        }
+        self.dirty = true;
+        effects
+    }
+
+    fn close_pane_by_id(&mut self, pane_id: PaneId) -> Vec<CoreEffect> {
+        self.panes.remove(&pane_id);
+        let mut effects = vec![CoreEffect::KillPane { pane_id }];
+
+        // Locate which session and tab owns this pane.
+        let mut owner: Option<(SessionId, usize, bool)> = None;
+        for (&sid, session) in &self.sessions {
+            for (tidx, tab) in session.tabs.iter().enumerate() {
+                if tab.floating_pane == Some(pane_id) {
+                    owner = Some((sid, tidx, true));
+                    break;
+                }
+                if tab.layout.contains(pane_id) {
+                    owner = Some((sid, tidx, false));
+                    break;
+                }
+            }
+            if owner.is_some() {
+                break;
+            }
+        }
+
+        let Some((sid, tidx, is_floating)) = owner else {
+            return effects;
+        };
+
+        let mut remove_tab = false;
+        if let Some(session) = self.sessions.get_mut(&sid)
+            && let Some(tab) = session.tabs.get_mut(tidx)
+        {
+            if is_floating {
+                tab.floating_pane = None;
+                tab.floating_visible = false;
+            } else {
+                if tab.zoomed_pane == Some(pane_id) {
+                    tab.zoomed_pane = None;
+                }
+                let layout = std::mem::replace(&mut tab.layout, LayoutNode::single(0));
+                let (remaining, replacement_focus) = layout.remove_pane(pane_id);
+                match remaining {
+                    Some(tree) => {
+                        tab.layout = tree;
+                        if tab.active_pane == pane_id {
+                            tab.active_pane = replacement_focus
+                                .or_else(|| tab.layout.pane_ids().into_iter().next())
+                                .unwrap_or(0);
+                        }
+                    }
+                    None => {
+                        remove_tab = true;
+                        if let Some(fp) = tab.floating_pane.take() {
+                            self.panes.remove(&fp);
+                            effects.push(CoreEffect::KillPane { pane_id: fp });
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut remove_session = false;
+        if remove_tab
+            && let Some(session) = self.sessions.get_mut(&sid)
+        {
+            session.tabs.remove(tidx);
+            if session.tabs.is_empty() {
+                remove_session = true;
+            } else {
+                session.active_tab = session.active_tab.min(session.tabs.len() - 1);
+                for c in self.clients.values_mut() {
+                    if c.session_id == sid {
+                        c.active_tab = c.active_tab.min(session.tabs.len() - 1);
+                        c.prev_cells.clear();
+                    }
+                }
+            }
+        }
+
+        if remove_session {
+            self.sessions.remove(&sid);
+            self.session_order.retain(|&id| id != sid);
+            let affected: Vec<ClientId> = self
+                .clients
+                .values()
+                .filter(|c| c.session_id == sid)
+                .map(|c| c.id)
+                .collect();
+            for cid in affected {
+                if let Some(&fallback) = self.session_order.first() {
+                    if let Some(c) = self.clients.get_mut(&cid) {
+                        c.session_id = fallback;
+                        c.active_tab = 0;
+                        c.prev_cells.clear();
+                    }
+                } else {
+                    self.clients.remove(&cid);
+                    effects.push(CoreEffect::DetachClient {
+                        client_id: cid,
+                        reason: "all panes exited".to_string(),
+                    });
+                }
+            }
+        } else {
+            // Re-sync PTY sizes for any attached client viewing this session.
+            let resize_targets: Vec<(usize, Size)> = self
+                .clients
+                .values()
+                .filter(|c| c.session_id == sid)
+                .map(|c| (c.active_tab, c.size))
+                .collect();
+            for (c_tab, c_size) in resize_targets {
+                effects.extend(self.sync_layout_sizes(sid, c_tab, c_size));
+            }
+        }
+
+        self.dirty = true;
+        effects
+    }
+
+    fn visible_tiled_rects(
+        &self,
+        session_id: SessionId,
+        tab_idx: usize,
+        work: Rect,
+    ) -> Vec<(PaneId, Rect)> {
+        let Some(tab) = self
+            .sessions
+            .get(&session_id)
+            .and_then(|s| s.tabs.get(tab_idx))
+        else {
+            return Vec::new();
+        };
+        if let Some(zoom_pid) = tab.zoomed_pane {
+            vec![(zoom_pid, work)]
+        } else {
+            tab.layout.compute_rects(work, self.tiled_gap())
+        }
+    }
+
+    fn find_divider_hit(
+        &self,
+        session_id: SessionId,
+        tab_idx: usize,
+        work: Rect,
+        col: u16,
+        row: u16,
+    ) -> Option<DividerHit> {
+        let tab = self
+            .sessions
+            .get(&session_id)
+            .and_then(|s| s.tabs.get(tab_idx))?;
+        if tab.zoomed_pane.is_some() {
+            return None;
+        }
+        let gap = self.tiled_gap();
+        let tolerance = if gap > 0 { 0 } else { 1 };
+        tab.layout
+            .compute_dividers(work, gap)
+            .into_iter()
+            .find(|d| d.hits(col, row, tolerance))
+    }
+
+    fn sync_layout_sizes(
+        &mut self,
+        session_id: SessionId,
+        tab_idx: usize,
+        screen: Size,
+    ) -> Vec<CoreEffect> {
+        let work = workspace_rect(screen, self.config.general.status_bar);
+        let gap = self.tiled_gap();
+        let mut target_sizes: Vec<(PaneId, Size)> = Vec::new();
+
+        if let Some(tab) = self
+            .sessions
+            .get(&session_id)
+            .and_then(|s| s.tabs.get(tab_idx))
+        {
+            if let Some(zpid) = tab.zoomed_pane {
+                target_sizes.push((zpid, self.tiled_inner_size(work)));
+            } else {
+                for (pid, rect) in tab.layout.compute_rects(work, gap) {
+                    target_sizes.push((pid, self.tiled_inner_size(rect)));
+                }
+            }
+            if let Some(fp_id) = tab.floating_pane {
+                let frect = centered_float_rect(
+                    work,
+                    self.config.general.float_width_percent,
+                    self.config.general.float_height_percent,
+                );
+                target_sizes.push((fp_id, pane_inner_size(frect)));
+            }
+        }
+
+        let mut effects = Vec::new();
+        for (pid, size) in target_sizes {
+            if let Some(pane) = self.panes.get_mut(&pid)
+                && pane.backend.size() != size
+            {
+                pane.backend.resize(size);
+                effects.push(CoreEffect::ResizePty { pane_id: pid, size });
+            }
+        }
+        effects
+    }
+}
+
+fn pane_inner_size(outer: Rect) -> Size {
+    let inner = outer.inner(1);
+    Size {
+        cols: inner.cols.max(2),
+        rows: inner.rows.max(1),
+    }
+}
+
+fn shorten_path(path: &str) -> String {
+    if let Ok(home) = std::env::var("HOME")
+        && let Some(rest) = path.strip_prefix(&home)
+    {
+        if rest.is_empty() {
+            return "~".to_string();
+        }
+        return format!("~{rest}");
+    }
+    Path::new(path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(path)
+        .to_string()
+}
+
+fn jump_to_search_match(pane: &mut Pane, cm: &mut CopyModeState, query: &str, backward: bool) {
+    let lines = pane.backend.all_lines_text();
+    if lines.is_empty() {
+        return;
+    }
+    let needle = query.to_ascii_lowercase();
+    let history = pane.backend.history_lines();
+    let offset = pane.backend.display_offset();
+    let cur_abs = history.saturating_sub(offset) + cm.cursor_row as usize;
+    let total = lines.len();
+
+    let found = if backward {
+        (0..cur_abs)
+            .rev()
+            .chain((cur_abs..total).rev())
+            .find_map(|idx| {
+                lines[idx]
+                    .to_ascii_lowercase()
+                    .find(&needle)
+                    .map(|col| (idx, col))
+            })
+    } else {
+        ((cur_abs + 1)..total)
+            .chain(0..=cur_abs.min(total - 1))
+            .find_map(|idx| {
+                lines[idx]
+                    .to_ascii_lowercase()
+                    .find(&needle)
+                    .map(|col| (idx, col))
+            })
+    };
+
+    if let Some((target_abs, col)) = found {
+        let rows = pane.backend.size().rows as usize;
+        let desired_top = target_abs.saturating_sub(rows / 2).min(history);
+        let desired_offset = history.saturating_sub(desired_top);
+        let delta = desired_offset as i32 - offset as i32;
+        if delta != 0 {
+            pane.backend.scroll_display(delta);
+        }
+        let actual_top = history.saturating_sub(pane.backend.display_offset());
+        cm.cursor_row = target_abs
+            .saturating_sub(actual_top)
+            .min(rows.saturating_sub(1)) as u16;
+        cm.cursor_col = (col as u16).min(pane.backend.size().cols.saturating_sub(1));
+    }
+}
+
+fn extract_copy_selection(pane: &Pane, cm: &CopyModeState) -> String {
+    let lines = pane.backend.all_lines_text();
+    if lines.is_empty() {
+        return String::new();
+    }
+    let history = pane.backend.history_lines();
+    let top_abs = history.saturating_sub(pane.backend.display_offset());
+    let cur_abs = (top_abs + cm.cursor_row as usize).min(lines.len() - 1);
+
+    let Some((anchor_abs, anchor_col)) = cm.anchor else {
+        return lines[cur_abs].clone();
+    };
+
+    extract_abs_range(pane, (anchor_abs, anchor_col), (cur_abs, cm.cursor_col))
+}
+
+fn extract_abs_range(pane: &Pane, a: (usize, u16), b: (usize, u16)) -> String {
+    let lines = pane.backend.all_lines_text();
+    if lines.is_empty() {
+        return String::new();
+    }
+    let last_line = lines.len() - 1;
+    let p1 = (a.0.min(last_line), a.1 as usize);
+    let p2 = (b.0.min(last_line), b.1 as usize);
+    let (start, end) = if p1 <= p2 { (p1, p2) } else { (p2, p1) };
+
+    if start.0 == end.0 {
+        return slice_chars(&lines[start.0], start.1, end.1 + 1);
+    }
+
+    let mut out = Vec::new();
+    out.push(slice_chars(&lines[start.0], start.1, usize::MAX));
+    for line in &lines[(start.0 + 1)..end.0] {
+        out.push(line.clone());
+    }
+    out.push(slice_chars(&lines[end.0], 0, end.1 + 1));
+    out.join("\n")
+}
+
+fn word_bounds_at(line: &str, col: usize) -> (usize, usize) {
+    let chars: Vec<char> = line.chars().collect();
+    if chars.is_empty() {
+        return (col, col);
+    }
+    let idx = col.min(chars.len() - 1);
+    let is_word = |c: char| !c.is_whitespace() && !matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '"' | '\'' | ',' | ';');
+    let target_is_word = is_word(chars[idx]);
+    let mut start = idx;
+    while start > 0 && is_word(chars[start - 1]) == target_is_word {
+        start -= 1;
+    }
+    let mut end = idx;
+    while end + 1 < chars.len() && is_word(chars[end + 1]) == target_is_word {
+        end += 1;
+    }
+    (start, end)
+}
+
+fn format_copied_text(text: String, trim_lines: bool) -> String {
+    if !trim_lines {
+        return text;
+    }
+    text.lines().map(str::trim).collect::<Vec<_>>().join("\n")
+}
+
+fn slice_chars(s: &str, start: usize, end: usize) -> String {
+    s.chars()
+        .skip(start)
+        .take(end.saturating_sub(start))
+        .collect()
+}
+
+pub fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use paneo_config::parse_key;
+
+    #[test]
+    fn session_split_float_palette_and_render() {
+        let mut state = PaneoState::new(Config::default());
+        let size = Size { cols: 100, rows: 30 };
+        let (cid, sid, name, effects) = state
+            .attach_client(Some("dev".into()), true, size, None)
+            .unwrap();
+        assert_eq!(name, "dev");
+        assert!(effects.iter().any(|e| matches!(e, CoreEffect::SpawnPane { .. })));
+
+        // Split via leader key + 'v'.
+        assert!(state.handle_key(cid, parse_key("ctrl+space").unwrap()).is_empty());
+        let split_eff = state.handle_key(cid, parse_key("v").unwrap());
+        assert!(split_eff.iter().any(|e| matches!(e, CoreEffect::SpawnPane { .. })));
+        assert_eq!(state.sessions[&sid].tabs[0].layout.pane_count(), 2);
+
+        // Toggle floating pane via direct chord Alt+Shift+F.
+        let float_eff = state.handle_key(cid, parse_key("alt+shift+f").unwrap());
+        assert!(float_eff.iter().any(|e| matches!(e, CoreEffect::SpawnPane { .. })));
+        assert!(state.sessions[&sid].tabs[0].floating_visible);
+
+        // Open command palette and render frame.
+        state.handle_key(cid, parse_key("alt+shift+p").unwrap());
+        let frame = state.render_client(cid).unwrap();
+        assert_eq!(frame.cols, 100);
+        assert_eq!(frame.rows, 30);
+        assert!(frame.full);
+        assert_eq!(frame.dirty_rows.len(), 30);
+
+        // Second render with no changes produces zero dirty rows!
+        let frame2 = state.render_client(cid).unwrap();
+        assert!(!frame2.full);
+        assert!(frame2.dirty_rows.is_empty());
+    }
+
+    #[test]
+    fn passthrough_lock_forwards_leader_to_pane() {
+        let mut state = PaneoState::new(Config::default());
+        let (cid, _sid, _name, _) = state
+            .attach_client(None, true, Size { cols: 80, rows: 24 }, None)
+            .unwrap();
+
+        // Lock with F12.
+        state.handle_key(cid, parse_key("f12").unwrap());
+        // Pressing Ctrl+Space now goes straight to the PTY instead of entering Leader mode.
+        let eff = state.handle_key(cid, parse_key("ctrl+space").unwrap());
+        assert!(eff.iter().any(|e| matches!(e, CoreEffect::WritePty { bytes, .. } if bytes == &[0x00])));
+        // Unlock with F12.
+        state.handle_key(cid, parse_key("f12").unwrap());
+        assert!(matches!(state.clients[&cid].mode, ClientMode::Normal));
+    }
+
+    #[test]
+    fn default_dividers_have_zero_outer_padding_and_connected_junctions() {
+        let mut state = PaneoState::new(Config::default());
+        let size = Size { cols: 101, rows: 31 };
+        let (cid, sid, _, _) = state
+            .attach_client(Some("tight".into()), true, size, None)
+            .unwrap();
+
+        // Single pane fills entire workspace (101 x 30 above status bar).
+        let p1 = state.sessions[&sid].tabs[0].active_pane;
+        assert_eq!(state.panes[&p1].backend.size(), Size { cols: 101, rows: 30 });
+
+        // Split right, then split the right pane down -> verify ├ junction at (50, 15).
+        state.execute_action(cid, Action::SplitRight);
+        state.execute_action(cid, Action::SplitDown);
+        let frame = state.render_client(cid).unwrap();
+        let row0 = &frame.dirty_rows[0].cells;
+        assert_eq!(row0[50].ch, '│');
+        // Row 15 (top of horizontal divider between 15-row top and 14-row bottom).
+        let row15 = &frame.dirty_rows[15].cells;
+        assert_eq!(row15[50].ch, '├');
+        assert_eq!(row15[51].ch, '─');
+    }
+
+    #[test]
+    fn mouse_drag_selects_within_pane_and_copies_on_release() {
+        use paneo_protocol::KeyModifiers;
+        let mut state = PaneoState::new(Config::default());
+        let (cid, sid, _, _) = state
+            .attach_client(Some("sel".into()), true, Size { cols: 40, rows: 10 }, None)
+            .unwrap();
+        let pid = state.sessions[&sid].tabs[0].active_pane;
+        state.feed_pty_output(pid, b"hello modern multiplexer\r\n");
+
+        // Drag from col 6 ('m') to col 11 ('n') on row 0 -> "modern"
+        state.handle_mouse(
+            cid,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                col: 6,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        state.handle_mouse(
+            cid,
+            MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                col: 11,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        let eff = state.handle_mouse(
+            cid,
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                col: 11,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert!(eff.iter().any(|e| matches!(
+            e,
+            CoreEffect::Passthrough {
+                event: PassthroughEvent::Osc52Clipboard { data_base64, .. },
+                ..
+            } if data_base64 == &base64_encode(b"modern")
+        )));
+    }
+
+    #[test]
+    fn trim_copied_whitespace_defaults_on_and_can_be_disabled() {
+        use paneo_protocol::KeyModifiers;
+        // Default config trims leading and trailing whitespace on each line.
+        let mut state = PaneoState::new(Config::default());
+        let (cid, sid, _, _) = state
+            .attach_client(Some("trim".into()), true, Size { cols: 40, rows: 10 }, None)
+            .unwrap();
+        let pid = state.sessions[&sid].tabs[0].active_pane;
+        state.feed_pty_output(pid, b"   first line   \r\n\t second line  \r\n");
+
+        // Drag from (0, 0) to (20, 1) covering both indented lines.
+        state.handle_mouse(
+            cid,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                col: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        state.handle_mouse(
+            cid,
+            MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                col: 20,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        let eff = state.handle_mouse(
+            cid,
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                col: 20,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert!(eff.iter().any(|e| matches!(
+            e,
+            CoreEffect::Passthrough {
+                event: PassthroughEvent::Osc52Clipboard { data_base64, .. },
+                ..
+            } if data_base64 == &base64_encode(b"first line\nsecond line")
+        )));
+
+        // Disabling trim_copied_whitespace preserves leading indentation.
+        let cfg = Config::from_toml_str("[general]\ntrim_copied_whitespace = false\n").unwrap();
+        state.update_config(cfg);
+        state.handle_mouse(
+            cid,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                col: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        state.handle_mouse(
+            cid,
+            MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                col: 20,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        let eff2 = state.handle_mouse(
+            cid,
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                col: 20,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert!(eff2.iter().any(|e| matches!(
+            e,
+            CoreEffect::Passthrough {
+                event: PassthroughEvent::Osc52Clipboard { data_base64, .. },
+                ..
+            } if data_base64 == &base64_encode(b"   first line")
+        )));
+    }
+}
