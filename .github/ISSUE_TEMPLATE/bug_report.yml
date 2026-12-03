@@ -1,0 +1,76 @@
+name: Bug report
+description: Report a rendering glitch, input/keybinding bug, resize issue, or crash
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug!
+
+        **If the issue is repeatable, please capture a short session recording with `paneo record`.** It logs keystrokes, resizes, VT vs PTY dimensions, terminal modes, and frames in one JSON file so the bug can be replayed directly:
+
+        ```bash
+        paneo record start --note "short description of what you are trying"
+        # reproduce the bug (optional: `paneo record note "pressed backspace here"`)
+        paneo record stop --note "what went wrong"
+        ```
+
+        You can also toggle recording from inside paneo via `Ctrl+Space` -> `Record session (bug report)` (look for the red `● REC` badge in the status bar).
+
+        > Recordings include terminal output and keystrokes from the recorded session. Run `paneo record inspect <file>` to review it before attaching, or pass `--no-pty-output` to capture only sizes, modes, and input metadata.
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: Describe what went wrong and what you expected to happen instead.
+      placeholder: e.g. When the window is narrow in agy, pressing Backspace spawns extra lines instead of deleting text.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: How can we trigger this?
+      placeholder: |
+        1. Open paneo in ...
+        2. Run ...
+        3. Resize / press ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: recording
+    attributes:
+      label: Session recording (`paneo record`)
+      description: Drag and drop the saved `paneo-report-*.json` file here, or paste the output of `paneo record inspect <file>`. Skip this if the bug is not repeatable or happens before paneo starts.
+      placeholder: Drop paneo-report-*.json here or paste `paneo record inspect` output...
+    validations:
+      required: false
+
+  - type: input
+    id: version
+    attributes:
+      label: paneo version
+      description: Output of `paneo --version`
+      placeholder: paneo 0.1.0-alpha.5
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Terminal, shell, and desktop / WM
+      description: Outer terminal emulator, shell, distro, and compositor or window manager.
+      placeholder: e.g. Alacritty, bash, Arch Linux, Hyprland (Wayland)
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Config or extra context
+      description: Optional screenshots, `~/.config/paneo/config.toml` snippets, or anything else that helps.
+    validations:
+      required: false
