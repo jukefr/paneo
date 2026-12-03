@@ -99,7 +99,7 @@ pub struct PtyHandle {
 }
 
 impl PtyHandle {
-    pub fn spawn(
+    pub(crate) fn spawn(
         pane_id: PaneId,
         size: Size,
         shell: &str,
@@ -194,7 +194,7 @@ impl PtyHandle {
     }
 
     /// Adopt an open PTY master fd inherited across `execv` hot-reload.
-    pub fn adopt(
+    pub(crate) fn adopt(
         pane_id: PaneId,
         master_fd: RawFd,
         pid: Option<u32>,
@@ -334,6 +334,24 @@ impl PtyHandle {
                     }
                 }
             }
+        }
+    }
+
+    /// Query the kernel's current PTY window size (`TIOCGWINSZ`) for diagnostics/recording.
+    pub fn winsize(&self) -> Option<Size> {
+        let fd = match &self.inner {
+            PtyInner::Spawned { master, .. } => master.as_raw_fd()?,
+            PtyInner::Adopted { file, .. } => file.as_raw_fd(),
+        };
+        let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) };
+        if rc == 0 && ws.ws_col > 0 && ws.ws_row > 0 {
+            Some(Size {
+                cols: ws.ws_col,
+                rows: ws.ws_row,
+            })
+        } else {
+            None
         }
     }
 

@@ -597,6 +597,7 @@ pub const ALL_ACTION_NAMES: &[&str] = &[
     "reload_config",
     "reload_server",
     "check_for_updates",
+    "toggle_record",
     "detach",
     "quit_server",
 ];
@@ -649,6 +650,7 @@ pub fn parse_action(raw: &str) -> Result<Action, ConfigError> {
         "reload_config" => Action::ReloadConfig,
         "reload_server" | "hot_reload" | "upgrade_server" => Action::ReloadServer,
         "check_for_updates" | "check_updates" | "update" => Action::CheckForUpdates,
+        "toggle_record" | "record" | "record_session" => Action::ToggleRecord,
         "quit_server" => Action::QuitServer,
         "noop" | "none" | "unbind" => Action::Noop,
         other if other.starts_with("tab_") => {

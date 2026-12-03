@@ -26,15 +26,19 @@ pub enum VtEvent {
     CommandFinished { exit_code: Option<i32> },
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TerminalModes {
     pub app_cursor: bool,
     pub bracketed_paste: bool,
     pub mouse_mode: bool,
+    pub mouse_report_click: bool,
     pub mouse_sgr: bool,
     pub mouse_drag: bool,
     pub mouse_motion: bool,
     pub alt_screen: bool,
+    pub line_wrap: bool,
+    pub show_cursor: bool,
+    pub focus_in_out: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -254,6 +258,17 @@ impl TerminalBackend for AlacrittyBackend {
                 Event::PtyWrite(text) => {
                     out.push(VtEvent::PtyWrite(text.into_bytes()));
                 }
+                Event::TextAreaSizeRequest(cb) => {
+                    let reply = cb(alacritty_terminal::event::WindowSize {
+                        num_lines: self.rows,
+                        num_cols: self.cols,
+                        cell_width: 8,
+                        cell_height: 16,
+                    });
+                    if !reply.is_empty() {
+                        out.push(VtEvent::PtyWrite(reply.into_bytes()));
+                    }
+                }
                 _ => {}
             }
         }
@@ -339,10 +354,14 @@ impl TerminalBackend for AlacrittyBackend {
             app_cursor: m.contains(TermMode::APP_CURSOR),
             bracketed_paste: m.contains(TermMode::BRACKETED_PASTE),
             mouse_mode: m.intersects(TermMode::MOUSE_MODE),
+            mouse_report_click: m.contains(TermMode::MOUSE_REPORT_CLICK),
             mouse_sgr: m.contains(TermMode::SGR_MOUSE),
             mouse_drag: m.contains(TermMode::MOUSE_DRAG),
             mouse_motion: m.contains(TermMode::MOUSE_MOTION),
             alt_screen: m.contains(TermMode::ALT_SCREEN),
+            line_wrap: m.contains(TermMode::LINE_WRAP),
+            show_cursor: m.contains(TermMode::SHOW_CURSOR),
+            focus_in_out: m.contains(TermMode::FOCUS_IN_OUT),
         }
     }
 
@@ -412,8 +431,10 @@ impl TerminalBackend for AlacrittyBackend {
     fn export_ansi_replay(&self) -> Vec<u8> {
         use std::fmt::Write as _;
 
+        let mode = *self.term.mode();
+        let is_alt = mode.contains(TermMode::ALT_SCREEN);
         let grid = self.term.grid();
-        let history = grid.history_size();
+        let history = if is_alt { 0 } else { grid.history_size() };
         // Cap replayed scrollback to 4000 lines so hot-reload stays instant (<20ms).
         let replay_history = history.min(4000);
         let min_line = -(replay_history as i32);
@@ -422,8 +443,12 @@ impl TerminalBackend for AlacrittyBackend {
 
         let mut out = String::with_capacity((replay_history + self.rows as usize) * 48);
 
-        // 1. Replay scrollback lines (text + colors) into history.
-        if replay_history > 0 {
+        if is_alt {
+            // Re-enter alternate screen before painting so full-screen TUIs stay off the
+            // primary scrollback buffer (preventing line reflow on subsequent resizes).
+            out.push_str("\x1b[?1049h");
+        } else if replay_history > 0 {
+            // 1. Replay primary-screen scrollback lines (text + colors) into history.
             for line_idx in min_line..0 {
                 append_styled_line(&mut out, grid, line_idx, cols);
                 out.push_str("\x1b[0m\r\n");
@@ -435,8 +460,9 @@ impl TerminalBackend for AlacrittyBackend {
             }
         }
 
-        // 2. Clear visible screen and paint each visible row with exact SGR attributes.
-        out.push_str("\x1b[0m\x1b[2J");
+        // 2. Disable autowrap while painting visible rows so full-width lines (e.g. box borders)
+        // never wrap onto the following row or scroll the bottom line during replay.
+        out.push_str("\x1b[?7l\x1b[0m\x1b[2J");
         for line_idx in 0..=max_line {
             let _ = write!(out, "\x1b[{};1H", line_idx + 1);
             append_styled_line(&mut out, grid, line_idx, cols);
@@ -448,6 +474,35 @@ impl TerminalBackend for AlacrittyBackend {
         let cur_row = cur.line.0.clamp(0, max_line) + 1;
         let cur_col = (cur.column.0.min(cols.saturating_sub(1))) + 1;
         let _ = write!(out, "\x1b[{cur_row};{cur_col}H");
+
+        // 4. Restore active DEC private terminal modes (mouse, paste, wrap, cursor, focus).
+        if mode.contains(TermMode::LINE_WRAP) {
+            out.push_str("\x1b[?7h");
+        }
+        if !mode.contains(TermMode::SHOW_CURSOR) {
+            out.push_str("\x1b[?25l");
+        }
+        if mode.contains(TermMode::APP_CURSOR) {
+            out.push_str("\x1b[?1h");
+        }
+        if mode.contains(TermMode::BRACKETED_PASTE) {
+            out.push_str("\x1b[?2004h");
+        }
+        if mode.contains(TermMode::FOCUS_IN_OUT) {
+            out.push_str("\x1b[?1004h");
+        }
+        if mode.contains(TermMode::MOUSE_REPORT_CLICK) {
+            out.push_str("\x1b[?1000h");
+        }
+        if mode.contains(TermMode::MOUSE_DRAG) {
+            out.push_str("\x1b[?1002h");
+        }
+        if mode.contains(TermMode::MOUSE_MOTION) {
+            out.push_str("\x1b[?1003h");
+        }
+        if mode.contains(TermMode::SGR_MOUSE) {
+            out.push_str("\x1b[?1006h");
+        }
 
         out.into_bytes()
     }
@@ -600,9 +655,10 @@ fn convert_cell(cell: &alacritty_terminal::term::cell::Cell) -> Cell {
     if cell.flags.contains(AlacFlags::WIDE_CHAR) {
         flags |= cell_flags::WIDE_CHAR;
     }
-    if cell.flags.contains(AlacFlags::WIDE_CHAR_SPACER)
-        || cell.flags.contains(AlacFlags::LEADING_WIDE_CHAR_SPACER)
-    {
+    // Only mark the trailing half of a wide glyph as WIDE_CHAR_SPACER (skipped by renderer).
+    // LEADING_WIDE_CHAR_SPACER is an empty right-margin pad cell before a wrapped wide glyph
+    // and must still be painted as a space so stale glyphs at the right edge are cleared.
+    if cell.flags.contains(AlacFlags::WIDE_CHAR_SPACER) {
         flags |= cell_flags::WIDE_CHAR_SPACER;
     }
 
@@ -635,5 +691,38 @@ mod tests {
         let mut vt = AlacrittyBackend::new(Size { cols: 40, rows: 10 }, 500);
         vt.feed(b"\x1b]133;A\x07$ echo hello\r\n\x1b]133;C\x07hello world\r\nline 2\r\n\x1b]133;D;0\x07");
         assert_eq!(vt.last_command_output(), Some("hello world\nline 2"));
+    }
+
+    #[test]
+    fn export_ansi_replay_preserves_alt_screen_and_tui_modes() {
+        let mut vt = AlacrittyBackend::new(Size { cols: 30, rows: 8 }, 500);
+        vt.feed(
+            b"\x1b[?1049h\x1b[?2004h\x1b[?1002h\x1b[?1006h\x1b[?1004h\x1b[?1h\x1b[?25l\x1b[1;1H012345678901234567890123456789",
+        );
+        let replay = vt.export_ansi_replay();
+
+        let mut restored = AlacrittyBackend::new(Size { cols: 30, rows: 8 }, 500);
+        restored.feed(&replay);
+        let modes = restored.modes();
+        assert!(modes.alt_screen);
+        assert!(modes.bracketed_paste);
+        assert!(modes.mouse_drag);
+        assert!(modes.mouse_sgr);
+        assert!(modes.focus_in_out);
+        assert!(modes.app_cursor);
+        assert!(!modes.show_cursor);
+        assert!(modes.line_wrap);
+        assert_eq!(restored.line_text(0), "012345678901234567890123456789");
+        assert_eq!(restored.history_lines(), 0);
+    }
+
+    #[test]
+    fn text_area_size_pixel_query_replies() {
+        let mut vt = AlacrittyBackend::new(Size { cols: 50, rows: 20 }, 200);
+        let events = vt.feed(b"\x1b[14t");
+        assert!(events.iter().any(|e| matches!(
+            e,
+            VtEvent::PtyWrite(bytes) if bytes == b"\x1b[4;320;400t"
+        )));
     }
 }

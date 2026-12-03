@@ -12,6 +12,10 @@ use clap_complete::Shell;
 use paneo_client::{AttachOutcome, rpc_call, run_attach};
 use paneo_config::{ALL_ACTION_NAMES, Config, default_config_toml};
 use paneo_protocol::SessionSummary;
+use paneo_server::recorder::{
+    SavedReportInfo, default_recordings_dir, format_report_summary, list_saved_recordings,
+    load_report,
+};
 use paneo_server::{default_socket_path, run_server};
 use tokio::net::UnixStream;
 
@@ -68,6 +72,23 @@ enum Commands {
         /// Target session name (defaults to current pane or focused session).
         #[arg(short = 's', long)]
         session: Option<String>,
+    },
+    /// Record a session trace for bug reports (keys, resizes, PTY output, and terminal modes).
+    Record {
+        /// Target session name when starting (defaults to current pane or focused session).
+        #[arg(short = 's', long)]
+        session: Option<String>,
+        /// Output JSON file path (defaults to ~/.local/state/paneo/recordings/...).
+        #[arg(short = 'o', long)]
+        output: Option<PathBuf>,
+        /// Description of what you are doing or what went wrong.
+        #[arg(short = 'n', long)]
+        note: Option<String>,
+        /// Record layout/input/resize metadata only (omit raw PTY output & screen text).
+        #[arg(long)]
+        no_pty_output: bool,
+        #[command(subcommand)]
+        cmd: Option<RecordCmd>,
     },
     /// Transfer an already-running process from another terminal into a paneo session.
     #[command(visible_alias = "adopt", visible_alias = "take")]
@@ -154,6 +175,47 @@ enum Commands {
         /// Internal: restore live sessions and inherited PTY fds from a hot-reload snapshot.
         #[arg(long, hide = true)]
         restore: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum RecordCmd {
+    /// Start recording a session for a bug report.
+    Start {
+        /// Target session name (defaults to current pane or focused session).
+        #[arg(short = 's', long)]
+        session: Option<String>,
+        /// Output JSON file path (defaults to ~/.local/state/paneo/recordings/...).
+        #[arg(short = 'o', long)]
+        output: Option<PathBuf>,
+        /// Description of what you are trying to reproduce.
+        #[arg(short = 'n', long)]
+        note: Option<String>,
+        /// Omit raw PTY output and screen text (record events/sizes/modes only).
+        #[arg(long)]
+        no_pty_output: bool,
+    },
+    /// Stop the active recording and write the JSON bug report.
+    Stop {
+        /// Optional closing note describing what went wrong.
+        #[arg(short = 'n', long)]
+        note: Option<String>,
+    },
+    /// Add a timestamped note/marker to the active recording.
+    Note {
+        /// Marker text (e.g. "pressed backspace here").
+        text: String,
+    },
+    /// Show whether a recording is currently active.
+    Status,
+    /// List saved session recordings.
+    #[command(visible_alias = "ls")]
+    List,
+    /// Print a readable diagnostic summary and timeline from a saved recording.
+    #[command(visible_alias = "replay")]
+    Inspect {
+        /// Path to a saved paneo-report-*.json file.
+        file: PathBuf,
     },
 }
 
@@ -328,6 +390,15 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        Some(Commands::Record {
+            session,
+            output,
+            note,
+            no_pty_output,
+            cmd,
+        }) => {
+            run_record(&socket, session, output, note, no_pty_output, cmd).await?;
+        }
         Some(Commands::Grab {
             pid,
             session,
@@ -500,6 +571,167 @@ async fn main() -> Result<()> {
                 println!("ok");
             }
         }
+    }
+
+    Ok(())
+}
+
+fn print_saved_recording(saved: &SavedReportInfo) {
+    println!(
+        "saved bug report to {} ({} events, {:.2}s, {:.1} KB{})",
+        saved.path.display(),
+        saved.event_count,
+        saved.duration_ms as f64 / 1000.0,
+        saved.bytes_written as f64 / 1024.0,
+        if saved.truncated { ", truncated" } else { "" },
+    );
+    if saved.include_pty_output {
+        println!(
+            "note: includes terminal output and keystrokes from '{}'; review with `paneo record inspect {}` before sharing publicly (or use --no-pty-output for metadata only).",
+            saved.session_name,
+            saved.path.display()
+        );
+    } else {
+        println!(
+            "inspect summary with: paneo record inspect {}",
+            saved.path.display()
+        );
+    }
+}
+
+async fn run_record(
+    socket: &Path,
+    top_session: Option<String>,
+    top_output: Option<PathBuf>,
+    top_note: Option<String>,
+    top_no_pty: bool,
+    cmd: Option<RecordCmd>,
+) -> Result<()> {
+    match cmd {
+        Some(RecordCmd::List) => {
+            let entries = list_saved_recordings();
+            if entries.is_empty() {
+                println!(
+                    "no saved recordings found in {}",
+                    default_recordings_dir().display()
+                );
+                return Ok(());
+            }
+            for e in entries {
+                println!("{:>8.1} KB  {}", e.size_bytes as f64 / 1024.0, e.path.display());
+            }
+            return Ok(());
+        }
+        Some(RecordCmd::Inspect { file }) => {
+            let report = load_report(&file)?;
+            print!("{}", format_report_summary(&report));
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    if UnixStream::connect(socket).await.is_err() {
+        bail!("no running paneo daemon found (run `paneo` to start a session)");
+    }
+
+    let env_pane_id = |sess: &Option<String>| {
+        if sess.is_none() {
+            std::env::var("PANEO_PANE")
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+        } else {
+            None
+        }
+    };
+
+    match cmd {
+        None => {
+            // Toggle: if currently recording, stop and save; otherwise start recording.
+            let status = rpc_call(socket, "record.status", serde_json::json!({})).await?;
+            if status["recording"].as_bool() == Some(true) {
+                let res =
+                    rpc_call(socket, "record.stop", serde_json::json!({ "note": top_note }))
+                        .await?;
+                let saved: SavedReportInfo = serde_json::from_value(res)?;
+                print_saved_recording(&saved);
+            } else {
+                let pane_id = env_pane_id(&top_session);
+                let res = rpc_call(
+                    socket,
+                    "record.start",
+                    serde_json::json!({
+                        "session": top_session,
+                        "pane_id": pane_id,
+                        "output": top_output.map(|p| p.to_string_lossy().into_owned()),
+                        "note": top_note,
+                        "include_pty_output": !top_no_pty,
+                    }),
+                )
+                .await?;
+                let sname = res["session"].as_str().unwrap_or("main");
+                let path = res["path"].as_str().unwrap_or("");
+                println!("recording session '{sname}' -> {path}");
+                println!(
+                    "reproduce the issue, then run `paneo record stop` (or Ctrl+Space -> Record session)"
+                );
+            }
+        }
+        Some(RecordCmd::Start {
+            session,
+            output,
+            note,
+            no_pty_output,
+        }) => {
+            let eff_session = session.or(top_session);
+            let eff_output = output.or(top_output);
+            let eff_note = note.or(top_note);
+            let include_pty = !(no_pty_output || top_no_pty);
+            let pane_id = env_pane_id(&eff_session);
+            let res = rpc_call(
+                socket,
+                "record.start",
+                serde_json::json!({
+                    "session": eff_session,
+                    "pane_id": pane_id,
+                    "output": eff_output.map(|p| p.to_string_lossy().into_owned()),
+                    "note": eff_note,
+                    "include_pty_output": include_pty,
+                }),
+            )
+            .await?;
+            let sname = res["session"].as_str().unwrap_or("main");
+            let path = res["path"].as_str().unwrap_or("");
+            println!("recording session '{sname}' -> {path}");
+            println!(
+                "reproduce the issue, then run `paneo record stop --note \"what happened\"` (or Ctrl+Space -> Record session)"
+            );
+        }
+        Some(RecordCmd::Stop { note }) => {
+            let eff_note = note.or(top_note);
+            let res =
+                rpc_call(socket, "record.stop", serde_json::json!({ "note": eff_note })).await?;
+            let saved: SavedReportInfo = serde_json::from_value(res)?;
+            print_saved_recording(&saved);
+        }
+        Some(RecordCmd::Note { text }) => {
+            let res =
+                rpc_call(socket, "record.note", serde_json::json!({ "text": text })).await?;
+            let t_ms = res["t_ms"].as_u64().unwrap_or(0);
+            println!("added note at +{:.2}s", t_ms as f64 / 1000.0);
+        }
+        Some(RecordCmd::Status) => {
+            let res = rpc_call(socket, "record.status", serde_json::json!({})).await?;
+            if res["recording"].as_bool() == Some(true) {
+                let sname = res["session"].as_str().unwrap_or("main");
+                let dur = res["duration_ms"].as_u64().unwrap_or(0) as f64 / 1000.0;
+                let events = res["event_count"].as_u64().unwrap_or(0);
+                let path = res["path"].as_str().unwrap_or("");
+                println!("recording session '{sname}' ({dur:.1}s, {events} events) -> {path}");
+            } else {
+                println!("not currently recording");
+            }
+        }
+        Some(RecordCmd::List | RecordCmd::Inspect { .. }) => unreachable!(),
     }
 
     Ok(())
@@ -981,7 +1213,7 @@ _paneo_dynamic() {
                     return 0
                 fi
             fi
-        elif [[ ( "$sub" == "ctl" || "$sub" == "grab" || "$sub" == "adopt" || "$sub" == "take" || "$sub" == "cwd" || "$sub" == "cd" ) && ( "$prev" == "-s" || "$prev" == "--session" ) ]]; then
+        elif [[ ( "$sub" == "ctl" || "$sub" == "grab" || "$sub" == "adopt" || "$sub" == "take" || "$sub" == "cwd" || "$sub" == "cd" || "$sub" == "record" ) && ( "$prev" == "-s" || "$prev" == "--session" ) ]]; then
             local sessions
             sessions=$(paneo "${sock_args[@]}" __complete sessions 2>/dev/null)
             if [[ -n "$sessions" ]]; then

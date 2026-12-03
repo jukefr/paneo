@@ -85,6 +85,7 @@ impl PaletteState {
             (Action::ReloadConfig, false, "reload refresh config toml"),
             (Action::ReloadServer, false, "hot reload upgrade update server daemon restart keep sessions"),
             (Action::CheckForUpdates, false, "check updates upgrade release github version latest download"),
+            (Action::ToggleRecord, false, "record session bug report issue log debug trace capture"),
             (Action::QuitServer, false, "quit stop kill shutdown server daemon all"),
         ];
 

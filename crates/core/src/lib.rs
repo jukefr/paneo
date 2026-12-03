@@ -28,7 +28,10 @@ use crate::overlay::{
     SetCwdState, SwitcherState, UpdatePromptPhase, UpdatePromptState,
 };
 pub use crate::overlay::{CwdSuggestion, CwdSuggestionKind, UpdateInfo};
-use crate::snapshot::{PaneSnapshot, PaneoSnapshot, SessionSnapshot, TabSnapshot};
+use crate::snapshot::{
+    ClientDiagnostic, PaneDiagnostic, PaneModesDiagnostic, PaneSnapshot, PaneoSnapshot,
+    SessionDiagnostic, SessionSnapshot, TabDiagnostic, TabSnapshot,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdoptTarget {
@@ -95,6 +98,10 @@ pub enum CoreEffect {
         client_id: ClientId,
         pane_id: PaneId,
         input: String,
+    },
+    ToggleRecord {
+        client_id: Option<ClientId>,
+        session_id: SessionId,
     },
     ShutdownServer,
 }
@@ -271,6 +278,7 @@ pub struct PaneoState {
     available_update: Option<UpdateInfo>,
     prompted_update_tag: Option<String>,
     update_installing: bool,
+    recording_session: Option<SessionId>,
     dirty: bool,
 }
 
@@ -292,6 +300,7 @@ impl PaneoState {
             available_update: None,
             prompted_update_tag: None,
             update_installing: false,
+            recording_session: None,
             dirty: true,
         }
     }
@@ -299,6 +308,21 @@ impl PaneoState {
     pub fn client_session_name(&self, client_id: ClientId) -> Option<String> {
         let sid = self.clients.get(&client_id)?.session_id;
         self.sessions.get(&sid).map(|s| s.name.clone())
+    }
+
+    pub fn client_session_id(&self, client_id: ClientId) -> Option<SessionId> {
+        self.clients.get(&client_id).map(|c| c.session_id)
+    }
+
+    pub fn set_recording_session(&mut self, session_id: Option<SessionId>) {
+        if self.recording_session != session_id {
+            self.recording_session = session_id;
+            self.dirty = true;
+        }
+    }
+
+    pub fn recording_session(&self) -> Option<SessionId> {
+        self.recording_session
     }
 
     pub fn export_snapshot(&self) -> PaneoSnapshot {
@@ -433,6 +457,7 @@ impl PaneoState {
             available_update: None,
             prompted_update_tag: None,
             update_installing: false,
+            recording_session: None,
             dirty: true,
         }
     }
@@ -1359,6 +1384,139 @@ impl PaneoState {
             .and_then(|s| s.tabs.get(s.active_tab))
             .map(Tab::focused_pane)
             .ok_or_else(|| "active pane not found".to_string())
+    }
+
+    /// Resolve a target session for external CLI / JSON-RPC commands (e.g. `record.start`).
+    pub fn resolve_session_for_ctl(
+        &self,
+        session_name: Option<&str>,
+        pane_id: Option<PaneId>,
+    ) -> Result<SessionId, String> {
+        if let Some(name) = session_name {
+            return self
+                .find_session_by_name(name)
+                .ok_or_else(|| format!("session '{name}' not found"));
+        }
+        if let Some(pid) = pane_id
+            && let Some(sid) = self.session_id_for_pane(pid)
+        {
+            return Ok(sid);
+        }
+        let preferred_client = self
+            .clients
+            .values()
+            .find(|c| c.focused)
+            .or_else(|| {
+                self.last_active_client
+                    .and_then(|cid| self.clients.get(&cid))
+            })
+            .or_else(|| self.clients.values().min_by_key(|c| c.id));
+        if let Some(c) = preferred_client
+            && self.sessions.contains_key(&c.session_id)
+        {
+            return Ok(c.session_id);
+        }
+        self.session_order
+            .first()
+            .copied()
+            .ok_or_else(|| "no active sessions".to_string())
+    }
+
+    /// Capture a structured diagnostic snapshot of a session for bug-report recordings.
+    pub fn capture_session_diagnostic(
+        &self,
+        session_id: SessionId,
+        include_screen_text: bool,
+    ) -> Option<SessionDiagnostic> {
+        let session = self.sessions.get(&session_id)?;
+        let tabs: Vec<TabDiagnostic> = session
+            .tabs
+            .iter()
+            .map(|t| TabDiagnostic {
+                id: t.id,
+                name: t.name.clone(),
+                active_pane: t.active_pane,
+                zoomed_pane: t.zoomed_pane,
+                floating_pane: t.floating_pane,
+                floating_visible: t.floating_visible,
+                float_offset: t.float_offset,
+                layout: t.layout.clone(),
+            })
+            .collect();
+
+        let mut pane_ids = Vec::new();
+        for t in &session.tabs {
+            for pid in t.all_pane_ids() {
+                if !pane_ids.contains(&pid) {
+                    pane_ids.push(pid);
+                }
+            }
+        }
+
+        let mut panes = Vec::new();
+        for pid in pane_ids {
+            if let Some(pane) = self.panes.get(&pid) {
+                let snap = pane.backend.snapshot();
+                let m = pane.backend.modes();
+                let screen_lines = if include_screen_text {
+                    (0..snap.rows as i32)
+                        .map(|r| pane.backend.line_text(r))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                panes.push(PaneDiagnostic {
+                    id: pid,
+                    vt_size: pane.backend.size(),
+                    pty_winsize: None,
+                    title: pane.title.clone(),
+                    cwd: pane.cwd.clone(),
+                    cwd_pinned: pane.cwd_pinned,
+                    has_bell: pane.has_bell,
+                    exited: pane.exited,
+                    history_lines: snap.history_lines,
+                    display_offset: snap.scroll_offset,
+                    cursor: snap.cursor,
+                    modes: PaneModesDiagnostic {
+                        alt_screen: m.alt_screen,
+                        app_cursor: m.app_cursor,
+                        bracketed_paste: m.bracketed_paste,
+                        mouse_mode: m.mouse_mode,
+                        mouse_report_click: m.mouse_report_click,
+                        mouse_sgr: m.mouse_sgr,
+                        mouse_drag: m.mouse_drag,
+                        mouse_motion: m.mouse_motion,
+                        line_wrap: m.line_wrap,
+                        show_cursor: m.show_cursor,
+                        focus_in_out: m.focus_in_out,
+                    },
+                    screen_lines,
+                });
+            }
+        }
+
+        let mut clients: Vec<ClientDiagnostic> = self
+            .clients
+            .values()
+            .filter(|c| c.session_id == session_id)
+            .map(|c| ClientDiagnostic {
+                id: c.id,
+                size: c.size,
+                active_tab: c.active_tab,
+                focused: c.focused,
+                mode: c.mode.label().to_string(),
+            })
+            .collect();
+        clients.sort_by_key(|c| c.id);
+
+        Some(SessionDiagnostic {
+            session_id: session.id,
+            session_name: session.name.clone(),
+            active_tab: session.active_tab,
+            tabs,
+            panes,
+            clients,
+        })
     }
 
     /// Return all pane IDs currently focused by at least one attached client (plus the active
@@ -2672,6 +2830,12 @@ impl PaneoState {
                     manual: true,
                 });
             }
+            Action::ToggleRecord => {
+                effects.push(CoreEffect::ToggleRecord {
+                    client_id: Some(client_id),
+                    session_id,
+                });
+            }
             Action::QuitServer => {
                 effects.push(CoreEffect::ShutdownServer);
             }
@@ -2803,6 +2967,10 @@ impl PaneoState {
             Action::CheckForUpdates => Ok(vec![CoreEffect::CheckForUpdates {
                 client_id: None,
                 manual: true,
+            }]),
+            Action::ToggleRecord => Ok(vec![CoreEffect::ToggleRecord {
+                client_id: None,
+                session_id,
             }]),
             Action::QuitServer => Ok(vec![CoreEffect::ShutdownServer]),
             other => Err(format!(
@@ -2972,6 +3140,7 @@ impl PaneoState {
             active_title,
             active_pane_label,
             mouse_tracking,
+            is_recording: self.recording_session == Some(session_id),
         });
 
         let client = self.clients.get_mut(&client_id)?;
@@ -6403,5 +6572,38 @@ mod tests {
             e,
             CoreEffect::SetPaneCwd { path, .. } if path == "/srv/work/paneo-cli/src/"
         )));
+    }
+
+    #[test]
+    fn toggle_record_emits_effect_draws_rec_pill_and_captures_diagnostics() {
+        let mut state = PaneoState::new(Config::default());
+        let size = Size { cols: 80, rows: 20 };
+        let (cid, sid, _, _) = state
+            .attach_client(Some("bug".into()), true, size, Some("/tmp".into()))
+            .unwrap();
+        let p1 = state.sessions[&sid].tabs[0].active_pane;
+        let _ = state.feed_pty_output(p1, b"\x1b[?1049h\x1b[1;1Hhello world");
+
+        let eff = state.execute_action(cid, Action::ToggleRecord);
+        assert!(eff.iter().any(|e| matches!(
+            e,
+            CoreEffect::ToggleRecord {
+                client_id: Some(c),
+                session_id: s,
+            } if *c == cid && *s == sid
+        )));
+
+        state.set_recording_session(Some(sid));
+        let frame = state.render_client(cid).expect("frame");
+        let bar: String = frame.dirty_rows[0].cells.iter().map(|c| c.ch).collect();
+        assert!(bar.contains("● REC"), "expected ● REC badge on status bar: {bar}");
+
+        let diag = state
+            .capture_session_diagnostic(sid, true)
+            .expect("session diagnostic");
+        assert_eq!(diag.session_name, "bug");
+        assert_eq!(diag.panes.len(), 1);
+        assert!(diag.panes[0].modes.alt_screen);
+        assert_eq!(diag.panes[0].screen_lines[0], "hello world");
     }
 }

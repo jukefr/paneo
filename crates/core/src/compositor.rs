@@ -101,6 +101,7 @@ pub struct ComposeContext<'a> {
     pub active_title: Option<String>,
     pub active_pane_label: Option<String>,
     pub mouse_tracking: bool,
+    pub is_recording: bool,
 }
 
 pub struct ComposedFrame {
@@ -375,6 +376,7 @@ pub fn compose_frame(ctx: ComposeContext<'_>) -> ComposedFrame {
             ctx.active_pane_label.as_deref(),
             &ctx.config.keys.leader_label,
             ctx.config.keys.leader_opens_palette,
+            ctx.is_recording,
             &mut tab_hitboxes,
             &mut session_hitbox,
         );
@@ -921,6 +923,7 @@ fn draw_status_bar(
     active_pane_label: Option<&str>,
     leader_label: &str,
     leader_opens_palette: bool,
+    is_recording: bool,
     tab_hitboxes: &mut Vec<TabHitbox>,
     session_hitbox: &mut Option<Rect>,
 ) {
@@ -961,6 +964,18 @@ fn draw_status_bar(
         mode_bg,
         cell_flags::BOLD,
     );
+
+    if is_recording {
+        x += canvas.draw_text(
+            x,
+            y,
+            cols.saturating_sub(x),
+            " ● REC ",
+            theme.accent_fg,
+            theme.mode_locked,
+            cell_flags::BOLD,
+        );
+    }
 
     // Session badge (double-click to rename).
     let sess = format!(" ◆ {session_name} ");
@@ -1070,8 +1085,10 @@ fn draw_status_bar(
                     let label_budget = avail_right - suffix_w - 1;
                     let shown = truncate_status_label(label, label_budget);
                     format!(" {shown}{suffix}")
-                } else {
+                } else if avail_right >= 6 {
                     format!(" {leader_label} {cmd_word} ")
+                } else {
+                    String::new()
                 }
             }
         }

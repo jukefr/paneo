@@ -1,4 +1,5 @@
 mod pty;
+pub mod recorder;
 mod updater;
 
 use std::collections::{HashMap, HashSet};
@@ -29,6 +30,7 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
 
 use crate::pty::{PtyHandle, open_raw_pty_pair, set_cloexec};
+use crate::recorder::ActiveRecorder;
 
 struct PendingAdoption {
     master_fd: Option<RawFd>,
@@ -230,6 +232,7 @@ pub async fn run_server(socket_path: PathBuf, restore_path: Option<PathBuf>) -> 
     update_check_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let mut pending_reload: Option<(Option<String>, bool)> = None;
+    let mut recorder: Option<ActiveRecorder> = None;
 
     loop {
         tokio::select! {
@@ -271,6 +274,11 @@ pub async fn run_server(socket_path: PathBuf, restore_path: Option<PathBuf>) -> 
                                 if !wizard_opened && state.config.general.check_for_updates {
                                     state.maybe_show_pending_update(cid);
                                 }
+                                if let Some(rec) = recorder.as_mut()
+                                    && rec.session_id == sid
+                                {
+                                    rec.record_client_attach(cid, size);
+                                }
                                 control = apply_effects(
                                     effects,
                                     &mut state,
@@ -281,9 +289,10 @@ pub async fn run_server(socket_path: PathBuf, restore_path: Option<PathBuf>) -> 
                                     &mut watcher,
                                     &mut last_self_save,
                                     &mut update_rt,
+                                    &mut recorder,
                                 );
                                 let _ = reply.send(Ok(cid));
-                                flush_renders(&mut state, &client_senders);
+                                flush_renders(&mut state, &client_senders, &mut recorder);
                             }
                             Err(msg) => {
                                 let _ = out_tx.try_send(ServerMessage::Error { message: msg.clone() });
@@ -292,6 +301,24 @@ pub async fn run_server(socket_path: PathBuf, restore_path: Option<PathBuf>) -> 
                         }
                     }
                     ServerEvent::ClientMsg { client_id, msg } => {
+                        if let Some(rec) = recorder.as_mut()
+                            && state.client_session_id(client_id) == Some(rec.session_id)
+                        {
+                            match &msg {
+                                ClientMessage::Resize(sz) => rec.record_client_resize(client_id, *sz),
+                                ClientMessage::Key(k) => rec.record_key(client_id, k.clone()),
+                                ClientMessage::Mouse(m) => rec.record_mouse(client_id, *m),
+                                ClientMessage::Paste(text) => rec.record_paste(client_id, text),
+                                ClientMessage::FocusChanged(f) => {
+                                    rec.record_client_focus(client_id, *f)
+                                }
+                                ClientMessage::Action(a) => rec.record_action(client_id, a.clone()),
+                                ClientMessage::Detach => {
+                                    rec.record_action(client_id, Action::Detach)
+                                }
+                                ClientMessage::Attach { .. } | ClientMessage::Ping => {}
+                            }
+                        }
                         let mut effects = Vec::new();
                         let refresh_cwd_before = match &msg {
                             ClientMessage::Key(k) => k.modifiers.alt || k.modifiers.ctrl,
@@ -334,16 +361,27 @@ pub async fn run_server(socket_path: PathBuf, restore_path: Option<PathBuf>) -> 
                             &mut watcher,
                             &mut last_self_save,
                             &mut update_rt,
+                            &mut recorder,
                         );
                         if state.take_dirty() {
-                            flush_renders(&mut state, &client_senders);
+                            flush_renders(&mut state, &client_senders, &mut recorder);
                         }
                     }
                     ServerEvent::ClientDisconnected { client_id } => {
+                        if let Some(rec) = recorder.as_mut()
+                            && state.client_session_id(client_id) == Some(rec.session_id)
+                        {
+                            rec.record_client_disconnect(client_id);
+                        }
                         state.disconnect_client(client_id);
                         client_senders.remove(&client_id);
                     }
                     ServerEvent::PtyOutput { pane_id, bytes } => {
+                        if let Some(rec) = recorder.as_mut()
+                            && state.session_id_for_pane(pane_id) == Some(rec.session_id)
+                        {
+                            rec.record_pty_output(pane_id, &bytes);
+                        }
                         let effects = state.feed_pty_output(pane_id, &bytes);
                         control = apply_effects(
                             effects,
@@ -355,9 +393,15 @@ pub async fn run_server(socket_path: PathBuf, restore_path: Option<PathBuf>) -> 
                             &mut watcher,
                             &mut last_self_save,
                             &mut update_rt,
+                            &mut recorder,
                         );
                     }
                     ServerEvent::PtyExited { pane_id } => {
+                        if let Some(rec) = recorder.as_mut()
+                            && state.session_id_for_pane(pane_id) == Some(rec.session_id)
+                        {
+                            rec.record_pty_exited(pane_id);
+                        }
                         ptys.remove(&pane_id);
                         let effects = state.handle_pane_exited(pane_id);
                         control = apply_effects(
@@ -370,8 +414,9 @@ pub async fn run_server(socket_path: PathBuf, restore_path: Option<PathBuf>) -> 
                             &mut watcher,
                             &mut last_self_save,
                             &mut update_rt,
+                            &mut recorder,
                         );
-                        flush_renders(&mut state, &client_senders);
+                        flush_renders(&mut state, &client_senders, &mut recorder);
                     }
                     ServerEvent::JsonRpc { req, reply } => {
                         let (resp, effects) = handle_json_rpc(
@@ -380,6 +425,7 @@ pub async fn run_server(socket_path: PathBuf, restore_path: Option<PathBuf>) -> 
                             &mut pending_adoptions,
                             &mut next_adopt_id,
                             &event_tx,
+                            &mut recorder,
                             req,
                         );
                         // Send JSON-RPC reply before any potential hot-reload execv so the CLI receives it.
@@ -394,9 +440,10 @@ pub async fn run_server(socket_path: PathBuf, restore_path: Option<PathBuf>) -> 
                             &mut watcher,
                             &mut last_self_save,
                             &mut update_rt,
+                            &mut recorder,
                         );
                         if state.take_dirty() {
-                            flush_renders(&mut state, &client_senders);
+                            flush_renders(&mut state, &client_senders, &mut recorder);
                         }
                     }
                     ServerEvent::ConfigChanged => {
@@ -418,14 +465,15 @@ pub async fn run_server(socket_path: PathBuf, restore_path: Option<PathBuf>) -> 
                                     &mut watcher,
                                     &mut last_self_save,
                                     &mut update_rt,
+                                    &mut recorder,
                                 );
                                 state.broadcast_toast("Config reloaded");
-                                flush_renders(&mut state, &client_senders);
+                                flush_renders(&mut state, &client_senders, &mut recorder);
                             }
                             Err(e) => {
                                 warn!("config reload failed: {e}");
                                 state.broadcast_toast(&format!("Config error: {e}"));
-                                flush_renders(&mut state, &client_senders);
+                                flush_renders(&mut state, &client_senders, &mut recorder);
                             }
                         }
                     }
@@ -446,13 +494,13 @@ pub async fn run_server(socket_path: PathBuf, restore_path: Option<PathBuf>) -> 
                                         info.current_version, info.latest_version
                                     );
                                     state.notify_update_available(info, manual, client_id);
-                                    flush_renders(&mut state, &client_senders);
+                                    flush_renders(&mut state, &client_senders, &mut recorder);
                                 }
                             }
                             Ok(None) => {
                                 if manual {
                                     state.notify_up_to_date(client_id, env!("CARGO_PKG_VERSION"));
-                                    flush_renders(&mut state, &client_senders);
+                                    flush_renders(&mut state, &client_senders, &mut recorder);
                                 }
                             }
                             Err(err) => {
@@ -463,7 +511,7 @@ pub async fn run_server(socket_path: PathBuf, restore_path: Option<PathBuf>) -> 
                                     } else {
                                         state.broadcast_toast(&msg);
                                     }
-                                    flush_renders(&mut state, &client_senders);
+                                    flush_renders(&mut state, &client_senders, &mut recorder);
                                 } else {
                                     debug!("background GitHub update check failed: {err}");
                                 }
@@ -487,7 +535,7 @@ pub async fn run_server(socket_path: PathBuf, restore_path: Option<PathBuf>) -> 
                             Err(err) => {
                                 warn!("failed to install paneo v{version}: {err}");
                                 state.notify_update_error(err);
-                                flush_renders(&mut state, &client_senders);
+                                flush_renders(&mut state, &client_senders, &mut recorder);
                             }
                         }
                     }
@@ -506,7 +554,7 @@ pub async fn run_server(socket_path: PathBuf, restore_path: Option<PathBuf>) -> 
                 // Reap stale pending adoptions (e.g. if `paneo grab` was cancelled mid-sudo).
                 pending_adoptions.retain(|_, p| p.created_at.elapsed() <= Duration::from_secs(120));
                 if state.take_dirty() {
-                    flush_renders(&mut state, &client_senders);
+                    flush_renders(&mut state, &client_senders, &mut recorder);
                 }
             }
             _ = cwd_sync_interval.tick() => {
@@ -522,6 +570,7 @@ pub async fn run_server(socket_path: PathBuf, restore_path: Option<PathBuf>) -> 
                         &mut watcher,
                         &mut last_self_save,
                         &mut update_rt,
+                        &mut recorder,
                     );
                 }
             }
@@ -548,7 +597,7 @@ pub async fn run_server(socket_path: PathBuf, restore_path: Option<PathBuf>) -> 
                                 state.broadcast_toast(
                                     "Update ready · Ctrl+Space → Hot-reload server",
                                 );
-                                flush_renders(&mut state, &client_senders);
+                                flush_renders(&mut state, &client_senders, &mut recorder);
                             }
                         } else {
                             seen_new_stamp = Some(current);
@@ -582,6 +631,18 @@ pub async fn run_server(socket_path: PathBuf, restore_path: Option<PathBuf>) -> 
                 break;
             }
         }
+    }
+
+    if let Some(active) = recorder.take() {
+        let reason = if pending_reload.is_some() {
+            "auto-saved before server hot-reload"
+        } else {
+            "auto-saved before server shutdown"
+        };
+        if let Err(e) = active.finish(&state, &ptys, Some(reason.to_string())) {
+            warn!("failed to save active session recording on exit: {e}");
+        }
+        state.set_recording_session(None);
     }
 
     if let Some((requested_bin, auto_triggered)) = pending_reload {
@@ -810,6 +871,7 @@ fn apply_effects(
     watcher: &mut Option<RecommendedWatcher>,
     last_self_save: &mut Option<Instant>,
     update_rt: &mut UpdateRuntime,
+    recorder: &mut Option<ActiveRecorder>,
 ) -> LoopControl {
     let mut control = LoopControl::Continue;
     for eff in effects {
@@ -845,9 +907,19 @@ fn apply_effects(
             CoreEffect::ResizePty { pane_id, size } => {
                 if let Some(handle) = ptys.get(&pane_id) {
                     handle.resize(size);
+                    if let Some(rec) = recorder.as_mut()
+                        && state.session_id_for_pane(pane_id) == Some(rec.session_id)
+                    {
+                        rec.record_pty_resize(pane_id, size, handle.winsize());
+                    }
                 }
             }
             CoreEffect::WritePty { pane_id, bytes } => {
+                if let Some(rec) = recorder.as_mut()
+                    && state.session_id_for_pane(pane_id) == Some(rec.session_id)
+                {
+                    rec.record_pty_write(pane_id, &bytes);
+                }
                 if let Some(handle) = ptys.get_mut(&pane_id) {
                     handle.write_all(&bytes);
                 }
@@ -955,6 +1027,57 @@ fn apply_effects(
                 let suggestions =
                     compute_cwd_suggestions(&input, base_dir.as_deref(), &session_cwds);
                 state.set_cwd_suggestions(client_id, &input, suggestions);
+            }
+            CoreEffect::ToggleRecord {
+                client_id,
+                session_id,
+            } => {
+                if let Some(active) = recorder.take() {
+                    let rec_sid = active.session_id;
+                    state.set_recording_session(None);
+                    match active.finish(state, ptys, None) {
+                        Ok(saved) => {
+                            let home = dirs::home_dir();
+                            let short = shorten_home_for_display(&saved.path, home.as_deref());
+                            let msg = format!("Saved bug report: {short}");
+                            if let Some(cid) = client_id {
+                                state.set_client_toast(cid, msg);
+                            } else {
+                                state.toast_session(rec_sid, &msg);
+                            }
+                        }
+                        Err(e) => {
+                            let msg = format!("Failed to save recording: {e}");
+                            if let Some(cid) = client_id {
+                                state.set_client_toast(cid, msg);
+                            } else {
+                                state.toast_session(rec_sid, &msg);
+                            }
+                        }
+                    }
+                } else {
+                    match ActiveRecorder::start(state, ptys, session_id, None, None, true) {
+                        Ok(rec) => {
+                            state.set_recording_session(Some(rec.session_id));
+                            *recorder = Some(rec);
+                            let msg = "Recording started · Ctrl+Space → Record session to stop"
+                                .to_string();
+                            if let Some(cid) = client_id {
+                                state.set_client_toast(cid, msg);
+                            } else {
+                                state.toast_session(session_id, &msg);
+                            }
+                        }
+                        Err(e) => {
+                            let msg = format!("Recording failed: {e}");
+                            if let Some(cid) = client_id {
+                                state.set_client_toast(cid, msg);
+                            } else {
+                                state.toast_session(session_id, &msg);
+                            }
+                        }
+                    }
+                }
             }
             CoreEffect::ShutdownServer => {
                 control = LoopControl::Shutdown;
@@ -1376,23 +1499,31 @@ fn compute_cwd_suggestions(
 fn flush_renders(
     state: &mut PaneoState,
     client_senders: &HashMap<ClientId, mpsc::Sender<ServerMessage>>,
+    recorder: &mut Option<ActiveRecorder>,
 ) {
     let client_ids: Vec<ClientId> = client_senders.keys().copied().collect();
     for cid in client_ids {
         if let Some(frame) = state.render_client(cid)
             && let Some(tx) = client_senders.get(&cid)
         {
+            if let Some(rec) = recorder.as_mut()
+                && state.client_session_id(cid) == Some(rec.session_id)
+            {
+                rec.record_render(cid, &frame);
+            }
             let _ = tx.try_send(ServerMessage::Render(frame));
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_json_rpc(
     state: &mut PaneoState,
     ptys: &mut HashMap<PaneId, PtyHandle>,
     pending_adoptions: &mut HashMap<u64, PendingAdoption>,
     next_adopt_id: &mut u64,
     event_tx: &mpsc::Sender<ServerEvent>,
+    recorder: &mut Option<ActiveRecorder>,
     req: JsonRpcRequest,
 ) -> (JsonRpcResponse, Vec<CoreEffect>) {
     let id = req.id.clone();
@@ -1875,6 +2006,144 @@ fn handle_json_rpc(
             JsonRpcResponse::ok(id, serde_json::json!({ "reloaded": true })),
             vec![CoreEffect::ReloadConfig],
         ),
+        "record.start" => {
+            if let Some(active) = recorder.as_ref() {
+                return (
+                    JsonRpcResponse::err(
+                        id,
+                        -32020,
+                        format!(
+                            "already recording session '{}' (run `paneo record stop` first)",
+                            active.session_name
+                        ),
+                    ),
+                    Vec::new(),
+                );
+            }
+            let session = req.params.get("session").and_then(|v| v.as_str());
+            let pane_param = req.params.get("pane_id").and_then(|v| v.as_u64());
+            let output = req
+                .params
+                .get("output")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from);
+            let note = req
+                .params
+                .get("note")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let include_pty_output = req
+                .params
+                .get("include_pty_output")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+
+            let sid = match state.resolve_session_for_ctl(session, pane_param) {
+                Ok(sid) => sid,
+                Err(msg) => return (JsonRpcResponse::err(id, -32000, msg), Vec::new()),
+            };
+            match ActiveRecorder::start(state, ptys, sid, output, note, include_pty_output) {
+                Ok(rec) => {
+                    let sname = rec.session_name.clone();
+                    let out_path = rec.output_path.clone();
+                    state.set_recording_session(Some(sid));
+                    state.toast_session(sid, "Recording started · run `paneo record stop` when done");
+                    *recorder = Some(rec);
+                    (
+                        JsonRpcResponse::ok(
+                            id,
+                            serde_json::json!({
+                                "ok": true,
+                                "recording": true,
+                                "session_id": sid,
+                                "session": sname,
+                                "path": out_path,
+                                "include_pty_output": include_pty_output,
+                            }),
+                        ),
+                        Vec::new(),
+                    )
+                }
+                Err(e) => (JsonRpcResponse::err(id, -32021, e.to_string()), Vec::new()),
+            }
+        }
+        "record.stop" => {
+            let note = req
+                .params
+                .get("note")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let Some(active) = recorder.take() else {
+                return (
+                    JsonRpcResponse::err(id, -32022, "no active session recording"),
+                    Vec::new(),
+                );
+            };
+            let sid = active.session_id;
+            state.set_recording_session(None);
+            match active.finish(state, ptys, note) {
+                Ok(saved) => {
+                    let home = dirs::home_dir();
+                    let short = shorten_home_for_display(&saved.path, home.as_deref());
+                    state.toast_session(sid, &format!("Saved bug report: {short}"));
+                    (
+                        JsonRpcResponse::ok(
+                            id,
+                            serde_json::to_value(&saved).unwrap_or_default(),
+                        ),
+                        Vec::new(),
+                    )
+                }
+                Err(e) => (JsonRpcResponse::err(id, -32023, e.to_string()), Vec::new()),
+            }
+        }
+        "record.note" => {
+            let Some(text) = req.params.get("text").and_then(|v| v.as_str()) else {
+                return (
+                    JsonRpcResponse::err(id, -32602, "missing required param 'text'"),
+                    Vec::new(),
+                );
+            };
+            let Some(active) = recorder.as_mut() else {
+                return (
+                    JsonRpcResponse::err(id, -32022, "no active session recording"),
+                    Vec::new(),
+                );
+            };
+            active.add_note(text.to_string());
+            let sid = active.session_id;
+            let t_ms = active.elapsed_ms();
+            state.toast_session(sid, "Added note to recording");
+            (
+                JsonRpcResponse::ok(id, serde_json::json!({ "ok": true, "t_ms": t_ms })),
+                Vec::new(),
+            )
+        }
+        "record.status" => {
+            if let Some(active) = recorder.as_ref() {
+                (
+                    JsonRpcResponse::ok(
+                        id,
+                        serde_json::json!({
+                            "recording": true,
+                            "session_id": active.session_id,
+                            "session": active.session_name,
+                            "path": active.output_path,
+                            "duration_ms": active.elapsed_ms(),
+                            "event_count": active.event_count(),
+                            "include_pty_output": active.include_pty_output,
+                        }),
+                    ),
+                    Vec::new(),
+                )
+            } else {
+                (
+                    JsonRpcResponse::ok(id, serde_json::json!({ "recording": false })),
+                    Vec::new(),
+                )
+            }
+        }
         other => (
             JsonRpcResponse::err(id, -32601, format!("unknown method '{other}'")),
             Vec::new(),
@@ -2206,6 +2475,93 @@ mod tests {
         let cwd_res = resp.result.unwrap();
         assert_eq!(cwd_res["cwd"], canonical_target);
         assert_eq!(cwd_res["pinned"], true);
+
+        // Start a session recording, send keys + note, check status, stop, and inspect report.
+        let report_path = std::env::temp_dir().join(format!(
+            "paneo-report-test-{}.json",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        write_json_line(
+            &mut w,
+            &JsonRpcRequest {
+                id: Some(serde_json::json!(43)),
+                method: "record.start".into(),
+                params: serde_json::json!({
+                    "session": "smoke",
+                    "output": report_path.to_string_lossy(),
+                    "note": "testing bug recorder",
+                }),
+            },
+        )
+        .await
+        .unwrap();
+        let resp: JsonRpcResponse = read_json_line(&mut reader).await.unwrap();
+        assert!(resp.error.is_none());
+        assert_eq!(resp.result.unwrap()["recording"], true);
+
+        write_json_line(
+            &mut w,
+            &JsonRpcRequest {
+                id: Some(serde_json::json!(44)),
+                method: "pane.send_keys".into(),
+                params: serde_json::json!({ "session": "smoke", "keys": "echo rec_test\r" }),
+            },
+        )
+        .await
+        .unwrap();
+        let _: JsonRpcResponse = read_json_line(&mut reader).await.unwrap();
+
+        write_json_line(
+            &mut w,
+            &JsonRpcRequest {
+                id: Some(serde_json::json!(45)),
+                method: "record.note".into(),
+                params: serde_json::json!({ "text": "sent echo command" }),
+            },
+        )
+        .await
+        .unwrap();
+        let resp: JsonRpcResponse = read_json_line(&mut reader).await.unwrap();
+        assert!(resp.error.is_none());
+
+        write_json_line(
+            &mut w,
+            &JsonRpcRequest {
+                id: Some(serde_json::json!(46)),
+                method: "record.status".into(),
+                params: serde_json::json!({}),
+            },
+        )
+        .await
+        .unwrap();
+        let resp: JsonRpcResponse = read_json_line(&mut reader).await.unwrap();
+        assert_eq!(resp.result.unwrap()["recording"], true);
+
+        write_json_line(
+            &mut w,
+            &JsonRpcRequest {
+                id: Some(serde_json::json!(47)),
+                method: "record.stop".into(),
+                params: serde_json::json!({ "note": "done testing" }),
+            },
+        )
+        .await
+        .unwrap();
+        let resp: JsonRpcResponse = read_json_line(&mut reader).await.unwrap();
+        assert!(resp.error.is_none());
+
+        let loaded = recorder::load_report(&report_path).expect("saved report should parse");
+        assert_eq!(loaded.meta.session_name, "smoke");
+        assert!(loaded.meta.notes.iter().any(|n| n == "testing bug recorder"));
+        assert!(loaded.meta.notes.iter().any(|n| n == "sent echo command"));
+        assert!(loaded.meta.notes.iter().any(|n| n == "done testing"));
+        assert!(loaded.final_state.is_some());
+        let summary = recorder::format_report_summary(&loaded);
+        assert!(summary.contains("session: smoke"));
+        let _ = std::fs::remove_file(&report_path);
 
         // Shutdown cleanly.
         write_json_line(

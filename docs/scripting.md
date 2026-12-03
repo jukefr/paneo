@@ -12,6 +12,12 @@ paneo kill build             # kill a session and all of its panes
 paneo cwd                    # print the active pane's tracked working directory
 paneo cwd ~/Projects/app     # pin the active pane's tracked CWD manually (alias: paneo cd)
 paneo cwd -s work /srv/app   # pin CWD for a specific session
+paneo record                 # toggle bug-report session recording on/off
+paneo record start --note "window resize issue"
+paneo record note "pressed backspace here"
+paneo record stop --note "spawned extra lines"
+paneo record list            # list saved recordings
+paneo record inspect <file>  # summarize sizes, modes, and event timeline
 paneo reload-server          # hot-reload the daemon binary in place
 paneo upgrade                # rebuild/install via cargo and hot-reload in place
 paneo kill-server            # stop the background daemon
@@ -54,6 +60,10 @@ Supported methods:
 - `pane.send_keys` (`session`, `keys`)
 - `pane.set_cwd` (`path`; `session`, `pane_id`, `base_dir` optional)
 - `pane.get_cwd` (`session`, `pane_id` optional)
+- `record.start` (`session`, `pane_id`, `output`, `note`, `include_pty_output` optional)
+- `record.stop` (`note` optional)
+- `record.note` (`text`)
+- `record.status`
 - `pane.adopt_begin` / `pane.adopt_finish` / `pane.adopt_abort`
 - `tab.new` (`session`)
 - `tab.rename` (`session`, `name`)

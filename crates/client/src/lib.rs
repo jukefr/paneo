@@ -81,7 +81,7 @@ impl TerminalGuard {
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let mut stdout = io::stdout();
-        let _ = stdout.write_all(b"\x1b[?2026l\x1b[0 q\x1b[?25h\x1b[0m");
+        let _ = stdout.write_all(b"\x1b[?7h\x1b[?2026l\x1b[0 q\x1b[?25h\x1b[0m");
         if self.kitty_pushed {
             let _ = execute!(stdout, PopKeyboardEnhancementFlags);
         }
@@ -237,6 +237,29 @@ pub async fn run_attach(
                             && let Some((sname, _)) = rest.split_once(" — ")
                         {
                             last_known_session = sname.to_string();
+                        }
+                        // If the outer terminal already resized before this frame arrived, notify
+                        // the daemon immediately and skip painting an oversized stale frame.
+                        if let Ok((cur_cols, cur_rows)) = crossterm::terminal::size()
+                            && cur_cols > 0
+                            && cur_rows > 0
+                        {
+                            let cur = Size {
+                                cols: cur_cols,
+                                rows: cur_rows,
+                            };
+                            if cur != last_sent_size {
+                                last_sent_size = cur;
+                                if write_frame(&mut writer, &ClientMessage::Resize(cur))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            if frame.cols != cur.cols || frame.rows != cur.rows {
+                                continue;
+                            }
                         }
                         renderer.render(&mut stdout, &frame)?;
                     }

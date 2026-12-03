@@ -488,13 +488,16 @@ impl LayoutNode {
 pub fn split_rect(area: Rect, axis: SplitAxis, ratio: f32, gap: u16) -> (Rect, Rect, u16) {
     match axis {
         SplitAxis::Vertical => {
+            if area.cols <= 1 {
+                return (area, area, area.x);
+            }
             let eff_gap = if area.cols >= 5 { gap } else { 0 };
-            let avail = area.cols.saturating_sub(eff_gap);
+            let avail = area.cols.saturating_sub(eff_gap).max(2);
             let min_w = if avail >= 8 { 4u16 } else { 1u16 };
+            let max_w = avail.saturating_sub(min_w).max(min_w);
             let first_cols = ((avail as f32) * ratio)
                 .round()
-                .clamp(min_w as f32, avail.saturating_sub(min_w).max(1) as f32)
-                as u16;
+                .clamp(min_w as f32, max_w as f32) as u16;
             let second_cols = avail.saturating_sub(first_cols).max(1);
             let seam = area.x.saturating_add(first_cols);
             (
@@ -514,13 +517,16 @@ pub fn split_rect(area: Rect, axis: SplitAxis, ratio: f32, gap: u16) -> (Rect, R
             )
         }
         SplitAxis::Horizontal => {
+            if area.rows <= 1 {
+                return (area, area, area.y);
+            }
             let eff_gap = if area.rows >= 4 { gap } else { 0 };
-            let avail = area.rows.saturating_sub(eff_gap);
+            let avail = area.rows.saturating_sub(eff_gap).max(2);
             let min_h = if avail >= 6 { 2u16 } else { 1u16 };
+            let max_h = avail.saturating_sub(min_h).max(min_h);
             let first_rows = ((avail as f32) * ratio)
                 .round()
-                .clamp(min_h as f32, avail.saturating_sub(min_h).max(1) as f32)
-                as u16;
+                .clamp(min_h as f32, max_h as f32) as u16;
             let second_rows = avail.saturating_sub(first_rows).max(1);
             let seam = area.y.saturating_add(first_rows);
             (
@@ -553,10 +559,14 @@ pub fn positioned_float_rect(
     height_pct: u16,
     offset: (i16, i16),
 ) -> Rect {
+    let max_cols = workspace.cols.saturating_sub(2).max(workspace.cols.min(4)).max(1);
+    let min_cols = 12u16.min(max_cols);
     let cols = ((workspace.cols as u32 * width_pct as u32) / 100)
-        .clamp(12, workspace.cols.saturating_sub(2).max(4) as u32) as u16;
+        .clamp(min_cols as u32, max_cols as u32) as u16;
+    let max_rows = workspace.rows.saturating_sub(2).max(workspace.rows.min(3)).max(1);
+    let min_rows = 6u16.min(max_rows);
     let rows = ((workspace.rows as u32 * height_pct as u32) / 100)
-        .clamp(6, workspace.rows.saturating_sub(2).max(3) as u32) as u16;
+        .clamp(min_rows as u32, max_rows as u32) as u16;
     let cx = workspace.x as i32 + (workspace.cols.saturating_sub(cols) / 2) as i32;
     let cy = workspace.y as i32 + (workspace.rows.saturating_sub(rows) / 2) as i32;
     let min_x = workspace.x as i32;
@@ -640,5 +650,26 @@ mod tests {
         let clamped_right = positioned_float_rect(area, 60, 60, (500, 500));
         assert_eq!(clamped_right.x + clamped_right.cols, area.x + area.cols);
         assert_eq!(clamped_right.y + clamped_right.rows, area.y + area.rows);
+    }
+
+    #[test]
+    fn tiny_viewports_never_panic_or_overflow_layout() {
+        for cols in 1..=18 {
+            for rows in 1..=12 {
+                let area = Rect { x: 0, y: 0, cols, rows };
+                let f = positioned_float_rect(area, 80, 78, (0, 0));
+                assert!(f.cols >= 1 && f.rows >= 1);
+                assert!(f.x + f.cols <= cols);
+                assert!(f.y + f.rows <= rows);
+
+                let (v1, v2, _) = split_rect(area, SplitAxis::Vertical, 0.5, 1);
+                assert!(v1.x + v1.cols <= cols);
+                assert!(v2.x + v2.cols <= cols);
+
+                let (h1, h2, _) = split_rect(area, SplitAxis::Horizontal, 0.5, 1);
+                assert!(h1.y + h1.rows <= rows);
+                assert!(h2.y + h2.rows <= rows);
+            }
+        }
     }
 }

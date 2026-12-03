@@ -46,8 +46,9 @@ impl AnsiRenderer {
 
         // Begin DEC 2026 Synchronized Update (prevents tearing & flicker).
         self.buf.extend_from_slice(b"\x1b[?2026h");
-        // Hide cursor while drawing.
-        self.buf.extend_from_slice(b"\x1b[?25l");
+        // Hide cursor and disable autowrap while painting so edge cells or wide/ambiguous
+        // glyphs can never wrap onto the next row or scroll the outer terminal.
+        self.buf.extend_from_slice(b"\x1b[?25l\x1b[?7l");
 
         if size_changed || frame.full {
             self.cols = frame.cols;
@@ -156,8 +157,8 @@ impl AnsiRenderer {
 
         self.last_cursor = Some(frame.cursor);
 
-        // End DEC 2026 Synchronized Update.
-        self.buf.extend_from_slice(b"\x1b[?2026l");
+        // Re-enable autowrap and end DEC 2026 Synchronized Update.
+        self.buf.extend_from_slice(b"\x1b[?7h\x1b[?2026l");
 
         out.write_all(&self.buf)?;
         out.flush()
@@ -407,7 +408,8 @@ mod tests {
         r.render(&mut out, &frame).unwrap();
         let s = String::from_utf8(out).unwrap();
         assert!(s.starts_with("\x1b[?2026h"));
-        assert!(s.ends_with("\x1b[?2026l"));
+        assert!(s.contains("\x1b[?7l"));
+        assert!(s.ends_with("\x1b[?7h\x1b[?2026l"));
         assert!(s.contains("38;2;255;0;128"));
         assert!(s.contains('A'));
     }
