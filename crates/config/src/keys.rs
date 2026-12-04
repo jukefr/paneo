@@ -38,27 +38,10 @@ pub struct KeyBindings {
 
 impl KeyBindings {
     pub fn from_config(cfg: &KeysConfig) -> Result<Self, ConfigError> {
-        let mut leader_str = cfg.leader.as_str();
-        let mut direct_enabled = cfg.direct_chords;
-        let mut leader_opens_palette = cfg.leader_opens_palette;
-
-        match cfg.preset {
-            KeyPreset::Paneo => {}
-            KeyPreset::LeaderOnly => {
-                direct_enabled = false;
-                leader_opens_palette = false;
-            }
-            KeyPreset::Tmux => {
-                if cfg.leader == "ctrl+space" {
-                    leader_str = "ctrl+b";
-                }
-                direct_enabled = false;
-                leader_opens_palette = false;
-            }
-        }
-
-        let leader = parse_key(leader_str)?;
+        let leader = parse_key(&cfg.leader)?;
         let passthrough_lock = parse_key(&cfg.passthrough_lock)?;
+        let direct_enabled = cfg.direct_chords;
+        let leader_opens_palette = cfg.leader_opens_palette;
 
         let mut direct: HashMap<KeyEvent, Action> = HashMap::new();
         let mut leader_map: HashMap<KeyEvent, Action> = HashMap::new();
@@ -374,6 +357,15 @@ impl KeyBindings {
         }
         None
     }
+
+    /// Returns the shortest human-readable leader-map key label bound to `action`, if any.
+    pub fn leader_key_for(&self, action: &Action) -> Option<&str> {
+        self.leader_entries
+            .iter()
+            .filter(|e| &e.action == action)
+            .min_by_key(|e| (e.key_label.chars().count(), &e.key_label))
+            .map(|e| e.key_label.as_str())
+    }
 }
 
 fn pick_preferred_entry<'a>(entries: &'a [KeyMapEntry], action: &Action) -> Option<&'a KeyMapEntry> {
@@ -402,8 +394,11 @@ pub fn normalize_key(key: &KeyEvent) -> KeyEvent {
             KeyCode::Char(c.to_ascii_lowercase())
         }
         // Terminals often report shifted punctuation differently (e.g. `|` with or without SHIFT).
-        // When no ctrl/alt is pressed, strip shift on non-alphabetic punctuation so `|` or `[` match cleanly.
-        KeyCode::Char(c) if !c.is_ascii_alphabetic() && !modifiers.ctrl && !modifiers.alt => {
+        // When no ctrl/alt is pressed, strip shift on non-alphabetic punctuation (except space)
+        // so `|` or `[` match cleanly without collapsing Shift+Space into plain Space.
+        KeyCode::Char(c)
+            if !c.is_ascii_alphabetic() && c != ' ' && !modifiers.ctrl && !modifiers.alt =>
+        {
             modifiers.shift = false;
             KeyCode::Char(c)
         }
@@ -506,6 +501,12 @@ pub fn parse_key(spec: &str) -> Result<KeyEvent, ConfigError> {
                 key: spec.to_string(),
                 reason: "invalid function key".to_string(),
             })?;
+            if !(1..=24).contains(&n) {
+                return Err(ConfigError::InvalidKey {
+                    key: spec.to_string(),
+                    reason: format!("function key F{n} out of range (expected F1..=F24)"),
+                });
+            }
             KeyCode::F(n)
         }
         _ if key_part.chars().count() == 1 => KeyCode::Char(key_part.chars().next().unwrap()),
@@ -693,6 +694,16 @@ mod tests {
 
         let f12 = parse_key("f12").unwrap();
         assert_eq!(f12.code, KeyCode::F(12));
+
+        assert_eq!(parse_key("f1").unwrap().code, KeyCode::F(1));
+        assert_eq!(parse_key("f24").unwrap().code, KeyCode::F(24));
+        assert_eq!(parse_key("ctrl+f24").unwrap().code, KeyCode::F(24));
+        assert!(parse_key("f0").is_err(), "f0 must be rejected");
+        assert!(parse_key("f25").is_err(), "f25 must be rejected");
+        assert!(parse_key("f99").is_err(), "f99 must be rejected");
+        assert!(parse_key("ctrl+f0").is_err(), "ctrl+f0 must be rejected");
+        assert!(parse_key("alt+f99").is_err(), "alt+f99 must be rejected");
+        assert_eq!(parse_key("f").unwrap().code, KeyCode::Char('f'));
     }
 
     #[test]
@@ -751,5 +762,8 @@ mod tests {
             }),
             Some(&Action::SelectTab(1))
         );
+
+        // Shift+Space must remain distinct from plain Space.
+        assert_ne!(parse_key("shift+space").unwrap(), parse_key("space").unwrap());
     }
 }

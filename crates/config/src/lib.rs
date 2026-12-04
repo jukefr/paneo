@@ -3,6 +3,7 @@ pub mod theme;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -90,8 +91,7 @@ impl Default for GeneralConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct KeysConfig {
     pub preset: KeyPreset,
     pub leader: String,
@@ -103,6 +103,46 @@ pub struct KeysConfig {
     pub which_key_popup: bool,
     pub direct: BTreeMap<String, String>,
     pub leader_map: BTreeMap<String, String>,
+}
+
+impl<'de> Deserialize<'de> for KeysConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize, Default)]
+        #[serde(default)]
+        struct RawKeysConfig {
+            preset: KeyPreset,
+            leader: Option<String>,
+            leader_opens_palette: Option<bool>,
+            passthrough_lock: Option<String>,
+            direct_chords: Option<bool>,
+            which_key_popup: Option<bool>,
+            direct: BTreeMap<String, String>,
+            leader_map: BTreeMap<String, String>,
+        }
+
+        let raw = RawKeysConfig::deserialize(deserializer)?;
+        let preset_default_leader = match raw.preset {
+            KeyPreset::Tmux => "ctrl+b",
+            KeyPreset::Paneo | KeyPreset::LeaderOnly => "ctrl+space",
+        };
+        let preset_is_paneo = matches!(raw.preset, KeyPreset::Paneo);
+
+        Ok(Self {
+            preset: raw.preset,
+            leader: raw
+                .leader
+                .unwrap_or_else(|| preset_default_leader.to_string()),
+            leader_opens_palette: raw.leader_opens_palette.unwrap_or(preset_is_paneo),
+            passthrough_lock: raw.passthrough_lock.unwrap_or_else(|| "f12".to_string()),
+            direct_chords: raw.direct_chords.unwrap_or(preset_is_paneo),
+            which_key_popup: raw.which_key_popup.unwrap_or(true),
+            direct: raw.direct,
+            leader_map: raw.leader_map,
+        })
+    }
 }
 
 impl Default for KeysConfig {
@@ -206,9 +246,21 @@ impl Config {
             toml::to_string_pretty(file)?
         );
         // Atomic write via sibling temp file so hot-reload watchers never see partial reads.
-        let tmp = path.with_extension("toml.tmp");
-        std::fs::write(&tmp, body)?;
-        std::fs::rename(&tmp, &path)?;
+        static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config.toml");
+        let tmp = path.with_file_name(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+        if let Err(e) = std::fs::write(&tmp, body) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        if let Err(e) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
         Ok(path)
     }
 
@@ -454,5 +506,58 @@ direct_chords = true
         assert_eq!(loaded.general.pane_frames, PaneFrames::Boxes);
         assert!(!loaded.general.trim_copied_whitespace);
         assert!(!loaded.general.check_for_updates);
+    }
+
+    #[test]
+    fn parse_color_rejects_non_ascii_without_panicking() {
+        assert_eq!(theme::parse_color("#a€ab"), None);
+        assert_eq!(theme::parse_color("#ééé"), None);
+        assert_eq!(
+            theme::parse_color("#1a2b3c"),
+            Some(paneo_protocol::Color::Rgb(0x1a, 0x2b, 0x3c))
+        );
+    }
+
+    #[test]
+    fn tmux_preset_applies_defaults_while_respecting_explicit_overrides() {
+        let tmux_default = Config::from_toml_str("[keys]\npreset = \"tmux\"\n").unwrap();
+        assert_eq!(tmux_default.keys.leader, parse_key("ctrl+b").unwrap());
+        assert!(!tmux_default.keys.direct_chords_enabled);
+        assert!(!tmux_default.keys.leader_opens_palette);
+        assert_eq!(
+            tmux_default.keys.lookup_leader(&parse_key("%").unwrap()),
+            Some(&Action::SplitRight)
+        );
+
+        let tmux_custom = Config::from_toml_str(
+            "[keys]\npreset = \"tmux\"\nleader = \"ctrl+space\"\ndirect_chords = true\nleader_opens_palette = true\n",
+        )
+        .unwrap();
+        assert_eq!(tmux_custom.keys.leader, parse_key("ctrl+space").unwrap());
+        assert!(tmux_custom.keys.direct_chords_enabled);
+        assert!(tmux_custom.keys.leader_opens_palette);
+        assert_eq!(
+            tmux_custom
+                .keys
+                .lookup_direct(&parse_key("alt+shift+enter").unwrap()),
+            Some(&Action::SplitRight)
+        );
+
+        // Saving and reloading a tmux config with explicit overrides preserves all overrides.
+        let tmp = std::env::temp_dir().join(format!(
+            "paneo-tmux-roundtrip-{}.toml",
+            std::process::id()
+        ));
+        let saved = Config::save_file(&tmux_custom.file, Some(&tmp)).unwrap();
+        let reloaded = Config::load_from_path(&saved).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(reloaded.file.keys.preset, KeyPreset::Tmux);
+        assert_eq!(reloaded.keys.leader, parse_key("ctrl+space").unwrap());
+        assert!(reloaded.keys.direct_chords_enabled);
+        assert!(reloaded.keys.leader_opens_palette);
+        assert_eq!(
+            reloaded.keys.lookup_leader(&parse_key("%").unwrap()),
+            Some(&Action::SplitRight)
+        );
     }
 }

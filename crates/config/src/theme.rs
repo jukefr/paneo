@@ -295,6 +295,7 @@ pub fn parse_color(spec: &str) -> Option<Color> {
     }
     if let Some(hex) = s.strip_prefix('#')
         && hex.len() == 6
+        && hex.is_ascii()
     {
         let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
         let g = u8::from_str_radix(&hex[2..4], 16).ok()?;

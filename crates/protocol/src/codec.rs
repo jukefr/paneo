@@ -3,7 +3,7 @@ use thiserror::Error;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const CLIENT_MAGIC: &[u8; 4] = b"PNO1";
-const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum ProtocolError {
@@ -77,11 +77,17 @@ where
     R: AsyncBufRead + Unpin,
     T: DeserializeOwned,
 {
-    let mut line = String::new();
-    let n = reader.read_line(&mut line).await?;
+    let mut raw = Vec::new();
+    let mut limited = reader.take((MAX_FRAME_BYTES + 1) as u64);
+    let n = limited.read_until(b'\n', &mut raw).await?;
     if n == 0 {
         return Err(ProtocolError::Closed);
     }
+    if raw.len() > MAX_FRAME_BYTES {
+        return Err(ProtocolError::FrameTooLarge(raw.len()));
+    }
+    let line = std::str::from_utf8(&raw)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     let msg = serde_json::from_str(line.trim())?;
     Ok(msg)
 }
@@ -89,7 +95,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{ClientMessage, Size};
+    use crate::types::{ClientMessage, JsonRpcRequest, Size};
+    use tokio::io::BufReader;
 
     #[tokio::test]
     async fn frame_roundtrip() {
@@ -103,5 +110,31 @@ mod tests {
         write_frame(&mut a, &msg).await.unwrap();
         let decoded: ClientMessage = read_frame(&mut b).await.unwrap();
         assert_eq!(msg, decoded);
+    }
+
+    #[tokio::test]
+    async fn json_line_roundtrip_and_eof() {
+        let (mut a, b) = tokio::io::duplex(4096);
+        let req = JsonRpcRequest {
+            id: Some(serde_json::json!(1)),
+            method: "server.ping".into(),
+            params: serde_json::json!({}),
+        };
+        write_json_line(&mut a, &req).await.unwrap();
+        drop(a);
+
+        let mut reader = BufReader::new(b);
+        let decoded: JsonRpcRequest = read_json_line(&mut reader).await.unwrap();
+        assert_eq!(decoded.method, "server.ping");
+
+        let eof = read_json_line::<_, JsonRpcRequest>(&mut reader).await;
+        assert!(matches!(eof, Err(ProtocolError::Closed)));
+    }
+
+    #[tokio::test]
+    async fn json_line_rejects_oversized_payload() {
+        let mut reader = BufReader::new(tokio::io::repeat(b'x'));
+        let err = read_json_line::<_, JsonRpcRequest>(&mut reader).await;
+        assert!(matches!(err, Err(ProtocolError::FrameTooLarge(_))));
     }
 }
