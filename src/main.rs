@@ -644,6 +644,18 @@ async fn run_record(
         }
     };
 
+    let resolve_output_path = |p: Option<PathBuf>| -> Option<String> {
+        let path = p?;
+        let abs = if path.is_absolute() {
+            path
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(&path))
+                .unwrap_or(path)
+        };
+        Some(abs.to_string_lossy().into_owned())
+    };
+
     match cmd {
         None => {
             // Toggle: if currently recording, stop and save; otherwise start recording.
@@ -662,7 +674,7 @@ async fn run_record(
                     serde_json::json!({
                         "session": top_session,
                         "pane_id": pane_id,
-                        "output": top_output.map(|p| p.to_string_lossy().into_owned()),
+                        "output": resolve_output_path(top_output),
                         "note": top_note,
                         "include_pty_output": !top_no_pty,
                     }),
@@ -670,9 +682,10 @@ async fn run_record(
                 .await?;
                 let sname = res["session"].as_str().unwrap_or("main");
                 let path = res["path"].as_str().unwrap_or("");
+                let leader = configured_leader_label();
                 println!("recording session '{sname}' -> {path}");
                 println!(
-                    "reproduce the issue, then run `paneo record stop` (or Ctrl+Space -> Record session)"
+                    "reproduce the issue, then run `paneo record stop` (or {leader} -> Record session)"
                 );
             }
         }
@@ -693,7 +706,7 @@ async fn run_record(
                 serde_json::json!({
                     "session": eff_session,
                     "pane_id": pane_id,
-                    "output": eff_output.map(|p| p.to_string_lossy().into_owned()),
+                    "output": resolve_output_path(eff_output),
                     "note": eff_note,
                     "include_pty_output": include_pty,
                 }),
@@ -701,9 +714,10 @@ async fn run_record(
             .await?;
             let sname = res["session"].as_str().unwrap_or("main");
             let path = res["path"].as_str().unwrap_or("");
+            let leader = configured_leader_label();
             println!("recording session '{sname}' -> {path}");
             println!(
-                "reproduce the issue, then run `paneo record stop --note \"what happened\"` (or Ctrl+Space -> Record session)"
+                "reproduce the issue, then run `paneo record stop --note \"what happened\"` (or {leader} -> Record session)"
             );
         }
         Some(RecordCmd::Stop { note }) => {
@@ -944,7 +958,8 @@ async fn run_grab(
             info.comm
         );
         if inside_paneo && (new_session || session.is_some()) {
-            println!("hint: switch to it via Ctrl+Space -> Switch session, or `paneo attach {target_session}`");
+            let leader = configured_leader_label();
+            println!("hint: switch to it via {leader} -> Switch session, or `paneo attach {target_session}`");
         }
         return Ok(());
     }
@@ -992,6 +1007,7 @@ async fn attach_and_handle_reexec(
             cmd.arg("--socket")
                 .arg(socket)
                 .arg("attach")
+                .arg("--")
                 .arg(&session_name);
             if let Some(dir) = &launch_cwd {
                 cmd.env("PANEO_LAUNCH_CWD", dir);
@@ -1004,7 +1020,7 @@ async fn attach_and_handle_reexec(
 }
 
 fn resolve_current_binary(explicit: Option<PathBuf>) -> Result<PathBuf> {
-    let path = if let Some(p) = explicit {
+    let raw = if let Some(p) = explicit {
         p
     } else {
         let exe = std::env::current_exe().context("failed to resolve current paneo binary")?;
@@ -1014,6 +1030,13 @@ fn resolve_current_binary(explicit: Option<PathBuf>) -> Result<PathBuf> {
         } else {
             exe
         }
+    };
+    let path = if raw.is_absolute() {
+        raw
+    } else {
+        std::env::current_dir()
+            .context("failed to resolve current directory for binary path")?
+            .join(raw)
     };
     if !path.is_file() {
         bail!("paneo binary not found at {}", path.display());
@@ -1131,6 +1154,12 @@ async fn wait_for_daemon_ping(socket: &Path, timeout: Duration) -> Result<()> {
     );
 }
 
+fn configured_leader_label() -> String {
+    Config::load_default()
+        .map(|cfg| cfg.keys.leader_label)
+        .unwrap_or_else(|_| Config::default().keys.leader_label)
+}
+
 async fn ensure_daemon_running(socket: &Path) -> Result<()> {
     if UnixStream::connect(socket).await.is_ok() {
         return Ok(());
@@ -1148,18 +1177,31 @@ async fn ensure_daemon_running(socket: &Path) -> Result<()> {
     // Detach daemon into its own session so terminal SIGHUP does not kill background shells.
     unsafe {
         cmd.pre_exec(|| {
-            if libc_setsid() < 0 {
+            if libc::setsid() < 0 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
         });
     }
 
-    cmd.spawn().context("failed to auto-spawn paneo daemon")?;
+    let mut child = cmd.spawn().context("failed to auto-spawn paneo daemon")?;
 
     for _ in 0..80 {
         if UnixStream::connect(socket).await.is_ok() {
             return Ok(());
+        }
+        if let Some(status) = child
+            .try_wait()
+            .context("failed to check paneo daemon startup status")?
+        {
+            // One final connect check in case a racing daemon bound the socket first.
+            if UnixStream::connect(socket).await.is_ok() {
+                return Ok(());
+            }
+            bail!(
+                "paneo daemon exited during startup ({status}) for socket {}",
+                socket.display()
+            );
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
@@ -1291,7 +1333,23 @@ fn install_completion_script(shell: Shell, script: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-unsafe extern "C" {
-    #[link_name = "setsid"]
-    fn libc_setsid() -> i32;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_current_binary_absolutizes_relative_paths() {
+        let cur = std::env::current_exe().unwrap();
+        if let Ok(cwd) = std::env::current_dir()
+            && let Ok(rel) = cur.strip_prefix(&cwd)
+        {
+            let resolved = resolve_current_binary(Some(rel.to_path_buf())).unwrap();
+            assert!(
+                resolved.is_absolute(),
+                "expected absolute path, got {}",
+                resolved.display()
+            );
+            assert_eq!(resolved, cur);
+        }
+    }
 }

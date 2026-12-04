@@ -3,10 +3,12 @@ pub mod recorder;
 mod updater;
 
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
-use std::io::Read;
+use std::ffi::CString;
+use std::fs::{DirBuilder, File, OpenOptions};
+use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -20,12 +22,14 @@ use paneo_core::{
     AdoptTarget, CoreEffect, CwdSuggestion, CwdSuggestionKind, PaneoState, UpdateInfo,
 };
 use paneo_protocol::{
-    Action, CLIENT_MAGIC, ClientId, ClientMessage, JsonRpcRequest, JsonRpcResponse, PaneId,
-    ServerMessage, Size, SplitAxis, read_frame, write_frame, write_json_line,
+    Action, CLIENT_MAGIC, ClientId, ClientMessage, JsonRpcRequest, JsonRpcResponse,
+    MAX_FRAME_BYTES, PaneId, ServerMessage, Size, SplitAxis, read_frame, write_frame,
+    write_json_line,
 };
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
 
@@ -90,9 +94,19 @@ struct BinaryStamp {
     mtime_nanos: i64,
 }
 
+fn is_executable_by_access(path: &Path) -> bool {
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    unsafe { libc::access(c_path.as_ptr(), libc::X_OK) == 0 }
+}
+
 fn stat_executable_elf(path: &Path) -> Option<BinaryStamp> {
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() || (meta.mode() & 0o111) == 0 || meta.len() < 64 {
+        return None;
+    }
+    if !is_executable_by_access(path) {
         return None;
     }
     let mut magic = [0u8; 4];
@@ -231,8 +245,9 @@ pub async fn run_server(socket_path: PathBuf, restore_path: Option<PathBuf>) -> 
     );
     update_check_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    let mut pending_reload: Option<(Option<String>, bool)> = None;
+    let mut pending_reload: Option<(PathBuf, bool)> = None;
     let mut recorder: Option<ActiveRecorder> = None;
+    let mut sigterm = signal(SignalKind::terminate()).ok();
 
     loop {
         tokio::select! {
@@ -527,15 +542,23 @@ pub async fn run_server(socket_path: PathBuf, restore_path: Option<PathBuf>) -> 
                         update_rt.install_in_flight = false;
                         match result {
                             Ok(bin_path) => {
-                                info!(
-                                    "installed paneo v{version} to {}, hot-reloading daemon in place",
-                                    bin_path.display()
-                                );
-                                pending_reload = Some((
-                                    Some(bin_path.to_string_lossy().into_owned()),
-                                    true,
-                                ));
-                                break;
+                                match resolve_reload_binary(Some(
+                                    bin_path.to_string_lossy().into_owned(),
+                                )) {
+                                    Ok(resolved) => {
+                                        info!(
+                                            "installed paneo v{version} to {}, hot-reloading daemon in place",
+                                            resolved.display()
+                                        );
+                                        pending_reload = Some((resolved, true));
+                                        break;
+                                    }
+                                    Err(err) => {
+                                        warn!("installed binary failed reload validation: {err}");
+                                        state.notify_update_error(err.to_string());
+                                        flush_renders(&mut state, &client_senders, &mut recorder);
+                                    }
+                                }
                             }
                             Err(err) => {
                                 warn!("failed to install paneo v{version}: {err}");
@@ -546,12 +569,36 @@ pub async fn run_server(socket_path: PathBuf, restore_path: Option<PathBuf>) -> 
                     }
                 }
 
+                // Auto-save an active recording if its session has exited or been killed.
+                if let Some(rec_sid) = recorder.as_ref().map(|r| r.session_id)
+                    && !state.sessions.contains_key(&rec_sid)
+                    && let Some(active) = recorder.take()
+                {
+                    state.set_recording_session(None);
+                    if let Err(e) = active.finish(
+                        &state,
+                        &ptys,
+                        Some("auto-saved when recorded session ended".to_string()),
+                    ) {
+                        warn!("failed to save recording for ended session {rec_sid}: {e}");
+                    }
+                }
+
                 match control {
                     LoopControl::Continue => {}
                     LoopControl::Shutdown => break,
                     LoopControl::HotReload { binary_path } => {
-                        pending_reload = Some((binary_path, false));
-                        break;
+                        match resolve_reload_binary(binary_path) {
+                            Ok(resolved) => {
+                                pending_reload = Some((resolved, false));
+                                break;
+                            }
+                            Err(e) => {
+                                warn!("hot-reload aborted: {e}");
+                                state.broadcast_toast(&format!("Hot-reload failed: {e}"));
+                                flush_renders(&mut state, &client_senders, &mut recorder);
+                            }
+                        }
                     }
                 }
             }
@@ -592,16 +639,14 @@ pub async fn run_server(socket_path: PathBuf, restore_path: Option<PathBuf>) -> 
                                     "detected updated paneo binary at {}, hot-reloading automatically",
                                     exe_path.display()
                                 );
-                                pending_reload = Some((
-                                    Some(exe_path.to_string_lossy().into_owned()),
-                                    true,
-                                ));
+                                pending_reload = Some((exe_path.to_path_buf(), true));
                                 break;
                             } else if notified_stamp != Some(current) {
                                 notified_stamp = Some(current);
-                                state.broadcast_toast(
-                                    "Update ready · Ctrl+Space → Hot-reload server",
-                                );
+                                let leader = state.config.keys.leader_label.clone();
+                                state.broadcast_toast(&format!(
+                                    "Update ready · {leader} → Hot-reload server"
+                                ));
                                 flush_renders(&mut state, &client_senders, &mut recorder);
                             }
                         } else {
@@ -632,7 +677,16 @@ pub async fn run_server(socket_path: PathBuf, restore_path: Option<PathBuf>) -> 
                 }
             }
             _ = tokio::signal::ctrl_c() => {
-                info!("paneo daemon received Ctrl+C, shutting down");
+                info!("paneo daemon received SIGINT, shutting down");
+                break;
+            }
+            _ = async {
+                match &mut sigterm {
+                    Some(s) => s.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                info!("paneo daemon received SIGTERM, shutting down");
                 break;
             }
         }
@@ -650,21 +704,31 @@ pub async fn run_server(socket_path: PathBuf, restore_path: Option<PathBuf>) -> 
         state.set_recording_session(None);
     }
 
-    if let Some((requested_bin, auto_triggered)) = pending_reload {
-        let target_bin = resolve_reload_binary(requested_bin)?;
+    if let Some((target_bin, auto_triggered)) = pending_reload {
         let target_bin_str = target_bin.to_string_lossy().into_owned();
-        for (&cid, tx) in &client_senders {
-            let session_name = state
-                .client_session_name(cid)
-                .unwrap_or_else(|| "main".to_string());
-            let msg = ServerMessage::ServerReloading {
-                binary_path: target_bin_str.clone(),
-                session_name,
-            };
-            let _ = tokio::time::timeout(Duration::from_millis(100), tx.send(msg)).await;
+        if !client_senders.is_empty() {
+            let mut flush_tasks = tokio::task::JoinSet::new();
+            for (cid, tx) in client_senders.drain() {
+                let session_name = state
+                    .client_session_name(cid)
+                    .unwrap_or_else(|| "main".to_string());
+                let msg = ServerMessage::ServerReloading {
+                    binary_path: target_bin_str.clone(),
+                    session_name,
+                };
+                flush_tasks.spawn(async move {
+                    if tx.send(msg).await.is_ok() {
+                        tx.closed().await;
+                    }
+                });
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(200), async {
+                while flush_tasks.join_next().await.is_some() {}
+            })
+            .await;
         }
-        // Give outgoing JSON-RPC replies and client ServerReloading frames time to flush before execv.
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        // Give outgoing JSON-RPC replies time to flush before execv.
+        tokio::time::sleep(Duration::from_millis(60)).await;
         accept_handle.abort();
 
         return perform_hot_reload_exec(
@@ -677,13 +741,30 @@ pub async fn run_server(socket_path: PathBuf, restore_path: Option<PathBuf>) -> 
         );
     }
 
-    // Graceful shutdown: stop accepting and unlink socket immediately, then tear down PTYs.
+    // Graceful shutdown: stop accepting and unlink socket immediately, flush Detached frames
+    // concurrently across all clients (waiting for writer_task completion within a bounded budget),
+    // then tear down PTYs.
     accept_handle.abort();
     let _ = std::fs::remove_file(&socket_path);
-    for (_, tx) in client_senders.drain() {
-        let _ = tx.try_send(ServerMessage::Detached {
-            reason: "server stopped".to_string(),
-        });
+    if !client_senders.is_empty() {
+        let mut flush_tasks = tokio::task::JoinSet::new();
+        for (_, tx) in client_senders.drain() {
+            flush_tasks.spawn(async move {
+                if tx
+                    .send(ServerMessage::Detached {
+                        reason: "server stopped".to_string(),
+                    })
+                    .await
+                    .is_ok()
+                {
+                    tx.closed().await;
+                }
+            });
+        }
+        let _ = tokio::time::timeout(Duration::from_millis(250), async {
+            while flush_tasks.join_next().await.is_some() {}
+        })
+        .await;
     }
     for (_, pty) in ptys.drain() {
         pty.kill();
@@ -717,7 +798,7 @@ fn spawn_accept_loop(
 }
 
 fn resolve_reload_binary(requested: Option<String>) -> Result<PathBuf> {
-    let path = if let Some(p) = requested.filter(|s| !s.trim().is_empty()) {
+    let raw = if let Some(p) = requested.filter(|s| !s.trim().is_empty()) {
         PathBuf::from(p)
     } else {
         let exe = std::env::current_exe().context("failed to resolve current paneo executable")?;
@@ -729,8 +810,24 @@ fn resolve_reload_binary(requested: Option<String>) -> Result<PathBuf> {
             exe
         }
     };
+    let path = if raw.is_absolute() {
+        raw
+    } else {
+        std::env::current_dir()
+            .context("failed to resolve current directory for relative reload binary")?
+            .join(raw)
+    };
     if !path.is_file() {
         bail!("reload binary does not exist: {}", path.display());
+    }
+    if !is_executable_by_access(&path) {
+        bail!("reload binary is not executable: {}", path.display());
+    }
+    if stat_executable_elf(&path).is_none() {
+        bail!(
+            "reload binary is not a valid Linux ELF executable: {}",
+            path.display()
+        );
     }
     Ok(path)
 }
@@ -758,6 +855,13 @@ fn perform_hot_reload_exec(
         }
     }
 
+    let restore_fds = || {
+        let _ = set_cloexec(listener_fd, true);
+        for handle in ptys.values() {
+            handle.restore_cloexec();
+        }
+    };
+
     let payload = HotReloadPayload {
         listener_fd,
         ptys: inherited_ptys,
@@ -766,10 +870,27 @@ fn perform_hot_reload_exec(
     };
 
     let state_file = socket_path.with_file_name(format!("hot-reload-{}.json", std::process::id()));
-    let json = serde_json::to_vec(&payload).context("failed to serialize hot-reload snapshot")?;
-    std::fs::write(&state_file, json)
-        .with_context(|| format!("failed to write {}", state_file.display()))?;
-    let _ = std::fs::set_permissions(&state_file, std::fs::Permissions::from_mode(0o600));
+    let write_res: Result<()> = (|| {
+        let json =
+            serde_json::to_vec(&payload).context("failed to serialize hot-reload snapshot")?;
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&state_file)
+            .with_context(|| format!("failed to create {}", state_file.display()))?;
+        f.write_all(&json)
+            .with_context(|| format!("failed to write {}", state_file.display()))?;
+        drop(f);
+        let _ = std::fs::set_permissions(&state_file, std::fs::Permissions::from_mode(0o600));
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&state_file);
+        restore_fds();
+        return Err(e);
+    }
 
     info!(
         "hot-reloading paneo daemon via {} ({} live PTYs preserved)",
@@ -785,12 +906,9 @@ fn perform_hot_reload_exec(
         .arg(&state_file)
         .exec();
 
-    // Only reached if execv failed: clean up temp file and restore FD_CLOEXEC.
+    // Only reached if execv failed: clean up temp file and restore FD_CLOEXEC / O_NONBLOCK.
     let _ = std::fs::remove_file(&state_file);
-    let _ = set_cloexec(listener_fd, true);
-    for handle in ptys.values() {
-        handle.restore_cloexec();
-    }
+    restore_fds();
     Err(anyhow::Error::new(err).context(format!("execv({}) failed", target_bin.display())))
 }
 
@@ -906,7 +1024,7 @@ fn apply_effects(
             }
             CoreEffect::KillPane { pane_id } => {
                 if let Some(handle) = ptys.remove(&pane_id) {
-                    handle.kill();
+                    tokio::task::spawn_blocking(move || handle.kill());
                 }
             }
             CoreEffect::ResizePty { pane_id, size } => {
@@ -936,7 +1054,13 @@ fn apply_effects(
             }
             CoreEffect::DetachClient { client_id, reason } => {
                 if let Some(tx) = client_senders.remove(&client_id) {
-                    let _ = tx.try_send(ServerMessage::Detached { reason });
+                    tokio::spawn(async move {
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(250),
+                            tx.send(ServerMessage::Detached { reason }),
+                        )
+                        .await;
+                    });
                 }
             }
             CoreEffect::ReloadConfig => match Config::load_default() {
@@ -947,6 +1071,11 @@ fn apply_effects(
                             && let Some(handle) = ptys.get(&pane_id)
                         {
                             handle.resize(size);
+                            if let Some(rec) = recorder.as_mut()
+                                && state.session_id_for_pane(pane_id) == Some(rec.session_id)
+                            {
+                                rec.record_pty_resize(pane_id, size, handle.winsize());
+                            }
                         }
                     }
                     state.broadcast_toast("Config reloaded");
@@ -1065,8 +1194,10 @@ fn apply_effects(
                         Ok(rec) => {
                             state.set_recording_session(Some(rec.session_id));
                             *recorder = Some(rec);
-                            let msg = "Recording started · Ctrl+Space → Record session to stop"
-                                .to_string();
+                            let leader = state.config.keys.leader_label.clone();
+                            let msg = format!(
+                                "Recording started · {leader} → Record session to stop"
+                            );
                             if let Some(cid) = client_id {
                                 state.set_client_toast(cid, msg);
                             } else {
@@ -1611,12 +1742,14 @@ fn handle_json_rpc(
                 .params
                 .get("cols")
                 .and_then(|v| v.as_u64())
-                .unwrap_or(120) as u16;
+                .unwrap_or(120)
+                .clamp(2, 1000) as u16;
             let rows = req
                 .params
                 .get("rows")
                 .and_then(|v| v.as_u64())
-                .unwrap_or(40) as u16;
+                .unwrap_or(40)
+                .clamp(1, 500) as u16;
             if let Some(ref n) = name
                 && state.find_session_by_name(n).is_some()
             {
@@ -1832,12 +1965,14 @@ fn handle_json_rpc(
                 .params
                 .get("cols")
                 .and_then(|v| v.as_u64())
-                .unwrap_or(120) as u16;
+                .unwrap_or(120)
+                .clamp(2, 1000) as u16;
             let rows = req
                 .params
                 .get("rows")
                 .and_then(|v| v.as_u64())
-                .unwrap_or(40) as u16;
+                .unwrap_or(40)
+                .clamp(1, 500) as u16;
 
             let target = if new_session {
                 AdoptTarget::NewSession {
@@ -1925,10 +2060,11 @@ fn handle_json_rpc(
                 .params
                 .get("pid")
                 .and_then(|v| v.as_u64())
-                .map(|p| p as u32)
+                .and_then(|p| u32::try_from(p).ok())
+                .filter(|&p| p > 1 && p <= libc::pid_t::MAX as u32)
             else {
                 return (
-                    JsonRpcResponse::err(id, -32602, "missing required param 'pid'"),
+                    JsonRpcResponse::err(id, -32602, "invalid or missing required param 'pid'"),
                     Vec::new(),
                 );
             };
@@ -1980,9 +2116,12 @@ fn handle_json_rpc(
             if !deferred_kill.is_empty() {
                 tokio::spawn(async move {
                     tokio::time::sleep(Duration::from_millis(120)).await;
-                    for pty in deferred_kill {
-                        pty.kill();
-                    }
+                    let _ = tokio::task::spawn_blocking(move || {
+                        for pty in deferred_kill {
+                            pty.kill();
+                        }
+                    })
+                    .await;
                 });
             }
 
@@ -1990,8 +2129,7 @@ fn handle_json_rpc(
             drop(pending);
 
             match PtyHandle::adopt(pane_id, master_fd, Some(pid), pane_size, event_tx.clone()) {
-                Ok(mut handle) => {
-                    handle.set_adopted_pid(pid, pane_size);
+                Ok(handle) => {
                     ptys.insert(pane_id, handle);
                     let label = title.unwrap_or_else(|| format!("pid {pid}"));
                     state.toast_session(sid, &format!("Adopted {label} (pid {pid})"));
@@ -2279,13 +2417,40 @@ async fn handle_interactive_client(
 }
 
 async fn handle_json_rpc_stream(
-    reader: BufReader<tokio::net::unix::OwnedReadHalf>,
+    mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
     mut writer: tokio::net::unix::OwnedWriteHalf,
     event_tx: mpsc::Sender<ServerEvent>,
 ) -> Result<()> {
-    let mut lines = reader.lines();
+    let mut raw = Vec::new();
 
-    while let Some(line) = lines.next_line().await? {
+    loop {
+        raw.clear();
+        let n = (&mut reader)
+            .take((MAX_FRAME_BYTES + 1) as u64)
+            .read_until(b'\n', &mut raw)
+            .await?;
+        if n == 0 {
+            break;
+        }
+        if raw.len() > MAX_FRAME_BYTES {
+            let _ = write_json_line(
+                &mut writer,
+                &JsonRpcResponse::err(None, -32700, "request line exceeds maximum frame size"),
+            )
+            .await;
+            break;
+        }
+        let line = match std::str::from_utf8(&raw) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = write_json_line(
+                    &mut writer,
+                    &JsonRpcResponse::err(None, -32700, format!("invalid UTF-8: {e}")),
+                )
+                .await;
+                continue;
+            }
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -2320,13 +2485,31 @@ async fn handle_json_rpc_stream(
 }
 
 async fn prepare_socket_path(socket_path: &Path) -> Result<()> {
-    if let Some(parent) = socket_path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create socket dir {}", parent.display()))?;
-        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+    if let Some(parent) = socket_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        let parent_existed = parent.exists();
+        if !parent_existed {
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)
+                .with_context(|| format!("failed to create socket dir {}", parent.display()))?;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        } else if default_socket_path().parent().is_some_and(|d| d == parent) {
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
     }
 
-    if socket_path.exists() {
+    if let Ok(meta) = socket_path.symlink_metadata() {
+        let ft = meta.file_type();
+        if !ft.is_socket() && !ft.is_symlink() {
+            bail!(
+                "refusing to remove non-socket path at {}",
+                socket_path.display()
+            );
+        }
         match UnixStream::connect(socket_path).await {
             Ok(_) => {
                 bail!(
@@ -2581,9 +2764,63 @@ mod tests {
         assert!(loaded.meta.notes.iter().any(|n| n == "sent echo command"));
         assert!(loaded.meta.notes.iter().any(|n| n == "done testing"));
         assert!(loaded.final_state.is_some());
+        let mode = std::fs::metadata(&report_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "bug report file must have 0600 permissions");
         let summary = recorder::format_report_summary(&loaded);
         assert!(summary.contains("session: smoke"));
         let _ = std::fs::remove_file(&report_path);
+
+        // Killing a session while recording auto-saves the report and clears the active recorder.
+        let auto_report = std::env::temp_dir().join(format!(
+            "paneo-report-autosave-{}.json",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        write_json_line(
+            &mut w,
+            &JsonRpcRequest {
+                id: Some(serde_json::json!(48)),
+                method: "record.start".into(),
+                params: serde_json::json!({
+                    "session": "smoke",
+                    "output": auto_report.to_string_lossy(),
+                }),
+            },
+        )
+        .await
+        .unwrap();
+        let resp: JsonRpcResponse = read_json_line(&mut reader).await.unwrap();
+        assert!(resp.error.is_none());
+
+        write_json_line(
+            &mut w,
+            &JsonRpcRequest {
+                id: Some(serde_json::json!(49)),
+                method: "session.kill".into(),
+                params: serde_json::json!({ "name": "smoke" }),
+            },
+        )
+        .await
+        .unwrap();
+        let resp: JsonRpcResponse = read_json_line(&mut reader).await.unwrap();
+        assert!(resp.error.is_none());
+
+        write_json_line(
+            &mut w,
+            &JsonRpcRequest {
+                id: Some(serde_json::json!(50)),
+                method: "record.status".into(),
+                params: serde_json::json!({}),
+            },
+        )
+        .await
+        .unwrap();
+        let resp: JsonRpcResponse = read_json_line(&mut reader).await.unwrap();
+        assert_eq!(resp.result.unwrap()["recording"], false);
+        assert!(auto_report.is_file(), "recording should auto-save when session is killed");
+        let _ = std::fs::remove_file(&auto_report);
 
         // Shutdown cleanly.
         write_json_line(
@@ -2722,5 +2959,362 @@ mod tests {
         }));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn prepare_socket_path_refuses_regular_file_and_cleans_stale_socket() {
+        let root = std::env::temp_dir().join(format!(
+            "paneo-sock-prep-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        // Regular file must never be deleted when accidentally passed as --socket.
+        let regular = root.join("important.txt");
+        std::fs::write(&regular, b"do not delete").unwrap();
+        let err = prepare_socket_path(&regular).await.unwrap_err();
+        assert!(
+            err.to_string().contains("non-socket"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(std::fs::read(&regular).unwrap(), b"do not delete");
+
+        // Directory must also be refused.
+        let sub = root.join("subdir");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert!(prepare_socket_path(&sub).await.is_err());
+        assert!(sub.is_dir());
+
+        // Stale Unix socket IS cleaned up cleanly.
+        let stale_sock = root.join("stale.sock");
+        {
+            let _listener = std::os::unix::net::UnixListener::bind(&stale_sock).unwrap();
+        }
+        assert!(stale_sock.symlink_metadata().is_ok());
+        prepare_socket_path(&stale_sock).await.unwrap();
+        assert!(stale_sock.symlink_metadata().is_err());
+
+        // Existing parent directory permissions must not be silently chmodded to 0700.
+        let existing_parent = root.join("existing-0755");
+        std::fs::create_dir_all(&existing_parent).unwrap();
+        std::fs::set_permissions(&existing_parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        prepare_socket_path(&existing_parent.join("new.sock"))
+            .await
+            .unwrap();
+        let existing_mode = std::fs::metadata(&existing_parent)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(existing_mode, 0o755, "existing parent dir mode must be preserved");
+
+        // Newly created parent directory gets 0700 permissions.
+        let fresh_parent = root.join("fresh-dir");
+        prepare_socket_path(&fresh_parent.join("new.sock"))
+            .await
+            .unwrap();
+        let fresh_mode = std::fs::metadata(&fresh_parent)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(fresh_mode, 0o700, "newly created socket dir must be 0700");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_reload_binary_validates_executability_and_elf_magic() {
+        let root = std::env::temp_dir().join(format!(
+            "paneo-reload-bin-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        // Missing path fails.
+        assert!(
+            resolve_reload_binary(Some(root.join("missing").to_string_lossy().into_owned()))
+                .is_err()
+        );
+
+        // Executable non-ELF script fails ELF validation before execv.
+        let script = root.join("script.sh");
+        std::fs::write(&script, b"#!/bin/sh\necho hi\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = resolve_reload_binary(Some(script.to_string_lossy().into_owned())).unwrap_err();
+        assert!(err.to_string().contains("ELF"), "unexpected error: {err}");
+
+        // Non-executable ELF fails access(..., X_OK) validation.
+        let non_exec_elf = root.join("non-exec-elf");
+        let mut fake_elf = vec![0u8; 128];
+        fake_elf[..4].copy_from_slice(b"\x7fELF");
+        std::fs::write(&non_exec_elf, &fake_elf).unwrap();
+        std::fs::set_permissions(&non_exec_elf, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err =
+            resolve_reload_binary(Some(non_exec_elf.to_string_lossy().into_owned())).unwrap_err();
+        assert!(
+            err.to_string().contains("not executable"),
+            "unexpected error: {err}"
+        );
+
+        // Current test binary is a valid executable ELF and succeeds.
+        let cur = std::env::current_exe().unwrap();
+        assert_eq!(
+            resolve_reload_binary(Some(cur.to_string_lossy().into_owned())).unwrap(),
+            cur
+        );
+
+        // Relative path resolves to an absolute path so clients in other CWDs can re-exec cleanly.
+        if let Ok(cwd) = std::env::current_dir()
+            && let Ok(rel) = cur.strip_prefix(&cwd)
+        {
+            let resolved =
+                resolve_reload_binary(Some(rel.to_string_lossy().into_owned())).unwrap();
+            assert!(
+                resolved.is_absolute(),
+                "expected absolute path, got {}",
+                resolved.display()
+            );
+            assert_eq!(resolved, cur);
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn daemon_rejects_invalid_adopt_pids_and_stays_responsive_when_pane_is_sigstopped() {
+        let sock = std::env::temp_dir().join(format!(
+            "paneo-sigstop-daemon-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+
+        let server_sock = sock.clone();
+        let server_task = tokio::spawn(async move { run_server(server_sock, None).await });
+
+        let mut connected = None;
+        for _ in 0..40 {
+            if let Ok(s) = UnixStream::connect(&sock).await {
+                connected = Some(s);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let stream = connected.expect("server did not start in time");
+        let (r, mut w) = stream.into_split();
+        let mut reader = BufReader::new(r);
+
+        // 1. Validate pane.adopt_finish rejects invalid pids (0, 1, > u32::MAX).
+        for bad_pid in [0u64, 1u64, u64::from(u32::MAX) + 2] {
+            write_json_line(
+                &mut w,
+                &JsonRpcRequest {
+                    id: Some(serde_json::json!(10)),
+                    method: "pane.adopt_finish".into(),
+                    params: serde_json::json!({ "adopt_id": 999, "pid": bad_pid }),
+                },
+            )
+            .await
+            .unwrap();
+            let resp: JsonRpcResponse = read_json_line(&mut reader).await.unwrap();
+            let err = resp.error.expect("expected invalid pid error");
+            assert_eq!(err.code, -32602, "bad_pid={bad_pid}: {err:?}");
+        }
+
+        // 2. Create session, SIGSTOP its shell (kill -STOP $$), blast 32 KiB via pane.send_keys,
+        //    and verify server.ping still answers promptly without freezing the Tokio event loop.
+        write_json_line(
+            &mut w,
+            &JsonRpcRequest {
+                id: Some(serde_json::json!(11)),
+                method: "session.new".into(),
+                params: serde_json::json!({ "name": "stopped" }),
+            },
+        )
+        .await
+        .unwrap();
+        let resp: JsonRpcResponse = read_json_line(&mut reader).await.unwrap();
+        assert!(resp.error.is_none());
+
+        write_json_line(
+            &mut w,
+            &JsonRpcRequest {
+                id: Some(serde_json::json!(12)),
+                method: "pane.send_keys".into(),
+                params: serde_json::json!({ "session": "stopped", "keys": "kill -STOP $$\n" }),
+            },
+        )
+        .await
+        .unwrap();
+        let _: JsonRpcResponse = read_json_line(&mut reader).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        let big_payload = "x".repeat(32 * 1024);
+        write_json_line(
+            &mut w,
+            &JsonRpcRequest {
+                id: Some(serde_json::json!(13)),
+                method: "pane.send_keys".into(),
+                params: serde_json::json!({ "session": "stopped", "keys": big_payload }),
+            },
+        )
+        .await
+        .unwrap();
+        let send_resp: JsonRpcResponse =
+            tokio::time::timeout(Duration::from_secs(1), read_json_line(&mut reader))
+                .await
+                .expect("daemon event loop froze on large write to SIGSTOP'd pane")
+                .unwrap();
+        assert!(send_resp.error.is_none());
+
+        write_json_line(
+            &mut w,
+            &JsonRpcRequest {
+                id: Some(serde_json::json!(14)),
+                method: "server.ping".into(),
+                params: serde_json::json!({}),
+            },
+        )
+        .await
+        .unwrap();
+        let ping_resp: JsonRpcResponse =
+            tokio::time::timeout(Duration::from_secs(1), read_json_line(&mut reader))
+                .await
+                .expect("server.ping stalled while pane is SIGSTOP'd")
+                .unwrap();
+        assert!(ping_resp.error.is_none());
+
+        // Shutdown cleans up the SIGSTOP'd PTY without hanging.
+        write_json_line(
+            &mut w,
+            &JsonRpcRequest {
+                id: Some(serde_json::json!(15)),
+                method: "server.shutdown".into(),
+                params: serde_json::json!({}),
+            },
+        )
+        .await
+        .unwrap();
+        let _: JsonRpcResponse = read_json_line(&mut reader).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), server_task)
+            .await
+            .expect("daemon shutdown hung with SIGSTOP'd pane")
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn daemon_shutdown_delivers_detached_to_backpressured_interactive_client() {
+        use tokio::io::AsyncWriteExt;
+
+        let sock = std::env::temp_dir().join(format!(
+            "paneo-backpressure-shutdown-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+
+        let server_sock = sock.clone();
+        let server_task = tokio::spawn(async move { run_server(server_sock, None).await });
+
+        let mut client_stream = None;
+        for _ in 0..40 {
+            if let Ok(s) = UnixStream::connect(&sock).await {
+                client_stream = Some(s);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let mut client = client_stream.expect("server did not start in time");
+        client.write_all(CLIENT_MAGIC).await.unwrap();
+        let (mut cr, mut cw) = client.into_split();
+
+        // Attach interactive client (40x12 full frames are ~30 KiB each in MessagePack: enough
+        // to saturate both the Unix socket send buffer and all 64 slots of `out_tx`, while
+        // draining quickly in debug builds).
+        write_frame(
+            &mut cw,
+            &ClientMessage::Attach {
+                session: Some("bp".into()),
+                create_if_missing: true,
+                size: Size { cols: 40, rows: 12 },
+                cwd: Some("/tmp".into()),
+            },
+        )
+        .await
+        .unwrap();
+        let first: ServerMessage = read_frame(&mut cr).await.unwrap();
+        assert!(matches!(first, ServerMessage::Attached { .. }));
+
+        // Stop reading from `cr` while forcing 80 full-size RenderFrames (by alternating sizes)
+        // so both the Unix socket send buffer and the server's 64-slot `out_tx` channel fill up.
+        for i in 0u16..80 {
+            let cols = if i % 2 == 0 { 40 } else { 39 };
+            write_frame(&mut cw, &ClientMessage::Resize(Size { cols, rows: 12 }))
+                .await
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        // Trigger graceful shutdown via JSON-RPC while the client reader is stalled.
+        let rpc_stream = UnixStream::connect(&sock).await.unwrap();
+        let (rr, mut rw) = rpc_stream.into_split();
+        let mut rpc_reader = BufReader::new(rr);
+        write_json_line(
+            &mut rw,
+            &JsonRpcRequest {
+                id: Some(serde_json::json!(1)),
+                method: "server.shutdown".into(),
+                params: serde_json::json!({}),
+            },
+        )
+        .await
+        .unwrap();
+        let resp: JsonRpcResponse = read_json_line(&mut rpc_reader).await.unwrap();
+        assert!(resp.error.is_none());
+
+        // Pause briefly so shutdown enters the bounded async send wait, then drain the socket.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let mut drained_frames = 0usize;
+        let mut saw_detached = None;
+        let drain_res = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Ok(msg) = read_frame::<_, ServerMessage>(&mut cr).await {
+                match msg {
+                    ServerMessage::Detached { reason } => {
+                        saw_detached = Some(reason);
+                        break;
+                    }
+                    _ => drained_frames += 1,
+                }
+            }
+        })
+        .await;
+        assert!(drain_res.is_ok(), "timed out draining interactive client frames");
+        assert!(
+            drained_frames >= 64,
+            "expected >=64 buffered frames before Detached (proving out_tx was saturated), got {drained_frames}"
+        );
+        assert_eq!(
+            saw_detached.as_deref(),
+            Some("server stopped"),
+            "backpressured client must still receive ServerMessage::Detached on shutdown"
+        );
+
+        tokio::time::timeout(Duration::from_secs(3), server_task)
+            .await
+            .expect("daemon shutdown hung")
+            .unwrap()
+            .unwrap();
     }
 }

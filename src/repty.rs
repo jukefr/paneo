@@ -48,6 +48,23 @@ struct EpollWatch {
     data: u64,
 }
 
+fn parse_proc_stat_header(stat: &str) -> Result<(&str, Vec<&str>)> {
+    let open = stat.find('(').context("malformed /proc/pid/stat")?;
+    let close = stat.rfind(')').context("malformed /proc/pid/stat")?;
+    let comm = stat
+        .get(open + 1..close)
+        .context("malformed /proc/pid/stat")?;
+    let fields: Vec<&str> = stat
+        .get(close + 2..)
+        .context("malformed /proc/pid/stat")?
+        .split_whitespace()
+        .collect();
+    if fields.len() < 6 {
+        bail!("unexpected /proc/pid/stat layout");
+    }
+    Ok((comm, fields))
+}
+
 pub fn inspect_process(pid: u32) -> Result<ProcessInfo> {
     let proc_dir = format!("/proc/{pid}");
     if !Path::new(&proc_dir).is_dir() {
@@ -56,13 +73,8 @@ pub fn inspect_process(pid: u32) -> Result<ProcessInfo> {
 
     let stat = fs::read_to_string(format!("{proc_dir}/stat"))
         .with_context(|| format!("failed to read /proc/{pid}/stat"))?;
-    let open = stat.find('(').context("malformed /proc/pid/stat")?;
-    let close = stat.rfind(')').context("malformed /proc/pid/stat")?;
-    let comm = stat[open + 1..close].to_string();
-    let fields: Vec<&str> = stat[close + 2..].split_whitespace().collect();
-    if fields.len() < 6 {
-        bail!("unexpected /proc/{pid}/stat layout");
-    }
+    let (comm_str, fields) = parse_proc_stat_header(&stat)?;
+    let comm = comm_str.to_string();
     let state = fields[0].chars().next().unwrap_or('?');
     let ppid: u32 = fields[1].parse().unwrap_or(0);
     let pgrp: u32 = fields[2].parse().unwrap_or(0);
@@ -145,13 +157,22 @@ pub fn format_age(secs: u64) -> String {
 }
 
 pub fn shorten_home(path: &str) -> String {
-    if let Ok(home) = std::env::var("HOME")
-        && let Some(rest) = path.strip_prefix(&home)
-    {
-        if rest.is_empty() {
-            return "~".to_string();
+    if let Ok(home_raw) = std::env::var("HOME") {
+        let home = if home_raw == "/" {
+            "/"
+        } else {
+            home_raw.trim_end_matches('/')
+        };
+        if !home.is_empty()
+            && let Some(rest) = path.strip_prefix(home)
+        {
+            if rest.is_empty() {
+                return "~".to_string();
+            }
+            if rest.starts_with('/') {
+                return format!("~{rest}");
+            }
         }
-        return format!("~{rest}");
     }
     path.to_string()
 }
@@ -981,9 +1002,18 @@ mod x86_64_impl {
             loop {
                 ptrace_cont(self.leader)?;
                 let mut status: libc::c_int = 0;
-                let w = unsafe { libc::waitpid(self.leader, &mut status, libc::__WALL) };
+                let w = loop {
+                    let rc = unsafe { libc::waitpid(self.leader, &mut status, libc::__WALL) };
+                    if rc < 0
+                        && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+                    {
+                        continue;
+                    }
+                    break rc;
+                };
                 if w < 0 {
-                    return Err(std::io::Error::last_os_error()).context("waitpid failed during remote syscall");
+                    return Err(std::io::Error::last_os_error())
+                        .context("waitpid failed during remote syscall");
                 }
                 if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
                     bail!("target process exited during PTY transfer");
@@ -992,6 +1022,12 @@ mod x86_64_impl {
                     let sig = libc::WSTOPSIG(status);
                     if sig == libc::SIGTRAP {
                         break;
+                    }
+                    if matches!(
+                        sig,
+                        libc::SIGSEGV | libc::SIGILL | libc::SIGBUS | libc::SIGFPE
+                    ) {
+                        bail!("target received fatal signal {sig} during remote syscall");
                     }
                     // Suppress job-control stop signals; defer other signals until after detach.
                     if !matches!(
@@ -1639,5 +1675,30 @@ mod tests {
         }
         let _ = old_bash.kill();
         let _ = old_bash.wait();
+    }
+
+    #[test]
+    fn shorten_home_requires_directory_boundary() {
+        if let Ok(home) = std::env::var("HOME")
+            && !home.is_empty()
+        {
+            assert_eq!(shorten_home(&home), "~");
+            assert_eq!(shorten_home(&format!("{home}/docs")), "~/docs");
+            let sibling = format!("{home}2/docs");
+            assert_eq!(shorten_home(&sibling), sibling);
+        }
+    }
+
+    #[test]
+    fn parse_proc_stat_header_rejects_malformed_and_handles_parens_in_comm() {
+        assert!(parse_proc_stat_header("").is_err());
+        assert!(parse_proc_stat_header("123 )( S 1 2 3 4 5").is_err());
+        assert!(parse_proc_stat_header("123 (sh)").is_err());
+        assert!(parse_proc_stat_header("123 (sh) S 1 2").is_err());
+        let (comm, fields) =
+            parse_proc_stat_header("42 (my (app)) S 1 42 42 34816 42 0").unwrap();
+        assert_eq!(comm, "my (app)");
+        assert_eq!(fields[0], "S");
+        assert_eq!(fields[1], "1");
     }
 }

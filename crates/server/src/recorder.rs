@@ -1,6 +1,8 @@
 use std::collections::HashMap;
-use std::os::unix::fs::PermissionsExt;
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -16,6 +18,7 @@ use crate::pty::PtyHandle;
 
 const MAX_RECORDED_EVENTS: usize = 20_000;
 const MAX_PTY_BYTES: usize = 8 * 1024 * 1024;
+static REPORT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EnvironmentInfo {
@@ -208,26 +211,7 @@ impl ActiveRecorder {
         let session_name = initial_state.session_name.clone();
         let started_at_unix_ms = unix_now_ms();
         let output_path = output_path.unwrap_or_else(|| {
-            let safe_name: String = session_name
-                .chars()
-                .map(|c| {
-                    if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
-                        c
-                    } else {
-                        '-'
-                    }
-                })
-                .take(24)
-                .collect();
-            let slug = if safe_name.is_empty() {
-                "session".to_string()
-            } else {
-                safe_name
-            };
-            default_recordings_dir().join(format!(
-                "paneo-report-{slug}-{}.json",
-                started_at_unix_ms / 1000
-            ))
+            default_report_path(&session_name, started_at_unix_ms)
         });
 
         let mut notes = Vec::new();
@@ -420,14 +404,34 @@ impl ActiveRecorder {
             final_state,
         };
 
-        if let Some(parent) = self.output_path.parent() {
-            std::fs::create_dir_all(parent).with_context(|| {
-                format!("failed to create recordings directory {}", parent.display())
-            })?;
+        if let Some(parent) = self
+            .output_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            if !parent.exists() {
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(parent)
+                    .with_context(|| {
+                        format!("failed to create recordings directory {}", parent.display())
+                    })?;
+            }
+            if parent == default_recordings_dir() {
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
         }
         let json =
             serde_json::to_vec_pretty(&report).context("failed to serialize session report")?;
-        std::fs::write(&self.output_path, &json)
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&self.output_path)
+            .with_context(|| format!("failed to create {}", self.output_path.display()))?;
+        file.write_all(&json)
             .with_context(|| format!("failed to write {}", self.output_path.display()))?;
         let _ = std::fs::set_permissions(&self.output_path, std::fs::Permissions::from_mode(0o600));
 
@@ -460,7 +464,29 @@ pub fn default_recordings_dir() -> PathBuf {
     if let Some(state_dir) = dirs::state_dir().or_else(dirs::data_local_dir) {
         return state_dir.join("paneo").join("recordings");
     }
-    std::env::temp_dir().join("paneo-recordings")
+    let uid = unsafe { libc::geteuid() };
+    std::env::temp_dir().join(format!("paneo-recordings-{uid}"))
+}
+
+fn default_report_path(session_name: &str, started_at_unix_ms: u64) -> PathBuf {
+    let safe_name: String = session_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(24)
+        .collect();
+    let slug = if safe_name.is_empty() {
+        "session".to_string()
+    } else {
+        safe_name
+    };
+    let seq = REPORT_SEQ.fetch_add(1, Ordering::Relaxed);
+    default_recordings_dir().join(format!("paneo-report-{slug}-{started_at_unix_ms}-{seq}.json"))
 }
 
 pub fn list_saved_recordings() -> Vec<SavedRecordingEntry> {
@@ -619,7 +645,7 @@ pub fn format_report_summary(report: &SessionReport) -> String {
                 format!("client {client_id} action {:?}", action)
             }
             RecordEventKind::PtyWrite { pane_id, len, hex } => {
-                let preview = if hex.len() > 24 { &hex[..24] } else { hex };
+                let preview: String = hex.chars().take(24).collect();
                 format!("pty {pane_id} <- write {len}B ({preview})")
             }
             RecordEventKind::PtyResize {
@@ -701,4 +727,48 @@ fn base64_encode(input: &[u8]) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use paneo_config::Config;
+
+    #[test]
+    fn default_report_paths_use_ms_precision_and_never_collide_and_dirs_are_0700() {
+        let p1 = default_report_path("work", 1_700_000_000_123);
+        let p2 = default_report_path("work", 1_700_000_000_123);
+        assert_ne!(p1, p2, "same-ms default report filenames must be unique");
+        let name1 = p1.file_name().unwrap().to_string_lossy();
+        assert!(
+            name1.contains("1700000000123"),
+            "filename should contain millisecond timestamp: {name1}"
+        );
+
+        let root = std::env::temp_dir().join(format!(
+            "paneo-rec-dir-test-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        let nested_dir = root.join("recordings");
+        let out_file = nested_dir.join("report.json");
+
+        let mut state = PaneoState::new(Config::default());
+        let (sid, _) = state.create_session(
+            Some("rec".into()),
+            Size { cols: 80, rows: 24 },
+            None,
+        );
+        let ptys = HashMap::new();
+        let rec = ActiveRecorder::start(&state, &ptys, sid, Some(out_file.clone()), None, false)
+            .expect("start recorder");
+        rec.finish(&state, &ptys, None).expect("finish recorder");
+
+        let dir_mode = std::fs::metadata(&nested_dir).unwrap().permissions().mode() & 0o777;
+        let file_mode = std::fs::metadata(&out_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "newly created recordings dir must be 0700");
+        assert_eq!(file_mode, 0o600, "saved report file must be 0600");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
-use std::fs::File;
+use std::fs::{DirBuilder, File};
 use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -316,7 +316,7 @@ fn first_sentence_if_long(s: &str, max_chars: usize) -> String {
         return s.to_string();
     }
     if let Some(idx) = s.find(". ")
-        && idx >= 18
+        && s[..idx].chars().count() >= 18
     {
         return s[..idx].to_string();
     }
@@ -343,6 +343,7 @@ pub async fn check_github_releases(current_version: &str) -> Result<Option<Updat
             "Accept: application/vnd.github+json",
             "-H",
             &format!("User-Agent: paneo/{current_version}"),
+            "--",
             &url,
         ])
         .output()
@@ -371,6 +372,15 @@ impl Drop for TempDirGuard {
     }
 }
 
+fn create_private_dir(path: &Path) -> Result<()> {
+    DirBuilder::new()
+        .mode(0o700)
+        .create(path)
+        .with_context(|| format!("failed to create private temp dir {}", path.display()))?;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+    Ok(())
+}
+
 pub async fn download_and_install_update(info: &UpdateInfo, target_exe: &Path) -> Result<PathBuf> {
     let target_dir = target_exe
         .parent()
@@ -381,11 +391,15 @@ pub async fn download_and_install_update(info: &UpdateInfo, target_exe: &Path) -
         .unwrap_or_default()
         .as_nanos();
     let work_dir = std::env::temp_dir().join(format!("paneo-update-{}-{stamp}", std::process::id()));
-    std::fs::create_dir_all(&work_dir)
-        .with_context(|| format!("failed to create temp dir {}", work_dir.display()))?;
+    create_private_dir(&work_dir)?;
     let _guard = TempDirGuard(work_dir.clone());
 
-    let tarball_path = work_dir.join(&info.asset_name);
+    let asset_name = Path::new(&info.asset_name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|&n| n == info.asset_name && !n.is_empty() && n != "." && n != "..")
+        .with_context(|| format!("invalid release asset name '{}'", info.asset_name))?;
+    let tarball_path = work_dir.join(asset_name);
     curl_download(&info.asset_url, &tarball_path).await?;
 
     if let Some(sums_url) = &info.sha256_url {
@@ -395,7 +409,7 @@ pub async fn download_and_install_update(info: &UpdateInfo, target_exe: &Path) -
     }
 
     let extract_dir = work_dir.join("extract");
-    std::fs::create_dir_all(&extract_dir)?;
+    create_private_dir(&extract_dir)?;
     let tar_out = Command::new("tar")
         .arg("-xzf")
         .arg(&tarball_path)
@@ -430,6 +444,7 @@ pub async fn download_and_install_update(info: &UpdateInfo, target_exe: &Path) -
     // Atomic replacement via sibling temp file inside the install directory avoids ETXTBSY.
     let staged_path = target_dir.join(format!(".paneo.update.{}.{stamp}", std::process::id()));
     if let Err(e) = std::fs::copy(&extracted_bin, &staged_path) {
+        let _ = std::fs::remove_file(&staged_path);
         if e.kind() == std::io::ErrorKind::PermissionDenied {
             bail!(
                 "Cannot write to {} (permission denied)",
@@ -470,10 +485,11 @@ async fn curl_download(url: &str, dest: &Path) -> Result<()> {
             "120",
             "-H",
             &format!("User-Agent: paneo/{}", env!("CARGO_PKG_VERSION")),
-            url,
             "-o",
         ])
         .arg(dest)
+        .arg("--")
+        .arg(url)
         .output()
         .await
         .with_context(|| format!("failed to run curl for {url}"))?;
@@ -494,7 +510,9 @@ async fn verify_sha256(tarball_path: &Path, sums_path: &Path, asset_name: &str) 
     let expected = sums_raw.lines().find_map(|line| {
         let mut parts = line.split_whitespace();
         let digest = parts.next()?;
-        let name = parts.next()?.trim_start_matches('*');
+        let raw_name = parts.next()?;
+        let name = raw_name.strip_prefix('*').unwrap_or(raw_name);
+        let name = name.strip_prefix("./").unwrap_or(name);
         if name == asset_name {
             Some(digest.to_ascii_lowercase())
         } else {
@@ -504,8 +522,12 @@ async fn verify_sha256(tarball_path: &Path, sums_path: &Path, asset_name: &str) 
     let Some(expected_digest) = expected else {
         bail!("SHA256SUMS.txt does not contain checksum for {asset_name}");
     };
+    if expected_digest.len() != 64 || !expected_digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("SHA256SUMS.txt contains malformed SHA-256 digest for {asset_name}");
+    }
 
     let out = Command::new("sha256sum")
+        .arg("--")
         .arg(tarball_path)
         .output()
         .await
@@ -519,23 +541,32 @@ async fn verify_sha256(tarball_path: &Path, sums_path: &Path, asset_name: &str) 
         .next()
         .unwrap_or_default()
         .to_ascii_lowercase();
-    if actual_digest != expected_digest {
+    if actual_digest.is_empty() || actual_digest != expected_digest {
         bail!("SHA-256 checksum mismatch for {asset_name}");
     }
     Ok(())
 }
 
+fn is_regular_non_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| !m.file_type().is_symlink() && m.is_file())
+        .unwrap_or(false)
+}
+
 fn find_extracted_binary(dir: &Path) -> Option<PathBuf> {
     let direct = dir.join("paneo");
-    if direct.is_file() {
+    if is_regular_non_symlink(&direct) {
         return Some(direct);
     }
     let entries = std::fs::read_dir(dir).ok()?;
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() {
+        if std::fs::symlink_metadata(&path)
+            .map(|m| !m.file_type().is_symlink() && m.is_dir())
+            .unwrap_or(false)
+        {
             let nested = path.join("paneo");
-            if nested.is_file() {
+            if is_regular_non_symlink(&nested) {
                 return Some(nested);
             }
         }
@@ -812,6 +843,62 @@ mod tests {
         assert!(
             err.to_string().contains("checksum mismatch"),
             "unexpected error: {err}"
+        );
+
+        // Path-traversal asset names must be rejected before any download/write.
+        let bad_info = UpdateInfo {
+            asset_name: "../escape.tar.gz".into(),
+            ..info
+        };
+        let bad_err = download_and_install_update(&bad_info, &target_exe)
+            .await
+            .unwrap_err();
+        assert!(
+            bad_err.to_string().contains("invalid release asset name"),
+            "unexpected error: {bad_err}"
+        );
+
+        // Symlinked `paneo` inside archive must be rejected by find_extracted_binary.
+        let sym_dir = root.join("sym_test");
+        std::fs::create_dir_all(&sym_dir).unwrap();
+        std::os::unix::fs::symlink(true_bin, sym_dir.join("paneo")).unwrap();
+        assert!(
+            find_extracted_binary(&sym_dir).is_none(),
+            "find_extracted_binary must reject symlinked binaries"
+        );
+
+        // SHA256SUMS.txt with `./` and `*./` prefixes must be accepted.
+        let dot_sums = root.join("SHA256SUMS-dot.txt");
+        std::fs::write(&dot_sums, format!("{digest}  ./{asset_name}\n")).unwrap();
+        verify_sha256(&tarball, &dot_sums, asset_name)
+            .await
+            .expect("verify_sha256 must accept ./ prefix");
+        std::fs::write(&dot_sums, format!("{digest} *./{asset_name}\n")).unwrap();
+        verify_sha256(&tarball, &dot_sums, asset_name)
+            .await
+            .expect("verify_sha256 must accept *./ prefix");
+
+        // Private temp directory must be created with 0o700 permissions.
+        let priv_dir = root.join("priv-work");
+        create_private_dir(&priv_dir).unwrap();
+        let mode = std::fs::metadata(&priv_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+    }
+
+    #[test]
+    fn first_sentence_if_long_uses_char_count_not_byte_offset() {
+        // 7 CJK chars = 21 bytes (>= 18 bytes) but only 7 chars (< 18 chars), so must NOT cut.
+        let short_cjk_prefix = "修复中文渲染问. 第二句非常非常长为了超过四十个字符的限制继续添加更多文字内容在这里";
+        assert_eq!(
+            first_sentence_if_long(short_cjk_prefix, 20),
+            short_cjk_prefix
+        );
+
+        // 18 CJK chars before ". " -> should cut cleanly at the first sentence.
+        let long_cjk_prefix = "一二三四五六七八九十一二三四五六七八. 第二句非常非常长超过了最大限制所以这里被截断";
+        assert_eq!(
+            first_sentence_if_long(long_cjk_prefix, 25),
+            "一二三四五六七八九十一二三四五六七八"
         );
     }
 }
