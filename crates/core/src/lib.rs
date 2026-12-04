@@ -3,7 +3,7 @@ pub mod layout;
 pub mod overlay;
 pub mod snapshot;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -14,8 +14,8 @@ use paneo_protocol::{
     SessionSummary, Size, SplitAxis, TabId,
 };
 use paneo_vt::{
-    AlacrittyBackend, TerminalBackend, VtEvent, encode_key_to_pty, encode_mouse_to_pty,
-    encode_paste_to_pty,
+    AlacrittyBackend, GridCharSpan, TerminalBackend, VtEvent, encode_key_to_pty,
+    encode_mouse_to_pty, encode_paste_to_pty,
 };
 
 use crate::compositor::{
@@ -415,7 +415,7 @@ impl PaneoState {
     pub fn from_snapshot(config: Config, snap: PaneoSnapshot) -> Self {
         let mut sessions = HashMap::new();
         for s in snap.sessions {
-            let tabs = s
+            let tabs: Vec<Tab> = s
                 .tabs
                 .into_iter()
                 .map(|t| Tab {
@@ -429,16 +429,33 @@ impl PaneoState {
                     float_offset: t.float_offset,
                 })
                 .collect();
+            if tabs.is_empty() {
+                continue;
+            }
+            let active_tab = s.active_tab.min(tabs.len() - 1);
             sessions.insert(
                 s.id,
                 Session {
                     id: s.id,
                     name: s.name,
                     tabs,
-                    active_tab: s.active_tab,
+                    active_tab,
                 },
             );
         }
+        let mut seen_sessions = HashSet::new();
+        let mut session_order: Vec<SessionId> = snap
+            .session_order
+            .into_iter()
+            .filter(|id| sessions.contains_key(id) && seen_sessions.insert(*id))
+            .collect();
+        let mut missing_sids: Vec<SessionId> = sessions
+            .keys()
+            .copied()
+            .filter(|id| !seen_sessions.contains(id))
+            .collect();
+        missing_sids.sort_unstable();
+        session_order.extend(missing_sids);
 
         let mut panes = HashMap::new();
         for p in snap.panes {
@@ -464,14 +481,44 @@ impl PaneoState {
             );
         }
 
+        let max_session_id = sessions.keys().copied().max().unwrap_or(0);
+        let max_tab_id = sessions
+            .values()
+            .flat_map(|s| s.tabs.iter().map(|t| t.id))
+            .max()
+            .unwrap_or(0);
+        let max_pane_id = panes
+            .keys()
+            .copied()
+            .chain(sessions.values().flat_map(|s| {
+                s.tabs.iter().flat_map(|t| {
+                    t.layout
+                        .pane_ids()
+                        .into_iter()
+                        .chain(t.floating_pane)
+                        .chain(t.zoomed_pane)
+                        .chain(std::iter::once(t.active_pane))
+                })
+            }))
+            .max()
+            .unwrap_or(0);
+
+        let next_session_id = snap
+            .next_session_id
+            .max(max_session_id.saturating_add(1))
+            .max(1);
+        let next_tab_id = snap.next_tab_id.max(max_tab_id.saturating_add(1)).max(1);
+        let next_pane_id = snap.next_pane_id.max(max_pane_id.saturating_add(1)).max(1);
+        let next_client_id = snap.next_client_id.max(1);
+
         Self {
             config,
-            next_session_id: snap.next_session_id,
-            next_tab_id: snap.next_tab_id,
-            next_pane_id: snap.next_pane_id,
-            next_client_id: snap.next_client_id,
+            next_session_id,
+            next_tab_id,
+            next_pane_id,
+            next_client_id,
             sessions,
-            session_order: snap.session_order,
+            session_order,
             panes,
             clients: HashMap::new(),
             last_active_client: None,
@@ -775,6 +822,7 @@ impl PaneoState {
                         t.name = title.clone();
                     }
                 }
+                self.clear_pane_client_refs(old_pid);
                 self.panes.remove(&old_pid);
                 effects.push(CoreEffect::KillPane { pane_id: old_pid });
                 effects.extend(self.sync_layout_sizes(session_id, tab_idx, viewport));
@@ -1042,6 +1090,7 @@ impl PaneoState {
                     c.mode = ClientMode::Normal;
                     c.drag = None;
                     c.selection = None;
+                    c.hovered_link = None;
                     c.prev_cells.clear();
                     c.toast = Some(format!("Returned to '{prev_name}'"));
                     Some(c.size)
@@ -1053,6 +1102,9 @@ impl PaneoState {
                 }
             } else {
                 self.clients.remove(&cid);
+                if self.last_active_client == Some(cid) {
+                    self.last_active_client = None;
+                }
                 effects.push(CoreEffect::DetachClient {
                     client_id: cid,
                     reason: detach_reason.to_string(),
@@ -1745,33 +1797,36 @@ impl PaneoState {
         let Some(client) = self.clients.get_mut(&client_id) else {
             return Vec::new();
         };
+        let single_line = sanitize_single_line_paste(&text);
         match &mut client.mode {
             ClientMode::CommandPalette(p) => {
-                p.query.push_str(&text);
+                p.query.push_str(&single_line);
+                p.selected = 0;
                 p.clamp_selection();
                 self.dirty = true;
                 Vec::new()
             }
             ClientMode::SessionSwitcher(s) => {
-                s.query.push_str(&text);
+                s.query.push_str(&single_line);
+                s.selected = 0;
                 s.clamp_selection();
                 self.dirty = true;
                 Vec::new()
             }
             ClientMode::RenameSession(r) => {
-                r.input.push_str(text.trim_matches(['\r', '\n']));
+                r.input.push_str(&single_line);
                 r.error = None;
                 self.dirty = true;
                 Vec::new()
             }
             ClientMode::RenameTab(r) => {
-                r.input.push_str(text.trim_matches(['\r', '\n']));
+                r.input.push_str(&single_line);
                 r.error = None;
                 self.dirty = true;
                 Vec::new()
             }
             ClientMode::SetCwd(prompt) => {
-                prompt.input.push_str(text.trim_matches(['\r', '\n']));
+                prompt.input.push_str(&single_line);
                 prompt.selected = None;
                 prompt.error = None;
                 let updated = prompt.input.clone();
@@ -1788,12 +1843,19 @@ impl PaneoState {
             }
             ClientMode::ConfigPanel(panel) => {
                 if let Some(buf) = &mut panel.editing_text {
-                    buf.push_str(&text);
+                    buf.push_str(&single_line);
                     self.dirty = true;
                 }
                 Vec::new()
             }
-            ClientMode::CopyMode(_) | ClientMode::UpdatePrompt(_) => Vec::new(),
+            ClientMode::CopyMode(cm) => {
+                if let Some(query) = &mut cm.search_input {
+                    query.push_str(&single_line);
+                    self.dirty = true;
+                }
+                Vec::new()
+            }
+            ClientMode::UpdatePrompt(_) => Vec::new(),
             ClientMode::Normal | ClientMode::Leader | ClientMode::PassthroughLocked => {
                 client.mode = if matches!(client.mode, ClientMode::PassthroughLocked) {
                     ClientMode::PassthroughLocked
@@ -1835,8 +1897,13 @@ impl PaneoState {
             }
         }
 
-        // Passthrough lock toggle works even while locked.
-        if self.config.keys.is_passthrough_lock(&key) {
+        // Passthrough lock toggle works from Normal/Leader/Locked, but never interrupts modals
+        // or CopyMode (which would leak unsaved ConfigPanel previews or leave scrollback stuck).
+        if matches!(
+            mode,
+            ClientMode::Normal | ClientMode::Leader | ClientMode::PassthroughLocked
+        ) && self.config.keys.is_passthrough_lock(&key)
+        {
             return self.execute_action(client_id, Action::TogglePassthroughLock);
         }
 
@@ -1958,13 +2025,57 @@ impl PaneoState {
                 }
                 return Vec::new();
             }
-            _ => {}
+            ClientMode::CopyMode(_) => {
+                match ev.kind {
+                    MouseEventKind::ScrollUp => {
+                        if let Some(pid) = self.focused_pane_for_client(client_id)
+                            && let Some(pane) = self.panes.get_mut(&pid)
+                        {
+                            pane.backend.scroll_display(3);
+                            self.dirty = true;
+                        }
+                        return Vec::new();
+                    }
+                    MouseEventKind::ScrollDown => {
+                        if let Some(pid) = self.focused_pane_for_client(client_id)
+                            && let Some(pane) = self.panes.get_mut(&pid)
+                        {
+                            pane.backend.scroll_display(-3);
+                            self.dirty = true;
+                        }
+                        return Vec::new();
+                    }
+                    MouseEventKind::Down(_) => {
+                        // Any mouse click exits CopyMode cleanly (resetting scroll) before
+                        // letting tab clicks, focus changes, or selections run.
+                        self.exit_copy_mode_if_active(client_id);
+                    }
+                    _ => return Vec::new(),
+                }
+            }
+            ClientMode::Leader => {
+                if matches!(ev.kind, MouseEventKind::Down(_)) {
+                    if let Some(c) = self.clients.get_mut(&client_id) {
+                        c.mode = ClientMode::Normal;
+                    }
+                    self.dirty = true;
+                }
+            }
+            ClientMode::PassthroughLocked => {
+                self.clear_hovered_link(client_id);
+            }
+            ClientMode::Normal => {}
         }
 
+        let locked = matches!(
+            self.clients.get(&client_id).map(|c| &c.mode),
+            Some(ClientMode::PassthroughLocked)
+        );
         let work = workspace_rect(screen_size, self.config.general.status_bar);
 
         // 0. Update Ctrl+Hover link underline preview on mouse motion (never blocks inner app motion).
-        if matches!(ev.kind, MouseEventKind::Moved)
+        if !locked
+            && matches!(ev.kind, MouseEventKind::Moved)
             && self.clients.get(&client_id).is_some_and(|c| c.drag.is_none())
         {
             let next_hover = if self.config.general.open_links
@@ -1987,7 +2098,9 @@ impl PaneoState {
         // 1. Handle active drag (divider resize, floating pane move, tiled pane reorder, or text selection).
         match ev.kind {
             MouseEventKind::Drag(MouseButton::Left) => {
-                if let Some(drag) = self.clients.get(&client_id).and_then(|c| c.drag.clone()) {
+                if !locked
+                    && let Some(drag) = self.clients.get(&client_id).and_then(|c| c.drag.clone())
+                {
                     match drag {
                         DragState::ResizeDivider {
                             path,
@@ -2104,7 +2217,9 @@ impl PaneoState {
                 }
             }
             MouseEventKind::Up(MouseButton::Left) => {
-                if let Some(drag) = self.clients.get_mut(&client_id).and_then(|c| c.drag.take()) {
+                if !locked
+                    && let Some(drag) = self.clients.get_mut(&client_id).and_then(|c| c.drag.take())
+                {
                     match drag {
                         DragState::ResizeDivider { .. } => {
                             self.dirty = true;
@@ -2219,7 +2334,7 @@ impl PaneoState {
         }
 
         // 2. Status bar hits: double-click session title to rename, click/double-click tab.
-        if matches!(ev.kind, MouseEventKind::Down(MouseButton::Left)) {
+        if !locked && matches!(ev.kind, MouseEventKind::Down(MouseButton::Left)) {
             if session_hitbox.is_some_and(|r| r.contains(ev.col, ev.row)) {
                 let is_double = self.clients.get_mut(&client_id).is_some_and(|c| {
                     let now = Instant::now();
@@ -2287,7 +2402,10 @@ impl PaneoState {
         if let Some((fp_id, frect, float_offset)) = float_rect_and_id {
             if frect.contains(ev.col, ev.row) {
                 let inner = frect.inner(1);
-                if matches!(ev.kind, MouseEventKind::Down(MouseButton::Left)) && ev.modifiers.ctrl {
+                if !locked
+                    && matches!(ev.kind, MouseEventKind::Down(MouseButton::Left))
+                    && ev.modifiers.ctrl
+                {
                     let pending_link = if self.config.general.open_links
                         && !ev.modifiers.shift
                         && !ev.modifiers.alt
@@ -2312,6 +2430,8 @@ impl PaneoState {
                     return Vec::new();
                 }
                 return self.dispatch_mouse_to_pane(client_id, fp_id, inner, ev);
+            } else if locked {
+                return Vec::new();
             } else if matches!(ev.kind, MouseEventKind::Down(MouseButton::Left)) {
                 // Clicking outside the floating pane dismisses it.
                 if let Some(s) = self.sessions.get_mut(&session_id)
@@ -2324,7 +2444,8 @@ impl PaneoState {
         }
 
         // 4. Check tiled pane divider grab.
-        if matches!(ev.kind, MouseEventKind::Down(MouseButton::Left))
+        if !locked
+            && matches!(ev.kind, MouseEventKind::Down(MouseButton::Left))
             && !ev.modifiers.ctrl
             && let Some(hit) = self.find_divider_hit(session_id, tab_idx, work, ev.col, ev.row)
         {
@@ -2355,7 +2476,10 @@ impl PaneoState {
                     self.dirty = true;
                 }
                 let inner = self.tiled_inner_rect(rect);
-                if matches!(ev.kind, MouseEventKind::Down(MouseButton::Left)) && ev.modifiers.ctrl {
+                if !locked
+                    && matches!(ev.kind, MouseEventKind::Down(MouseButton::Left))
+                    && ev.modifiers.ctrl
+                {
                     let pending_link = if self.config.general.open_links
                         && !ev.modifiers.shift
                         && !ev.modifiers.alt
@@ -2531,9 +2655,11 @@ impl PaneoState {
 
                 let (start, end, multi_click) = match click_count {
                     2 => {
-                        let line = pane.backend.all_lines_text().get(abs_line).cloned().unwrap_or_default();
-                        let (w0, w1) = word_bounds_at(&line, local_col as usize);
-                        ((abs_line, w0 as u16), (abs_line, w1 as u16), true)
+                        let grid_line =
+                            abs_line as i32 - pane.backend.history_lines() as i32;
+                        let spans = pane.backend.line_char_spans(grid_line);
+                        let (w0, w1) = word_bounds_at(&spans, local_col);
+                        ((abs_line, w0), (abs_line, w1), true)
                     }
                     3 => {
                         let max_col = pane.backend.size().cols.saturating_sub(1);
@@ -2849,8 +2975,12 @@ impl PaneoState {
                     new_idx = s.tabs.len() - 1;
                     s.active_tab = new_idx;
                 }
+                self.exit_copy_mode_if_active(client_id);
                 if let Some(c) = self.clients.get_mut(&client_id) {
                     c.active_tab = new_idx;
+                    c.drag = None;
+                    c.selection = None;
+                    c.hovered_link = None;
                     c.prev_cells.clear();
                 }
                 effects.extend(self.sync_layout_sizes(session_id, new_idx, screen_size));
@@ -2871,6 +3001,7 @@ impl PaneoState {
                 if let Some(tab_count) = self.sessions.get(&session_id).map(|s| s.tabs.len())
                     && tab_count > 1
                 {
+                    self.exit_copy_mode_if_active(client_id);
                     let next_idx = if matches!(action, Action::NextTab) {
                         (tab_idx + 1) % tab_count
                     } else {
@@ -2881,6 +3012,9 @@ impl PaneoState {
                     }
                     if let Some(c) = self.clients.get_mut(&client_id) {
                         c.active_tab = next_idx;
+                        c.drag = None;
+                        c.selection = None;
+                        c.hovered_link = None;
                         c.prev_cells.clear();
                     }
                     effects.extend(self.sync_layout_sizes(session_id, next_idx, screen_size));
@@ -2891,11 +3025,19 @@ impl PaneoState {
                 if let Some(tab_count) = self.sessions.get(&session_id).map(|s| s.tabs.len())
                     && target_idx < tab_count
                 {
+                    if target_idx != tab_idx {
+                        self.exit_copy_mode_if_active(client_id);
+                    }
                     if let Some(s) = self.sessions.get_mut(&session_id) {
                         s.active_tab = target_idx;
                     }
                     if let Some(c) = self.clients.get_mut(&client_id) {
                         c.active_tab = target_idx;
+                        if target_idx != tab_idx {
+                            c.drag = None;
+                            c.selection = None;
+                            c.hovered_link = None;
+                        }
                         c.prev_cells.clear();
                     }
                     effects.extend(self.sync_layout_sizes(session_id, target_idx, screen_size));
@@ -2928,6 +3070,7 @@ impl PaneoState {
                 self.dirty = true;
             }
             Action::NewSession(name) => {
+                self.exit_copy_mode_if_active(client_id);
                 let cwd = self
                     .focused_pane_for_client(client_id)
                     .and_then(|pid| self.panes.get(&pid))
@@ -2943,12 +3086,16 @@ impl PaneoState {
                     c.session_id = new_sid;
                     c.active_tab = 0;
                     c.mode = ClientMode::Normal;
+                    c.drag = None;
+                    c.selection = None;
+                    c.hovered_link = None;
                     c.prev_cells.clear();
                 }
                 self.dirty = true;
             }
             Action::SwitchSession(name) => {
                 if let Some(target_sid) = self.find_session_by_name(&name) {
+                    self.exit_copy_mode_if_active(client_id);
                     let target_tab = self
                         .sessions
                         .get(&target_sid)
@@ -2963,6 +3110,9 @@ impl PaneoState {
                         c.session_id = target_sid;
                         c.active_tab = target_tab;
                         c.mode = ClientMode::Normal;
+                        c.drag = None;
+                        c.selection = None;
+                        c.hovered_link = None;
                         c.prev_cells.clear();
                     }
                     effects.extend(self.sync_layout_sizes(target_sid, target_tab, screen_size));
@@ -3001,6 +3151,9 @@ impl PaneoState {
             }
             Action::Detach => {
                 self.clients.remove(&client_id);
+                if self.last_active_client == Some(client_id) {
+                    self.last_active_client = None;
+                }
                 effects.push(CoreEffect::DetachClient {
                     client_id,
                     reason: "detached".to_string(),
@@ -3071,6 +3224,9 @@ impl PaneoState {
                         c.toast = Some("Passthrough unlocked".to_string());
                     } else {
                         c.mode = ClientMode::PassthroughLocked;
+                        c.drag = None;
+                        c.selection = None;
+                        c.hovered_link = None;
                         c.toast = Some(format!(
                             "Passthrough locked ({} to unlock)",
                             self.config.keys.passthrough_lock_label
@@ -3225,7 +3381,14 @@ impl PaneoState {
                 }])
             }
             Action::NewTab => {
-                let (pid, spawn) = self.allocate_pane(self.tiled_inner_size(work), None);
+                let cwd = self
+                    .sessions
+                    .get(&session_id)
+                    .and_then(|s| s.tabs.get(tab_idx))
+                    .map(Tab::focused_pane)
+                    .and_then(|pid| self.panes.get(&pid))
+                    .and_then(|p| p.cwd.clone());
+                let (pid, spawn) = self.allocate_pane(self.tiled_inner_size(work), cwd);
                 let tab_id = self.next_tab_id;
                 self.next_tab_id += 1;
                 if let Some(s) = self.sessions.get_mut(&session_id) {
@@ -3789,10 +3952,11 @@ impl PaneoState {
                 }
                 // 1 = Later
                 1 => {
+                    let leader = self.config.keys.leader_label.clone();
                     if let Some(c) = self.clients.get_mut(&client_id) {
                         c.mode = ClientMode::Normal;
                         c.toast = Some(format!(
-                            "Update v{} deferred · Ctrl+Space → Check for updates",
+                            "Update v{} deferred · {leader} → Check for updates",
                             prompt.info.latest_version
                         ));
                     }
@@ -3914,6 +4078,23 @@ impl PaneoState {
             KeyCode::Esc => {
                 if let Some(c) = self.clients.get_mut(&client_id) {
                     c.mode = ClientMode::Normal;
+                }
+                self.dirty = true;
+                Vec::new()
+            }
+            KeyCode::Char('c') if key.modifiers.ctrl => {
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.mode = ClientMode::Normal;
+                }
+                self.dirty = true;
+                Vec::new()
+            }
+            KeyCode::Char('u') if key.modifiers.ctrl => {
+                palette.query.clear();
+                palette.selected = 0;
+                palette.clamp_selection();
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.mode = ClientMode::CommandPalette(palette);
                 }
                 self.dirty = true;
                 Vec::new()
@@ -4055,6 +4236,13 @@ impl PaneoState {
                 self.dirty = true;
                 return Vec::new();
             }
+            KeyCode::Char('c') if key.modifiers.ctrl => {
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.mode = ClientMode::Normal;
+                }
+                self.dirty = true;
+                return Vec::new();
+            }
             KeyCode::Enter => {
                 let trimmed = rename.input.trim().to_string();
                 let Some(sid) = self.clients.get(&client_id).map(|c| c.session_id) else {
@@ -4115,6 +4303,13 @@ impl PaneoState {
     ) -> Vec<CoreEffect> {
         match key.code {
             KeyCode::Esc => {
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.mode = ClientMode::Normal;
+                }
+                self.dirty = true;
+                return Vec::new();
+            }
+            KeyCode::Char('c') if key.modifiers.ctrl => {
                 if let Some(c) = self.clients.get_mut(&client_id) {
                     c.mode = ClientMode::Normal;
                 }
@@ -4391,6 +4586,23 @@ impl PaneoState {
                 self.dirty = true;
                 Vec::new()
             }
+            KeyCode::Char('c') if key.modifiers.ctrl => {
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.mode = ClientMode::Normal;
+                }
+                self.dirty = true;
+                Vec::new()
+            }
+            KeyCode::Char('u') if key.modifiers.ctrl => {
+                switcher.query.clear();
+                switcher.selected = 0;
+                switcher.clamp_selection();
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.mode = ClientMode::SessionSwitcher(switcher);
+                }
+                self.dirty = true;
+                Vec::new()
+            }
             KeyCode::Up => {
                 switcher.selected = switcher.selected.saturating_sub(1);
                 if let Some(c) = self.clients.get_mut(&client_id) {
@@ -4399,7 +4611,26 @@ impl PaneoState {
                 self.dirty = true;
                 Vec::new()
             }
+            KeyCode::Char('p') if key.modifiers.ctrl => {
+                switcher.selected = switcher.selected.saturating_sub(1);
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.mode = ClientMode::SessionSwitcher(switcher);
+                }
+                self.dirty = true;
+                Vec::new()
+            }
             KeyCode::Down => {
+                let total = switcher.total_rows();
+                if total > 0 {
+                    switcher.selected = (switcher.selected + 1).min(total - 1);
+                }
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.mode = ClientMode::SessionSwitcher(switcher);
+                }
+                self.dirty = true;
+                Vec::new()
+            }
+            KeyCode::Char('n') if key.modifiers.ctrl => {
                 let total = switcher.total_rows();
                 if total > 0 {
                     switcher.selected = (switcher.selected + 1).min(total - 1);
@@ -4619,6 +4850,15 @@ impl PaneoState {
                         buf.pop();
                     }
                 }
+                KeyCode::Char('u') if key.modifiers.ctrl => {
+                    if let Some(buf) = &mut panel.editing_text {
+                        buf.clear();
+                    }
+                }
+                KeyCode::Char('c') if key.modifiers.ctrl => {
+                    panel.editing_text = None;
+                    panel.status = None;
+                }
                 KeyCode::Char(ch) if !key.modifiers.ctrl && !key.modifiers.alt => {
                     let c_out = if key.modifiers.shift {
                         ch.to_ascii_uppercase()
@@ -4639,13 +4879,29 @@ impl PaneoState {
         }
 
         match key.code {
+            KeyCode::Char('c') if key.modifiers.ctrl => {
+                if panel.dirty
+                    && let Ok(eff) = self.apply_config_draft(&panel.original)
+                {
+                    effects.extend(eff);
+                }
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.mode = ClientMode::Normal;
+                    if panel.dirty {
+                        c.toast = Some("Config changes discarded".to_string());
+                    }
+                }
+                self.dirty = true;
+                return effects;
+            }
             KeyCode::Esc | KeyCode::Char('q') => {
                 let is_wizard = panel.first_launch_wizard;
                 let save = (panel.dirty || is_wizard).then_some(panel.draft);
+                let leader = self.config.keys.leader_label.clone();
                 if let Some(c) = self.clients.get_mut(&client_id) {
                     c.mode = ClientMode::Normal;
                     if is_wizard {
-                        c.toast = Some("Setup saved! Press Ctrl+Space for commands".to_string());
+                        c.toast = Some(format!("Setup saved! Press {leader} for commands"));
                     } else if save.is_some() {
                         c.toast = Some("Config saved".to_string());
                     }
@@ -4694,11 +4950,12 @@ impl PaneoState {
                         effects.extend(eff);
                         effects.push(CoreEffect::SaveConfig(Box::new(panel.draft.clone())));
                         if panel.first_launch_wizard {
+                            let leader = self.config.keys.leader_label.clone();
                             if let Some(c) = self.clients.get_mut(&client_id) {
                                 c.mode = ClientMode::Normal;
-                                c.toast = Some(
-                                    "Setup saved! Press Ctrl+Space for commands".to_string(),
-                                );
+                                c.toast = Some(format!(
+                                    "Setup saved! Press {leader} for commands"
+                                ));
                             }
                             self.dirty = true;
                             return effects;
@@ -4773,10 +5030,11 @@ impl PaneoState {
                         if was_selected {
                             panel.begin_text_edit();
                         }
-                    } else if panel.step_field(1)
-                        && let Ok(eff) = self.apply_config_draft(&panel.draft)
-                    {
-                        effects.extend(eff);
+                    } else if panel.step_field(1) {
+                        match self.apply_config_draft(&panel.draft) {
+                            Ok(eff) => effects.extend(eff),
+                            Err(msg) => panel.status = Some((msg, true)),
+                        }
                     }
                     if let Some(c) = self.clients.get_mut(&client_id) {
                         c.mode = ClientMode::ConfigPanel(Box::new(panel));
@@ -4789,11 +5047,12 @@ impl PaneoState {
                     // Click outside panel closes and auto-saves any unsaved changes (or first-launch wizard).
                     let is_wizard = panel.first_launch_wizard;
                     let save = (panel.dirty || is_wizard).then_some(panel.draft);
+                    let leader = self.config.keys.leader_label.clone();
                     if let Some(c) = self.clients.get_mut(&client_id) {
                         c.mode = ClientMode::Normal;
                         if is_wizard {
                             c.toast =
-                                Some("Setup saved! Press Ctrl+Space for commands".to_string());
+                                Some(format!("Setup saved! Press {leader} for commands"));
                         } else if save.is_some() {
                             c.toast = Some("Config saved".to_string());
                         }
@@ -4824,6 +5083,8 @@ impl PaneoState {
         let size = pane.backend.size();
         let max_col = size.cols.saturating_sub(1);
         let max_row = size.rows.saturating_sub(1);
+        cm.cursor_col = cm.cursor_col.min(max_col);
+        cm.cursor_row = cm.cursor_row.min(max_row);
 
         // Search input sub-mode inside copy mode.
         if let Some(mut query) = cm.search_input.take() {
@@ -4841,8 +5102,20 @@ impl PaneoState {
                     query.pop();
                     cm.search_input = Some(query);
                 }
+                KeyCode::Char('u') if key.modifiers.ctrl => {
+                    query.clear();
+                    cm.search_input = Some(query);
+                }
+                KeyCode::Char('c') if key.modifiers.ctrl => {
+                    cm.search_input = None;
+                }
                 KeyCode::Char(ch) if !key.modifiers.ctrl && !key.modifiers.alt => {
-                    query.push(ch);
+                    let c_out = if key.modifiers.shift {
+                        ch.to_ascii_uppercase()
+                    } else {
+                        ch
+                    };
+                    query.push(c_out);
                     cm.search_input = Some(query);
                 }
                 _ => {
@@ -4856,9 +5129,10 @@ impl PaneoState {
             return Vec::new();
         }
 
+        let plain = !key.modifiers.ctrl && !key.modifiers.alt;
         let mut effects = Vec::new();
         match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => {
+            KeyCode::Esc => {
                 pane.backend.reset_scroll();
                 if let Some(c) = self.clients.get_mut(&client_id) {
                     c.mode = ClientMode::Normal;
@@ -4866,20 +5140,56 @@ impl PaneoState {
                 self.dirty = true;
                 return Vec::new();
             }
-            KeyCode::Char('h') | KeyCode::Left => {
+            KeyCode::Char('q') if plain => {
+                pane.backend.reset_scroll();
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.mode = ClientMode::Normal;
+                }
+                self.dirty = true;
+                return Vec::new();
+            }
+            KeyCode::Char('c') if key.modifiers.ctrl => {
+                pane.backend.reset_scroll();
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.mode = ClientMode::Normal;
+                }
+                self.dirty = true;
+                return Vec::new();
+            }
+            KeyCode::Left => {
                 cm.cursor_col = cm.cursor_col.saturating_sub(1);
             }
-            KeyCode::Char('l') | KeyCode::Right => {
+            KeyCode::Char('h') if plain => {
+                cm.cursor_col = cm.cursor_col.saturating_sub(1);
+            }
+            KeyCode::Right => {
                 cm.cursor_col = (cm.cursor_col + 1).min(max_col);
             }
-            KeyCode::Char('k') | KeyCode::Up => {
+            KeyCode::Char('l') if plain => {
+                cm.cursor_col = (cm.cursor_col + 1).min(max_col);
+            }
+            KeyCode::Up => {
                 if cm.cursor_row > 0 {
                     cm.cursor_row -= 1;
                 } else {
                     pane.backend.scroll_display(1);
                 }
             }
-            KeyCode::Char('j') | KeyCode::Down => {
+            KeyCode::Char('k') if plain => {
+                if cm.cursor_row > 0 {
+                    cm.cursor_row -= 1;
+                } else {
+                    pane.backend.scroll_display(1);
+                }
+            }
+            KeyCode::Down => {
+                if cm.cursor_row < max_row {
+                    cm.cursor_row += 1;
+                } else {
+                    pane.backend.scroll_display(-1);
+                }
+            }
+            KeyCode::Char('j') if plain => {
                 if cm.cursor_row < max_row {
                     cm.cursor_row += 1;
                 } else {
@@ -4898,35 +5208,50 @@ impl PaneoState {
             KeyCode::PageDown => {
                 pane.backend.scroll_display(-(size.rows.max(1) as i32));
             }
-            KeyCode::Char('g') => {
+            KeyCode::Char('G') if plain => {
+                pane.backend.reset_scroll();
+                cm.cursor_row = max_row;
+            }
+            KeyCode::Char('g') if plain && key.modifiers.shift => {
+                pane.backend.reset_scroll();
+                cm.cursor_row = max_row;
+            }
+            KeyCode::Char('g') if plain => {
                 let hist = pane.backend.history_lines() as i32;
                 pane.backend.scroll_display(hist);
                 cm.cursor_row = 0;
             }
-            KeyCode::Char('G') => {
-                pane.backend.reset_scroll();
-                cm.cursor_row = max_row;
-            }
-            KeyCode::Char('0') | KeyCode::Home => {
+            KeyCode::Home => {
                 cm.cursor_col = 0;
             }
-            KeyCode::Char('$') | KeyCode::End => {
+            KeyCode::Char('0') if plain => {
+                cm.cursor_col = 0;
+            }
+            KeyCode::End => {
                 cm.cursor_col = max_col;
             }
-            KeyCode::Char('/') => {
+            KeyCode::Char('$') if plain => {
+                cm.cursor_col = max_col;
+            }
+            KeyCode::Char('/') if plain => {
                 cm.search_input = Some(String::new());
             }
-            KeyCode::Char('n') => {
-                if let Some(q) = cm.last_search.clone() {
-                    jump_to_search_match(pane, &mut cm, &q, true);
-                }
-            }
-            KeyCode::Char('N') => {
+            KeyCode::Char('N') if plain => {
                 if let Some(q) = cm.last_search.clone() {
                     jump_to_search_match(pane, &mut cm, &q, false);
                 }
             }
-            KeyCode::Char('v') | KeyCode::Char(' ') => {
+            KeyCode::Char('n') if plain && key.modifiers.shift => {
+                if let Some(q) = cm.last_search.clone() {
+                    jump_to_search_match(pane, &mut cm, &q, false);
+                }
+            }
+            KeyCode::Char('n') if plain => {
+                if let Some(q) = cm.last_search.clone() {
+                    jump_to_search_match(pane, &mut cm, &q, true);
+                }
+            }
+            KeyCode::Char('v') | KeyCode::Char(' ') if plain => {
                 if cm.anchor.is_some() {
                     cm.anchor = None;
                 } else {
@@ -4937,7 +5262,7 @@ impl PaneoState {
                     cm.anchor = Some((top_abs + cm.cursor_row as usize, cm.cursor_col));
                 }
             }
-            KeyCode::Char('o') => {
+            KeyCode::Char('o') if plain => {
                 let found = pane
                     .backend
                     .link_at(cm.cursor_col, cm.cursor_row)
@@ -4951,14 +5276,42 @@ impl PaneoState {
                     c.toast = Some("No link on current line".to_string());
                 }
             }
-            KeyCode::Char('y') | KeyCode::Enter => {
+            KeyCode::Enter => {
                 let trim = self.config.general.trim_copied_whitespace;
                 let yanked = format_copied_text(extract_copy_selection(pane, &cm), trim);
                 pane.backend.reset_scroll();
                 if let Some(c) = self.clients.get_mut(&client_id) {
                     c.mode = ClientMode::Normal;
                     if !yanked.is_empty() {
-                        c.toast = Some(format!("Copied {} chars to clipboard", yanked.len()));
+                        c.toast = Some(format!(
+                            "Copied {} chars to clipboard",
+                            yanked.chars().count()
+                        ));
+                    }
+                }
+                if !yanked.is_empty() {
+                    effects.push(CoreEffect::Passthrough {
+                        client_id,
+                        event: PassthroughEvent::Osc52Clipboard {
+                            selection: "c".to_string(),
+                            data_base64: base64_encode(yanked.as_bytes()),
+                        },
+                    });
+                }
+                self.dirty = true;
+                return effects;
+            }
+            KeyCode::Char('y') if plain => {
+                let trim = self.config.general.trim_copied_whitespace;
+                let yanked = format_copied_text(extract_copy_selection(pane, &cm), trim);
+                pane.backend.reset_scroll();
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.mode = ClientMode::Normal;
+                    if !yanked.is_empty() {
+                        c.toast = Some(format!(
+                            "Copied {} chars to clipboard",
+                            yanked.chars().count()
+                        ));
                     }
                 }
                 if !yanked.is_empty() {
@@ -4983,7 +5336,60 @@ impl PaneoState {
         effects
     }
 
+    fn exit_copy_mode_if_active(&mut self, client_id: ClientId) {
+        if self
+            .clients
+            .get(&client_id)
+            .is_some_and(|c| matches!(c.mode, ClientMode::CopyMode(_)))
+        {
+            if let Some(pid) = self.focused_pane_for_client(client_id)
+                && let Some(pane) = self.panes.get_mut(&pid)
+            {
+                pane.backend.reset_scroll();
+            }
+            if let Some(c) = self.clients.get_mut(&client_id) {
+                c.mode = ClientMode::Normal;
+            }
+            self.dirty = true;
+        }
+    }
+
+    fn clear_pane_client_refs(&mut self, pane_id: PaneId) {
+        let copy_clients_on_pane: Vec<ClientId> = self
+            .clients
+            .keys()
+            .copied()
+            .filter(|&cid| {
+                self.focused_pane_for_client(cid) == Some(pane_id)
+                    && matches!(self.clients[&cid].mode, ClientMode::CopyMode(_))
+            })
+            .collect();
+        for cid in copy_clients_on_pane {
+            if let Some(c) = self.clients.get_mut(&cid) {
+                c.mode = ClientMode::Normal;
+            }
+        }
+        for c in self.clients.values_mut() {
+            if c.selection.as_ref().is_some_and(|s| s.pane_id == pane_id) {
+                c.selection = None;
+            }
+            if c.hovered_link
+                .as_ref()
+                .is_some_and(|hl| hl.pane_id == pane_id)
+            {
+                c.hovered_link = None;
+            }
+            if matches!(c.drag, Some(DragState::MovePane { source_pane, .. }) if source_pane == pane_id)
+            {
+                c.drag = None;
+            }
+        }
+    }
+
     pub fn close_pane_by_id(&mut self, pane_id: PaneId) -> Vec<CoreEffect> {
+        // Clear any client interaction state referencing the closing pane.
+        self.clear_pane_client_refs(pane_id);
+
         self.panes.remove(&pane_id);
         let mut effects = vec![CoreEffect::KillPane { pane_id }];
 
@@ -5016,6 +5422,14 @@ impl PaneoState {
             if is_floating {
                 tab.floating_pane = None;
                 tab.floating_visible = false;
+                for c in self.clients.values_mut() {
+                    if c.session_id == sid
+                        && c.active_tab == tidx
+                        && matches!(c.drag, Some(DragState::MoveFloat { .. }))
+                    {
+                        c.drag = None;
+                    }
+                }
             } else {
                 if tab.zoomed_pane == Some(pane_id) {
                     tab.zoomed_pane = None;
@@ -5050,10 +5464,19 @@ impl PaneoState {
             if session.tabs.is_empty() {
                 remove_session = true;
             } else {
-                session.active_tab = session.active_tab.min(session.tabs.len() - 1);
+                let last_idx = session.tabs.len() - 1;
+                if session.active_tab > tidx {
+                    session.active_tab -= 1;
+                } else {
+                    session.active_tab = session.active_tab.min(last_idx);
+                }
                 for c in self.clients.values_mut() {
                     if c.session_id == sid {
-                        c.active_tab = c.active_tab.min(session.tabs.len() - 1);
+                        if c.active_tab > tidx {
+                            c.active_tab -= 1;
+                        } else {
+                            c.active_tab = c.active_tab.min(last_idx);
+                        }
                         c.prev_cells.clear();
                     }
                 }
@@ -5278,54 +5701,70 @@ fn default_session_base_name(cwd: Option<&str>) -> String {
     "main".to_string()
 }
 
+fn sanitize_single_line_paste(text: &str) -> String {
+    text.chars().filter(|&c| !c.is_control()).collect()
+}
+
 fn shorten_path(path: &str) -> String {
-    if let Ok(home) = std::env::var("HOME")
-        && let Some(rest) = path.strip_prefix(&home)
-    {
-        if rest.is_empty() {
-            return "~".to_string();
-        }
-        if rest.starts_with('/') {
-            return format!("~{rest}");
+    if let Ok(home_raw) = std::env::var("HOME") {
+        let home = if home_raw == "/" {
+            "/"
+        } else {
+            home_raw.trim_end_matches('/')
+        };
+        if !home.is_empty()
+            && let Some(rest) = path.strip_prefix(home)
+        {
+            if rest.is_empty() {
+                return "~".to_string();
+            }
+            if rest.starts_with('/') {
+                return format!("~{rest}");
+            }
         }
     }
     path.to_string()
 }
 
 fn jump_to_search_match(pane: &mut Pane, cm: &mut CopyModeState, query: &str, backward: bool) {
-    let lines = pane.backend.all_lines_text();
-    if lines.is_empty() {
+    if query.is_empty() {
+        return;
+    }
+    let history = pane.backend.history_lines();
+    let rows = pane.backend.size().rows as usize;
+    let total = history + rows;
+    if total == 0 {
         return;
     }
     let needle = query.to_ascii_lowercase();
-    let history = pane.backend.history_lines();
     let offset = pane.backend.display_offset();
-    let cur_abs = history.saturating_sub(offset) + cm.cursor_row as usize;
-    let total = lines.len();
+    let cur_abs = (history.saturating_sub(offset) + cm.cursor_row as usize).min(total - 1);
+
+    let find_col = |abs_idx: usize| -> Option<u16> {
+        let grid_line = abs_idx as i32 - history as i32;
+        let line = pane.backend.line_text(grid_line);
+        if !line.to_ascii_lowercase().contains(&needle) {
+            return None;
+        }
+        let spans = pane.backend.line_char_spans(grid_line);
+        let span_lower: String = spans.iter().map(|s| s.ch.to_ascii_lowercase()).collect();
+        let byte_idx = span_lower.find(&needle)?;
+        let char_idx = span_lower[..byte_idx].chars().count();
+        spans.get(char_idx).map(|s| s.col_start)
+    };
 
     let found = if backward {
         (0..cur_abs)
             .rev()
             .chain((cur_abs..total).rev())
-            .find_map(|idx| {
-                lines[idx]
-                    .to_ascii_lowercase()
-                    .find(&needle)
-                    .map(|col| (idx, col))
-            })
+            .find_map(|idx| find_col(idx).map(|col| (idx, col)))
     } else {
         ((cur_abs + 1)..total)
-            .chain(0..=cur_abs.min(total - 1))
-            .find_map(|idx| {
-                lines[idx]
-                    .to_ascii_lowercase()
-                    .find(&needle)
-                    .map(|col| (idx, col))
-            })
+            .chain(0..=cur_abs)
+            .find_map(|idx| find_col(idx).map(|col| (idx, col)))
     };
 
     if let Some((target_abs, col)) = found {
-        let rows = pane.backend.size().rows as usize;
         let desired_top = target_abs.saturating_sub(rows / 2).min(history);
         let desired_offset = history.saturating_sub(desired_top);
         let delta = desired_offset as i32 - offset as i32;
@@ -5336,66 +5775,85 @@ fn jump_to_search_match(pane: &mut Pane, cm: &mut CopyModeState, query: &str, ba
         cm.cursor_row = target_abs
             .saturating_sub(actual_top)
             .min(rows.saturating_sub(1)) as u16;
-        cm.cursor_col = (col as u16).min(pane.backend.size().cols.saturating_sub(1));
+        cm.cursor_col = col.min(pane.backend.size().cols.saturating_sub(1));
     }
 }
 
 fn extract_copy_selection(pane: &Pane, cm: &CopyModeState) -> String {
-    let lines = pane.backend.all_lines_text();
-    if lines.is_empty() {
+    let history = pane.backend.history_lines();
+    let total_lines = history + pane.backend.size().rows as usize;
+    if total_lines == 0 {
         return String::new();
     }
-    let history = pane.backend.history_lines();
     let top_abs = history.saturating_sub(pane.backend.display_offset());
-    let cur_abs = (top_abs + cm.cursor_row as usize).min(lines.len() - 1);
+    let cur_abs = (top_abs + cm.cursor_row as usize).min(total_lines - 1);
 
     let Some((anchor_abs, anchor_col)) = cm.anchor else {
-        return lines[cur_abs].clone();
+        return pane.backend.line_text(cur_abs as i32 - history as i32);
     };
 
     extract_abs_range(pane, (anchor_abs, anchor_col), (cur_abs, cm.cursor_col))
 }
 
 fn extract_abs_range(pane: &Pane, a: (usize, u16), b: (usize, u16)) -> String {
-    let lines = pane.backend.all_lines_text();
-    if lines.is_empty() {
+    let history = pane.backend.history_lines();
+    let total_lines = history + pane.backend.size().rows as usize;
+    if total_lines == 0 {
         return String::new();
     }
-    let last_line = lines.len() - 1;
+    let last_line = total_lines - 1;
     let p1 = (a.0.min(last_line), a.1 as usize);
     let p2 = (b.0.min(last_line), b.1 as usize);
     let (start, end) = if p1 <= p2 { (p1, p2) } else { (p2, p1) };
 
+    let grid_line_of = |abs_idx: usize| abs_idx as i32 - history as i32;
+
     if start.0 == end.0 {
-        return slice_chars(&lines[start.0], start.1, end.1 + 1);
+        let spans = pane.backend.line_char_spans(grid_line_of(start.0));
+        return slice_grid_spans(&spans, start.1, end.1 + 1);
     }
 
-    let mut out = Vec::new();
-    out.push(slice_chars(&lines[start.0], start.1, usize::MAX));
-    for line in &lines[(start.0 + 1)..end.0] {
-        out.push(line.clone());
+    let mut out = Vec::with_capacity(end.0 - start.0 + 1);
+    let first_spans = pane.backend.line_char_spans(grid_line_of(start.0));
+    out.push(slice_grid_spans(&first_spans, start.1, usize::MAX));
+    for idx in (start.0 + 1)..end.0 {
+        out.push(pane.backend.line_text(grid_line_of(idx)));
     }
-    out.push(slice_chars(&lines[end.0], 0, end.1 + 1));
+    let last_spans = pane.backend.line_char_spans(grid_line_of(end.0));
+    out.push(slice_grid_spans(&last_spans, 0, end.1 + 1));
     out.join("\n")
 }
 
-fn word_bounds_at(line: &str, col: usize) -> (usize, usize) {
-    let chars: Vec<char> = line.chars().collect();
-    if chars.is_empty() {
+fn word_bounds_at(spans: &[GridCharSpan], col: u16) -> (u16, u16) {
+    let Some(idx) = spans
+        .iter()
+        .position(|s| col >= s.col_start && col < s.col_end)
+    else {
         return (col, col);
-    }
-    let idx = col.min(chars.len() - 1);
-    let is_word = |c: char| !c.is_whitespace() && !matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '"' | '\'' | ',' | ';');
-    let target_is_word = is_word(chars[idx]);
+    };
+    let is_word = |c: char| {
+        !c.is_whitespace()
+            && !matches!(
+                c,
+                '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '"' | '\'' | ',' | ';'
+            )
+    };
+    let target_is_word = is_word(spans[idx].ch);
     let mut start = idx;
-    while start > 0 && is_word(chars[start - 1]) == target_is_word {
+    while start > 0
+        && spans[start - 1].col_end == spans[start].col_start
+        && is_word(spans[start - 1].ch) == target_is_word
+    {
         start -= 1;
     }
     let mut end = idx;
-    while end + 1 < chars.len() && is_word(chars[end + 1]) == target_is_word {
+    while end + 1 < spans.len()
+        && spans[end].col_end == spans[end + 1].col_start
+        && is_word(spans[end + 1].ch) == target_is_word
+    {
         end += 1;
     }
-    (start, end)
+    (spans[start].col_start, spans[end].col_end.saturating_sub(1))
 }
 
 fn format_copied_text(text: String, trim_lines: bool) -> String {
@@ -5405,11 +5863,20 @@ fn format_copied_text(text: String, trim_lines: bool) -> String {
     text.lines().map(str::trim).collect::<Vec<_>>().join("\n")
 }
 
-fn slice_chars(s: &str, start: usize, end: usize) -> String {
-    s.chars()
-        .skip(start)
-        .take(end.saturating_sub(start))
-        .collect()
+fn slice_grid_spans(spans: &[GridCharSpan], start_col: usize, end_col_excl: usize) -> String {
+    if start_col >= end_col_excl {
+        return String::new();
+    }
+    let mut out = String::new();
+    for span in spans {
+        if (span.col_start as usize) >= end_col_excl {
+            break;
+        }
+        if (span.col_end as usize) > start_col {
+            out.push(span.ch);
+        }
+    }
+    out
 }
 
 pub fn base64_encode(input: &[u8]) -> String {
@@ -7251,5 +7718,770 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn closing_earlier_tab_keeps_active_tab_focused_and_cleans_copy_mode() {
+        let mut state = PaneoState::new(Config::default());
+        let size = Size { cols: 80, rows: 20 };
+        let (cid, sid, _, _) = state
+            .attach_client(Some("tabs".into()), true, size, None)
+            .unwrap();
+        let tab0_pane = state.sessions[&sid].tabs[0].active_pane;
+        let _ = state.execute_action(cid, Action::NewTab);
+        let _ = state.execute_action(cid, Action::NewTab);
+        // Switch to tab 1 (middle tab of 3).
+        let _ = state.execute_action(cid, Action::SelectTab(1));
+        let tab1_id = state.sessions[&sid].tabs[1].id;
+        assert_eq!(state.clients[&cid].active_tab, 1);
+
+        // Tab 0's pane exits in background -> tab 0 is removed; client must STAY on tab1_id!
+        let _ = state.handle_pane_exited(tab0_pane);
+        let cur_idx = state.clients[&cid].active_tab;
+        assert_eq!(cur_idx, 0);
+        assert_eq!(state.sessions[&sid].tabs[cur_idx].id, tab1_id);
+        assert_eq!(state.sessions[&sid].active_tab, 0);
+
+        // Entering copy mode on a pane that then exits must reset client back to Normal.
+        let tab1_pane = state.sessions[&sid].tabs[0].active_pane;
+        let _ = state.execute_action(cid, Action::EnterCopyMode);
+        assert!(matches!(state.clients[&cid].mode, ClientMode::CopyMode(_)));
+        let _ = state.handle_pane_exited(tab1_pane);
+        assert!(matches!(state.clients[&cid].mode, ClientMode::Normal));
+    }
+
+    #[test]
+    fn wide_char_selection_copy_mode_search_and_dynamic_key_labels() {
+        use paneo_protocol::KeyModifiers;
+
+        // 1. Wide-char selection and double-click map display columns accurately.
+        let mut state = PaneoState::new(Config::default());
+        let size = Size { cols: 40, rows: 10 };
+        let (cid, sid, _, _) = state
+            .attach_client(Some("wide".into()), true, size, None)
+            .unwrap();
+        let pid = state.sessions[&sid].tabs[0].active_pane;
+        // "✅ hello" -> cols 0..2 = ✅, col 2 = ' ', cols 3..8 = "hello"
+        state.feed_pty_output(pid, "✅ hello\r\n❯ target_word\r\n".as_bytes());
+
+        // Drag cols 3..=7 on screen row 1 (pane row 0) -> must copy "hello", not "llo".
+        state.handle_mouse(
+            cid,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                col: 3,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        state.handle_mouse(
+            cid,
+            MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                col: 7,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        let copy_eff = state.handle_mouse(
+            cid,
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                col: 7,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert!(copy_eff.iter().any(|e| matches!(
+            e,
+            CoreEffect::Passthrough {
+                event: PassthroughEvent::Osc52Clipboard { data_base64, .. },
+                ..
+            } if data_base64 == &base64_encode(b"hello")
+        )));
+
+        // Double-clicking col 5 ('l' in "hello" after wide "✅ ") copies "hello" with display-col bounds (3..=7).
+        let _ = state.handle_mouse(
+            cid,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                col: 5,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        let dbl_eff = state.handle_mouse(
+            cid,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                col: 5,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert!(dbl_eff.iter().any(|e| matches!(
+            e,
+            CoreEffect::Passthrough {
+                event: PassthroughEvent::Osc52Clipboard { data_base64, .. },
+                ..
+            } if data_base64 == &base64_encode(b"hello")
+        )));
+        let sel = state.clients[&cid].selection.as_ref().expect("double-click selection");
+        assert_eq!(sel.start.1, 3);
+        assert_eq!(sel.end.1, 7);
+
+        // Copy-mode search on UTF-8 prompt "❯ target_word" places cursor at visual col 2 (not byte 4)
+        // and never panics if cursor_row was out of bounds after a shrink.
+        let _ = state.execute_action(cid, Action::EnterCopyMode);
+        if let ClientMode::CopyMode(ref mut cm) = state.clients.get_mut(&cid).unwrap().mode {
+            cm.cursor_row = 50; // intentionally stale/oversized
+        }
+        let _ = state.handle_key(cid, parse_key("/").unwrap());
+        for ch in "target".chars() {
+            let _ = state.handle_key(cid, parse_key(&ch.to_string()).unwrap());
+        }
+        let _ = state.handle_key(cid, parse_key("enter").unwrap());
+        match &state.clients[&cid].mode {
+            ClientMode::CopyMode(cm) => {
+                assert_eq!(cm.cursor_row, 1);
+                assert_eq!(cm.cursor_col, 2, "expected display column 2 after '❯ '");
+            }
+            other => panic!("expected CopyMode, got {other:?}"),
+        }
+
+        // Kitty Shift+g (`Char('g')` + shift=true) jumps to bottom, and Ctrl+C exits copy mode.
+        let _ = state.handle_key(
+            cid,
+            KeyEvent {
+                code: KeyCode::Char('g'),
+                modifiers: KeyModifiers {
+                    shift: true,
+                    ..KeyModifiers::NONE
+                },
+            },
+        );
+        if let ClientMode::CopyMode(cm) = &state.clients[&cid].mode {
+            assert_eq!(cm.cursor_row, state.panes[&pid].backend.size().rows - 1);
+        } else {
+            panic!("expected CopyMode after Shift+g");
+        }
+        let _ = state.handle_key(cid, parse_key("ctrl+c").unwrap());
+        assert!(matches!(state.clients[&cid].mode, ClientMode::Normal));
+
+        // 2. Config panel toggling DirectChords ON under Tmux preset works live.
+        let tmux_cfg = Config::from_toml_str(
+            "[keys]\npreset = \"tmux\"\npassthrough_lock = \"f11\"\n",
+        )
+        .unwrap();
+        let mut tmux_state = PaneoState::new(tmux_cfg);
+        let (tcid, _, _, _) = tmux_state
+            .attach_client(Some("tm".into()), true, Size { cols: 90, rows: 20 }, None)
+            .unwrap();
+        assert!(!tmux_state.config.keys.direct_chords_enabled);
+        let _ = tmux_state.execute_action(tcid, Action::ToggleConfigPanel);
+        // Navigate to DirectChords and toggle it ON.
+        let direct_idx = crate::overlay::ConfigField::ALL
+            .iter()
+            .position(|&f| f == crate::overlay::ConfigField::DirectChords)
+            .unwrap();
+        if let ClientMode::ConfigPanel(ref mut panel) = tmux_state.clients.get_mut(&tcid).unwrap().mode {
+            panel.selected = direct_idx;
+        }
+        let _ = tmux_state.handle_key(tcid, parse_key("space").unwrap());
+        assert!(
+            tmux_state.config.keys.direct_chords_enabled,
+            "toggling DirectChords in Config Panel under Tmux preset must enable direct shortcuts live"
+        );
+        let _ = tmux_state.handle_key(tcid, parse_key("esc").unwrap());
+
+        // Lock with F11 -> status bar says F11, not F12.
+        let _ = tmux_state.handle_key(tcid, parse_key("f11").unwrap());
+        let lock_frame = tmux_state.render_client(tcid).unwrap();
+        let lock_bar: String = lock_frame.dirty_rows[0].cells.iter().map(|c| c.ch).collect();
+        assert!(lock_bar.contains("F11 to unlock"), "got: {lock_bar}");
+
+        // Unlock with F11, press Ctrl+b -> Which-Key popup shows tmux '%' for split right.
+        let _ = tmux_state.handle_key(tcid, parse_key("f11").unwrap());
+        let _ = tmux_state.handle_key(tcid, parse_key("ctrl+b").unwrap());
+        let wk_frame = tmux_state.render_client(tcid).unwrap();
+        let wk_text: String = wk_frame
+            .dirty_rows
+            .iter()
+            .map(|r| r.cells.iter().map(|c| c.ch).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            wk_text.contains(" %  split right"),
+            "expected tmux '%' hint in Which-Key: {wk_text}"
+        );
+    }
+
+    #[test]
+    fn modals_block_passthrough_lock_sanitize_paste_and_copymode_mouse_and_presets_behave() {
+        use paneo_config::KeyPreset;
+        use paneo_protocol::KeyModifiers;
+
+        let mut state = PaneoState::new(Config::default());
+        let size = Size { cols: 80, rows: 16 };
+        let (cid, sid, _, _) = state
+            .attach_client(Some("audit".into()), true, size, None)
+            .unwrap();
+        let pid0 = state.sessions[&sid].tabs[0].active_pane;
+        for i in 0..30 {
+            state.feed_pty_output(pid0, format!("line {i}\r\n").as_bytes());
+        }
+        let _ = state.execute_action(cid, Action::NewTab);
+        let _ = state.execute_action(cid, Action::SelectTab(0));
+        let _ = state.render_client(cid);
+
+        // 1. F12 (passthrough lock) must NOT interrupt ConfigPanel and leak preview changes;
+        //    Ctrl+C inside ConfigPanel reverts unsaved live preview edits and closes.
+        let _ = state.execute_action(cid, Action::ToggleConfigPanel);
+        let _ = state.handle_key(cid, parse_key("right").unwrap()); // theme -> dracula
+        assert_eq!(state.config.file.theme.preset, "dracula");
+        let _ = state.handle_key(cid, parse_key("f12").unwrap());
+        assert!(
+            matches!(state.clients[&cid].mode, ClientMode::ConfigPanel(_)),
+            "passthrough lock must not destroy open ConfigPanel"
+        );
+        let _ = state.handle_key(cid, parse_key("ctrl+c").unwrap());
+        assert!(matches!(state.clients[&cid].mode, ClientMode::Normal));
+        assert_eq!(
+            state.config.file.theme.preset, "adaptive",
+            "Ctrl+C in ConfigPanel must revert unsaved preview changes"
+        );
+
+        // 2. ConfigPanel cycling KeyPreset with custom leader preserves custom leader, while
+        //    default leader flips ctrl+space <-> ctrl+b cleanly across Paneo -> LeaderOnly -> Tmux -> Paneo.
+        let custom_cfg = Config::from_toml_str("[keys]\nleader = \"alt+space\"\n").unwrap();
+        let mut panel = ConfigPanelState::new(custom_cfg.file);
+        let preset_idx = crate::overlay::ConfigField::ALL
+            .iter()
+            .position(|&f| f == crate::overlay::ConfigField::KeyPreset)
+            .unwrap();
+        panel.selected = preset_idx;
+        panel.step_field(1); // LeaderOnly
+        assert_eq!(panel.draft.keys.preset, KeyPreset::LeaderOnly);
+        assert_eq!(panel.draft.keys.leader, "alt+space");
+        panel.step_field(1); // Tmux
+        assert_eq!(panel.draft.keys.preset, KeyPreset::Tmux);
+        assert_eq!(panel.draft.keys.leader, "alt+space");
+        panel.step_field(-1); // LeaderOnly
+        assert_eq!(panel.draft.keys.preset, KeyPreset::LeaderOnly);
+        assert_eq!(panel.draft.keys.leader, "alt+space");
+
+        let mut default_panel = ConfigPanelState::new(ConfigFile::default());
+        default_panel.selected = preset_idx;
+        default_panel.step_field(1); // LeaderOnly
+        assert_eq!(default_panel.draft.keys.leader, "ctrl+space");
+        default_panel.step_field(1); // Tmux
+        assert_eq!(default_panel.draft.keys.leader, "ctrl+b");
+        default_panel.step_field(-1); // LeaderOnly
+        assert_eq!(default_panel.draft.keys.leader, "ctrl+space");
+
+        // 3. CopyMode: F12 does not hijack CopyMode, Ctrl+j does not move cursor, paste works in
+        //    search without newlines, mouse scroll works, and clicking tab 2 exits CopyMode & resets scroll.
+        let _ = state.execute_action(cid, Action::EnterCopyMode);
+        let _ = state.handle_key(cid, parse_key("g").unwrap()); // top of history
+        assert!(state.panes[&pid0].backend.display_offset() > 0);
+        let _ = state.handle_key(cid, parse_key("f12").unwrap());
+        assert!(matches!(state.clients[&cid].mode, ClientMode::CopyMode(_)));
+
+        let row_before = match &state.clients[&cid].mode {
+            ClientMode::CopyMode(cm) => cm.cursor_row,
+            _ => unreachable!(),
+        };
+        let _ = state.handle_key(cid, parse_key("ctrl+j").unwrap());
+        if let ClientMode::CopyMode(cm) = &state.clients[&cid].mode {
+            assert_eq!(cm.cursor_row, row_before, "Ctrl+j must not trigger plain 'j'");
+        }
+
+        // Paste into CopyMode search strips control chars / newlines.
+        let _ = state.handle_key(cid, parse_key("/").unwrap());
+        let _ = state.handle_paste(cid, "line\n 5\r\n".into());
+        if let ClientMode::CopyMode(cm) = &state.clients[&cid].mode {
+            assert_eq!(cm.search_input.as_deref(), Some("line 5"));
+        }
+        let _ = state.handle_key(cid, parse_key("esc").unwrap());
+
+        // Mouse scroll in CopyMode scrolls pane without exiting CopyMode.
+        let off_before = state.panes[&pid0].backend.display_offset();
+        let _ = state.handle_mouse(
+            cid,
+            MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                col: 5,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert!(matches!(state.clients[&cid].mode, ClientMode::CopyMode(_)));
+        assert!(state.panes[&pid0].backend.display_offset() < off_before);
+
+        // Clicking tab 2 in status bar exits CopyMode, resets tab 1 scroll, and switches to tab 2.
+        let tab2_hb = state.clients[&cid]
+            .tab_hitboxes
+            .iter()
+            .find(|h| h.tab_index == 1)
+            .copied()
+            .expect("tab 2 hitbox");
+        let _ = state.handle_mouse(
+            cid,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                col: tab2_hb.x_start,
+                row: tab2_hb.row,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert!(matches!(state.clients[&cid].mode, ClientMode::Normal));
+        assert_eq!(state.clients[&cid].active_tab, 1);
+        assert_eq!(state.panes[&pid0].backend.display_offset(), 0);
+
+        // 4. Pasting multi-line text into CommandPalette strips newlines.
+        let _ = state.execute_action(cid, Action::ToggleCommandPalette);
+        let _ = state.handle_paste(cid, "split\nright\r\n".into());
+        if let ClientMode::CommandPalette(p) = &state.clients[&cid].mode {
+            assert_eq!(p.query, "splitright");
+        } else {
+            panic!("expected CommandPalette");
+        }
+    }
+
+    #[test]
+    fn grid_exact_spans_drive_selection_word_bounds_and_copy_mode_search() {
+        use paneo_vt::{LinkMatch, TerminalModes, TerminalSnapshot};
+
+        // Custom backend whose grid assigns 2 columns to '★' (whereas unicode-width reports 1),
+        // proving selection, word bounds, and search jumps obey TerminalBackend grid spans directly.
+        struct CustomSpanBackend {
+            size: Size,
+            spans: Vec<GridCharSpan>,
+        }
+
+        impl TerminalBackend for CustomSpanBackend {
+            fn feed(&mut self, _bytes: &[u8]) -> Vec<VtEvent> {
+                Vec::new()
+            }
+            fn resize(&mut self, size: Size) {
+                self.size = size;
+            }
+            fn size(&self) -> Size {
+                self.size
+            }
+            fn snapshot(&self) -> TerminalSnapshot {
+                TerminalSnapshot {
+                    cols: self.size.cols,
+                    rows: self.size.rows,
+                    cells: vec![Cell::default(); (self.size.cols * self.size.rows) as usize],
+                    hyperlinks: Vec::new(),
+                    cursor: CursorState::default(),
+                    scroll_offset: 0,
+                    history_lines: 0,
+                }
+            }
+            fn modes(&self) -> TerminalModes {
+                TerminalModes::default()
+            }
+            fn scroll_display(&mut self, _delta: i32) {}
+            fn reset_scroll(&mut self) {}
+            fn history_lines(&self) -> usize {
+                0
+            }
+            fn display_offset(&self) -> usize {
+                0
+            }
+            fn title(&self) -> Option<&str> {
+                None
+            }
+            fn cwd(&self) -> Option<&str> {
+                None
+            }
+            fn last_command_output(&self) -> Option<&str> {
+                None
+            }
+            fn prompt_history_lines(&self) -> &[i64] {
+                &[]
+            }
+            fn line_text(&self, grid_line: i32) -> String {
+                if grid_line == 0 {
+                    self.spans.iter().map(|s| s.ch).collect()
+                } else {
+                    String::new()
+                }
+            }
+            fn line_char_spans(&self, grid_line: i32) -> Vec<GridCharSpan> {
+                if grid_line == 0 {
+                    self.spans.clone()
+                } else {
+                    Vec::new()
+                }
+            }
+            fn all_lines_text(&self) -> Vec<String> {
+                (0..self.size.rows as i32)
+                    .map(|l| self.line_text(l))
+                    .collect()
+            }
+            fn link_at(&self, _col: u16, _row: u16) -> Option<LinkMatch> {
+                None
+            }
+            fn first_link_on_row(&self, _row: u16) -> Option<LinkMatch> {
+                None
+            }
+            fn export_ansi_replay(&self) -> Vec<u8> {
+                Vec::new()
+            }
+        }
+
+        // Row 0: "★" at cols 0..2, " " at col 2..3, "target" at cols 3..9.
+        // unicode-width("★") == 1 would have wrongly put "target" at col 2..8!
+        let spans = vec![
+            GridCharSpan { ch: '★', col_start: 0, col_end: 2 },
+            GridCharSpan { ch: ' ', col_start: 2, col_end: 3 },
+            GridCharSpan { ch: 't', col_start: 3, col_end: 4 },
+            GridCharSpan { ch: 'a', col_start: 4, col_end: 5 },
+            GridCharSpan { ch: 'r', col_start: 5, col_end: 6 },
+            GridCharSpan { ch: 'g', col_start: 6, col_end: 7 },
+            GridCharSpan { ch: 'e', col_start: 7, col_end: 8 },
+            GridCharSpan { ch: 't', col_start: 8, col_end: 9 },
+        ];
+        let mut pane = Pane {
+            id: 1,
+            backend: Box::new(CustomSpanBackend {
+                size: Size { cols: 20, rows: 4 },
+                spans: spans.clone(),
+            }),
+            title: None,
+            cwd: None,
+            cwd_pinned: false,
+            pinned_proc_cwd: None,
+            has_bell: false,
+            exited: false,
+        };
+
+        // Selection starting at exact grid col 3..=8 extracts "target" (not "arget").
+        assert_eq!(extract_abs_range(&pane, (0, 3), (0, 8)), "target");
+        // Selection hitting spacer col 1 still includes '★'.
+        assert_eq!(extract_abs_range(&pane, (0, 1), (0, 1)), "★");
+        // Word bounds at col 5 land on exact grid cols (3, 8).
+        assert_eq!(word_bounds_at(&spans, 5), (3, 8));
+        // Word bounds on spacer col 1 land on '★' at cols (0, 1).
+        assert_eq!(word_bounds_at(&spans, 1), (0, 1));
+        // Copy-mode search for "target" jumps to exact grid col 3 (not unicode-width col 2).
+        let mut cm = CopyModeState {
+            cursor_col: 0,
+            cursor_row: 1,
+            anchor: None,
+            search_input: None,
+            last_search: None,
+        };
+        jump_to_search_match(&mut pane, &mut cm, "target", false);
+        assert_eq!(cm.cursor_row, 0);
+        assert_eq!(cm.cursor_col, 3);
+    }
+
+    #[test]
+    fn mouse_in_leader_mode_cancels_leader_and_passthrough_locked_forwards_all_pane_mouse() {
+        use paneo_protocol::KeyModifiers;
+
+        // Use LeaderOnly config so leader key enters ClientMode::Leader (not CommandPalette).
+        let mut cfg = Config::default();
+        cfg.keys.leader_opens_palette = false;
+        let mut state = PaneoState::new(cfg);
+        let size = Size { cols: 80, rows: 24 };
+        let (cid, sid, _, _) = state.attach_client(None, true, size, None).unwrap();
+
+        // Split right and add a second tab so we have dividers, 2 panes, and 2 tabs in status bar.
+        let _ = state.execute_action(cid, Action::SplitRight);
+        let _ = state.execute_action(cid, Action::NewTab);
+        let _ = state.execute_action(cid, Action::SelectTab(0));
+        let _ = state.render_client_if_changed(cid);
+
+        // 1. Clicking mouse while in ClientMode::Leader cancels Leader mode so next key goes to PTY.
+        let _ = state.handle_key(cid, parse_key("ctrl+space").unwrap());
+        assert!(matches!(state.clients[&cid].mode, ClientMode::Leader));
+        let _ = state.handle_mouse(
+            cid,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                col: 5,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert!(matches!(state.clients[&cid].mode, ClientMode::Normal));
+        let key_eff = state.handle_key(cid, parse_key("d").unwrap());
+        assert!(
+            key_eff.iter().any(|e| matches!(e, CoreEffect::WritePty { bytes, .. } if bytes == b"d")),
+            "after mouse click cancelled Leader mode, pressing 'd' must forward to PTY instead of Detach: {key_eff:?}"
+        );
+
+        // 2. Enable SGR mouse reporting + write a clickable URL inside the focused tiled pane, then lock.
+        let pid1 = state.focused_pane_for_client(cid).unwrap();
+        let _ = state.feed_pty_output(pid1, b"\x1b[?1000h\x1b[?1006hhttps://example.com\r\n");
+        let work = workspace_rect(size, state.config.general.status_bar);
+        let pid1_rect = state
+            .visible_tiled_rects(sid, 0, work)
+            .into_iter()
+            .find(|(id, _)| *id == pid1)
+            .map(|(_, r)| state.tiled_inner_rect(r))
+            .expect("focused pane rect");
+        let _ = state.execute_action(cid, Action::TogglePassthroughLock);
+        assert!(matches!(
+            state.clients[&cid].mode,
+            ClientMode::PassthroughLocked
+        ));
+
+        let ctrl = KeyModifiers {
+            ctrl: true,
+            ..KeyModifiers::NONE
+        };
+
+        // 2a. Ctrl+Hover over the URL must NOT set hovered_link while locked.
+        let _ = state.handle_mouse(
+            cid,
+            MouseEvent {
+                kind: MouseEventKind::Moved,
+                col: pid1_rect.x + 5,
+                row: pid1_rect.y,
+                modifiers: ctrl,
+            },
+        );
+        assert!(state.clients[&cid].hovered_link.is_none());
+
+        // 2b. Ctrl+LeftClick on the tiled pane must forward to inner PTY, NOT start MovePane/ClickLink.
+        let eff = state.handle_mouse(
+            cid,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                col: pid1_rect.x + 5,
+                row: pid1_rect.y,
+                modifiers: ctrl,
+            },
+        );
+        assert!(state.clients[&cid].drag.is_none());
+        assert!(
+            eff.iter().any(|e| matches!(e, CoreEffect::WritePty { pane_id, .. } if *pane_id == pid1)),
+            "expected Ctrl+Click in PassthroughLocked to forward to PTY, got {eff:?}"
+        );
+        assert!(
+            !eff.iter()
+                .any(|e| matches!(e, CoreEffect::Passthrough { event: PassthroughEvent::OpenUrl(_), .. })),
+            "must not open link externally while PassthroughLocked"
+        );
+
+        // 2c. Clicking the divider between tiled panes must NOT grab/resize it while locked.
+        let divs = state.sessions[&sid].tabs[0]
+            .layout
+            .compute_dividers(work, state.tiled_gap());
+        assert!(!divs.is_empty());
+        let div = &divs[0];
+        let (div_col, div_row) = match div.axis {
+            SplitAxis::Vertical => (div.seam, div.span_start),
+            SplitAxis::Horizontal => (div.span_start, div.seam),
+        };
+        let _ = state.handle_mouse(
+            cid,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                col: div_col,
+                row: div_row,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert!(
+            state.clients[&cid].drag.is_none(),
+            "divider click must not start ResizeDivider in PassthroughLocked"
+        );
+
+        // 2d. Clicking tab 2 or double-clicking session title in status bar must be ignored while locked.
+        let tab2 = state.clients[&cid]
+            .tab_hitboxes
+            .iter()
+            .find(|h| h.tab_index == 1)
+            .copied()
+            .expect("tab 2 hitbox");
+        let _ = state.handle_mouse(
+            cid,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                col: tab2.x_start,
+                row: tab2.row,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert_eq!(
+            state.clients[&cid].active_tab, 0,
+            "status bar tab click must not switch tabs in PassthroughLocked"
+        );
+        if let Some(shb) = state.clients[&cid].session_hitbox {
+            for _ in 0..2 {
+                let _ = state.handle_mouse(
+                    cid,
+                    MouseEvent {
+                        kind: MouseEventKind::Down(MouseButton::Left),
+                        col: shb.x,
+                        row: shb.y,
+                        modifiers: KeyModifiers::NONE,
+                    },
+                );
+            }
+            assert!(matches!(
+                state.clients[&cid].mode,
+                ClientMode::PassthroughLocked
+            ));
+        }
+
+        // 2e. Floating pane Ctrl+Click in PassthroughLocked forwards to float PTY instead of MoveFloat.
+        let _ = state.execute_action(cid, Action::TogglePassthroughLock);
+        let _ = state.execute_action(cid, Action::ToggleFloat);
+        let fp_id = state.focused_pane_for_client(cid).unwrap();
+        let _ = state.feed_pty_output(fp_id, b"\x1b[?1002h\x1b[?1006h");
+        // Simulate an active selection drag existing before locking passthrough.
+        state.clients.get_mut(&cid).unwrap().selection = Some(MouseSelection {
+            pane_id: fp_id,
+            inner_rect: work,
+            start: (0, 0),
+            end: (0, 3),
+            active_drag: true,
+            multi_click: false,
+        });
+        let _ = state.execute_action(cid, Action::TogglePassthroughLock);
+        assert!(
+            state.clients[&cid].selection.is_none(),
+            "entering PassthroughLocked must clear active mouse selection"
+        );
+        let frect = positioned_float_rect(
+            work,
+            state.config.general.float_width_percent,
+            state.config.general.float_height_percent,
+            (0, 0),
+        );
+        let inner = frect.inner(1);
+        let float_eff = state.handle_mouse(
+            cid,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                col: inner.x + 1,
+                row: inner.y + 1,
+                modifiers: ctrl,
+            },
+        );
+        assert!(state.clients[&cid].drag.is_none());
+        assert!(
+            float_eff
+                .iter()
+                .any(|e| matches!(e, CoreEffect::WritePty { pane_id, .. } if *pane_id == fp_id)),
+            "expected Ctrl+Click on floating pane in PassthroughLocked to forward to float PTY, got {float_eff:?}"
+        );
+        let drag_eff = state.handle_mouse(
+            cid,
+            MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                col: inner.x + 3,
+                row: inner.y + 1,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert!(
+            drag_eff
+                .iter()
+                .any(|e| matches!(e, CoreEffect::WritePty { pane_id, .. } if *pane_id == fp_id)),
+            "expected mouse drag on floating pane in PassthroughLocked to forward to float PTY, got {drag_eff:?}"
+        );
+    }
+
+    #[test]
+    fn double_click_word_selection_handles_cjk_wide_chars_and_wrapped_leading_spacers() {
+        use paneo_protocol::KeyModifiers;
+
+        let mut cfg = Config::default();
+        cfg.general.status_bar = paneo_config::StatusBarPosition::Hidden;
+        let mut state = PaneoState::new(cfg);
+        let size = Size { cols: 12, rows: 4 };
+        let (cid, _, _, _) = state.attach_client(None, true, size, None).unwrap();
+        let pid = state.focused_pane_for_client(cid).unwrap();
+
+        // Row 0: "hi 中文 ok" -> "hi" (0..2), ' ' (2..3), '中' (3..5), '文' (5..7), ' ' (7..8), "ok" (8..10)
+        // Row 1: 11 ASCII chars + '字' -> '字' wraps to Row 2 col 0..2 with LEADING_WIDE_CHAR_SPACER at Row 1 col 11.
+        let _ = state.feed_pty_output(pid, "hi 中文 ok\r\n12345678901字tail".as_bytes());
+
+        let extract_clip = |effects: &[CoreEffect]| -> Option<String> {
+            effects.iter().find_map(|e| match e {
+                CoreEffect::Passthrough {
+                    event: PassthroughEvent::Osc52Clipboard { data_base64, .. },
+                    ..
+                } => base64_decode(data_base64).and_then(|b| String::from_utf8(b).ok()),
+                _ => None,
+            })
+        };
+
+        // Double-click on the second cell (col 4, WIDE_CHAR_SPACER) of '中' selects the full CJK word "中文".
+        let click = |col: u16, row: u16| MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        let _ = state.handle_mouse(cid, click(4, 0));
+        let eff_cjk = state.handle_mouse(cid, click(4, 0));
+        assert_eq!(extract_clip(&eff_cjk).as_deref(), Some("中文"));
+
+        // Clear click tracker by clicking another row, then double-click col 1 (spacer half of wrapped '字') on row 2.
+        let _ = state.handle_mouse(cid, click(1, 2));
+        let eff_wrap = state.handle_mouse(cid, click(1, 2));
+        assert_eq!(extract_clip(&eff_wrap).as_deref(), Some("字tail"));
+
+        // Double-click row 1 col 9 selects "12345678901" cleanly without corrupting the trailing spacer col 11.
+        let _ = state.handle_mouse(cid, click(9, 1));
+        let eff_row1 = state.handle_mouse(cid, click(9, 1));
+        assert_eq!(extract_clip(&eff_row1).as_deref(), Some("12345678901"));
+    }
+
+    #[test]
+    fn from_snapshot_hardens_next_ids_strictly_above_restored_ids() {
+        let mut state = PaneoState::new(Config::default());
+        let size = Size { cols: 80, rows: 24 };
+        let (cid, _, _, _) = state.attach_client(None, true, size, None).unwrap();
+        let _ = state.execute_action(cid, Action::SplitRight);
+        let _ = state.execute_action(cid, Action::NewTab);
+
+        let mut snap = state.export_snapshot();
+        // Simulate corrupt/stale snapshot counters lower than existing restored IDs,
+        // plus duplicate session_order entries and a higher zoomed_pane ID.
+        snap.next_session_id = 0;
+        snap.next_tab_id = 1;
+        snap.next_pane_id = 1;
+        snap.next_client_id = 0;
+        if let Some(&first_sid) = snap.session_order.first() {
+            snap.session_order.push(first_sid);
+        }
+        if let Some(first_tab) = snap.sessions.first_mut().and_then(|s| s.tabs.first_mut()) {
+            first_tab.zoomed_pane = Some(99);
+        }
+        let max_sid = snap.sessions.iter().map(|s| s.id).max().unwrap();
+        let max_tid = snap
+            .sessions
+            .iter()
+            .flat_map(|s| s.tabs.iter().map(|t| t.id))
+            .max()
+            .unwrap();
+        let max_pid = snap.panes.iter().map(|p| p.id).max().unwrap().max(99);
+
+        let mut restored = PaneoState::from_snapshot(Config::default(), snap);
+        assert!(restored.next_session_id > max_sid);
+        assert!(restored.next_tab_id > max_tid);
+        assert!(restored.next_pane_id > max_pid);
+        assert!(restored.next_client_id >= 1);
+        assert_eq!(
+            restored.session_order.len(),
+            restored.sessions.len(),
+            "duplicate session_order entries must be deduplicated"
+        );
+
+        let existing_panes = restored.panes.len();
+        let (new_sid, _) = restored.create_session(Some("fresh".into()), size, None);
+        assert!(new_sid > max_sid);
+        assert_eq!(restored.panes.len(), existing_panes + 1);
     }
 }

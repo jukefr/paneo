@@ -2,7 +2,8 @@ use std::collections::HashMap;
 
 use paneo_config::{BorderChars, BorderStyle, Config, PaneFrames, ResolvedTheme, StatusBarPosition};
 use paneo_protocol::{
-    Cell, Color, CursorShape, CursorState, Direction, PaneId, Rect, Size, SplitAxis, cell_flags,
+    Action, Cell, Color, CursorShape, CursorState, Direction, PaneId, Rect, Size, SplitAxis,
+    cell_flags,
 };
 use paneo_vt::TerminalSnapshot;
 use unicode_width::UnicodeWidthChar;
@@ -424,6 +425,7 @@ pub fn compose_frame(ctx: ComposeContext<'_>) -> ComposedFrame {
             ctx.active_pane_label.as_deref(),
             &ctx.config.keys.leader_label,
             ctx.config.keys.leader_opens_palette,
+            &ctx.config.keys.passthrough_lock_label,
             ctx.is_recording,
             &mut tab_hitboxes,
             &mut session_hitbox,
@@ -508,6 +510,7 @@ pub fn compose_frame(ctx: ComposeContext<'_>) -> ComposedFrame {
                 panel,
                 theme,
                 border_chars,
+                &ctx.config.keys.leader_label,
                 &mut cursor,
                 &mut config_hitboxes,
             );
@@ -577,7 +580,7 @@ fn draw_pane_frameless(
     };
 
     if let Some((text, fg, bg)) = pill {
-        let w = text.chars().count() as u16;
+        let w = display_width(&text) as u16;
         if rect.cols >= w {
             canvas.draw_text(
                 rect.x + rect.cols - w,
@@ -595,7 +598,9 @@ fn draw_pane_frameless(
         && let Some(query) = &cm.search_input
         && rect.cols > 4
     {
-        let prompt = format!(" /{query} ");
+        let max_query_w = (rect.cols as usize).saturating_sub(3);
+        let shown = tail_for_width(query, max_query_w);
+        let prompt = format!(" /{shown} ");
         canvas.draw_text(
             rect.x,
             rect.y + rect.rows - 1,
@@ -684,8 +689,10 @@ fn draw_pane_boxed(
         && let Some(query) = &cm.search_input
         && rect.cols > 6
     {
-        let prompt = format!(" /{query} ");
         let max_w = rect.cols.saturating_sub(4);
+        let max_query_w = (max_w as usize).saturating_sub(3);
+        let shown = tail_for_width(query, max_query_w);
+        let prompt = format!(" /{shown} ");
         canvas.draw_text(
             rect.x + 2,
             rect.y + rect.rows - 1,
@@ -709,12 +716,26 @@ fn blit_pane_cells(
     theme: &ResolvedTheme,
 ) {
     let snap = &pane.snapshot;
-    let copy_rows = target.rows.min(snap.rows);
-    let copy_cols = target.cols.min(snap.cols);
+    let copy_rows = target
+        .rows
+        .min(snap.rows)
+        .min(canvas.rows.saturating_sub(target.y));
+    let copy_cols = target
+        .cols
+        .min(snap.cols)
+        .min(canvas.cols.saturating_sub(target.x));
     for y in 0..copy_rows {
         for x in 0..copy_cols {
             let src_idx = (y as usize) * (snap.cols as usize) + (x as usize);
             let mut cell = snap.cells[src_idx];
+
+            // Never copy a wide glyph whose trailing spacer is clipped off at the right edge of
+            // the pane (or an orphaned spacer at col 0), or it will overwrite adjacent borders.
+            if (x + 1 == copy_cols && (cell.flags & cell_flags::WIDE_CHAR) != 0)
+                || (x == 0 && (cell.flags & cell_flags::WIDE_CHAR_SPACER) != 0)
+            {
+                cell = Cell::blank(cell.fg, cell.bg);
+            }
 
             if cell.hyperlink != 0 {
                 cell.hyperlink = snap
@@ -929,7 +950,7 @@ fn draw_pane_drop_preview(
     }
 
     // Centered high-contrast action badge.
-    let label_w = label.chars().count() as u16;
+    let label_w = display_width(label) as u16;
     if rect.cols >= 4 && rect.rows >= 3 {
         let bx = rect.x + rect.cols.saturating_sub(label_w.min(rect.cols - 2)) / 2;
         let by = rect.y + rect.rows / 2;
@@ -990,6 +1011,7 @@ fn draw_status_bar(
     active_pane_label: Option<&str>,
     leader_label: &str,
     leader_opens_palette: bool,
+    passthrough_lock_label: &str,
     is_recording: bool,
     tab_hitboxes: &mut Vec<TabHitbox>,
     session_hitbox: &mut Option<Rect>,
@@ -1087,7 +1109,7 @@ fn draw_status_bar(
         } else {
             "menu"
         };
-        let hint_w = format!(" {leader_label} {cmd_word} ").chars().count() as u16;
+        let hint_w = display_width(&format!(" {leader_label} {cmd_word} ")) as u16;
         hint_w.min(cols / 2)
     };
     let tab_budget = cols.saturating_sub(min_right_reserve + 1);
@@ -1127,14 +1149,14 @@ fn draw_status_bar(
     let avail_right = cols.saturating_sub(x.saturating_add(1)) as usize;
     let right_text = if let Some(msg) = toast {
         let full = format!(" {msg} ");
-        if full.chars().count() <= avail_right {
+        if display_width(&full) <= avail_right {
             full
         } else {
             format!(" {} ", truncate_str(msg, avail_right.saturating_sub(2)))
         }
     } else if let Some(url) = hovered_url {
         let prefix = " ↗ ";
-        let budget = avail_right.saturating_sub(prefix.chars().count() + 1);
+        let budget = avail_right.saturating_sub(display_width(prefix) + 1);
         if budget > 0 {
             format!("{prefix}{} ", truncate_str(url, budget))
         } else {
@@ -1142,7 +1164,9 @@ fn draw_status_bar(
         }
     } else {
         match mode {
-            ClientMode::PassthroughLocked => " LOCKED · F12 to unlock ".to_string(),
+            ClientMode::PassthroughLocked => {
+                format!(" LOCKED · {passthrough_lock_label} to unlock ")
+            }
             ClientMode::CopyMode(_) => {
                 " ↑↓←→ move · Space select · Enter copy · o open link · / search · Esc exit "
                     .to_string()
@@ -1154,7 +1178,7 @@ fn draw_status_bar(
                     "menu"
                 };
                 let suffix = format!(" · {leader_label} {cmd_word} ");
-                let suffix_w = suffix.chars().count();
+                let suffix_w = display_width(&suffix);
                 if let Some(label) = active_pane_label
                     && avail_right > suffix_w + 5
                 {
@@ -1169,7 +1193,7 @@ fn draw_status_bar(
             }
         }
     };
-    let right_w = right_text.chars().count().min(avail_right) as u16;
+    let right_w = display_width(&right_text).min(avail_right) as u16;
 
     // Draw right text.
     if right_w > 0 && cols >= right_w {
@@ -1197,20 +1221,24 @@ fn draw_which_key(
         return;
     }
     let theme = &config.theme;
-    let hints: [(&str, &str); 12] = [
-        ("v", "split right"),
-        ("s", "split down"),
-        ("f", "float pane"),
-        ("z", "zoom pane"),
-        ("p", "palette"),
-        ("w", "sessions"),
-        (",", "config"),
-        ("t", "new tab"),
-        ("[", "copy mode"),
-        ("y", "yank last cmd"),
-        ("g", "lock keys"),
-        ("d", "detach"),
+    let curated: [(Action, &str); 12] = [
+        (Action::SplitRight, "split right"),
+        (Action::SplitDown, "split down"),
+        (Action::ToggleFloat, "float pane"),
+        (Action::ToggleZoom, "zoom pane"),
+        (Action::ToggleCommandPalette, "palette"),
+        (Action::ToggleSessionSwitcher, "sessions"),
+        (Action::ToggleConfigPanel, "config"),
+        (Action::NewTab, "new tab"),
+        (Action::EnterCopyMode, "copy mode"),
+        (Action::YankLastCommandOutput, "yank last cmd"),
+        (Action::TogglePassthroughLock, "lock keys"),
+        (Action::Detach, "detach"),
     ];
+    let hints: Vec<(&str, &str)> = curated
+        .iter()
+        .filter_map(|(act, desc)| config.keys.leader_key_for(act).map(|k| (k, *desc)))
+        .collect();
 
     let card_cols = work.cols.min(76);
     let card_rows = 5u16.min(work.rows);
@@ -1331,11 +1359,13 @@ fn draw_command_palette(
         );
         0
     } else {
+        let query_budget = inner.cols.saturating_sub(prompt_w + 1) as usize;
+        let visible_query = tail_for_width(&palette.query, query_budget);
         canvas.draw_text(
             inner.x + prompt_w,
             inner.y,
             inner.cols.saturating_sub(prompt_w),
-            &palette.query,
+            &visible_query,
             theme.overlay_fg,
             theme.overlay_bg,
             0,
@@ -1381,8 +1411,8 @@ fn draw_command_palette(
         theme.overlay_bg,
         cell_flags::BOLD,
     );
-    let hr_w = hdr_right.chars().count() as u16;
-    if inner.cols > hr_w + hdr_left.len() as u16 + 3 {
+    let hr_w = display_width(&hdr_right) as u16;
+    if inner.cols > hr_w + display_width(&hdr_left) as u16 + 3 {
         canvas.draw_text(
             inner.x + inner.cols - hr_w - 1,
             header_y,
@@ -1441,7 +1471,7 @@ fn draw_command_palette(
         );
         let prefix = if selected { "▸ " } else { "  " };
         let pw = canvas.draw_text(inner.x, ry, inner.cols, prefix, prefix_fg, bg, flags);
-        let hint_len = item.key_hint.chars().count() as u16;
+        let hint_len = display_width(&item.key_hint) as u16;
         let label_budget = inner.cols.saturating_sub(pw + hint_len + 2);
         canvas.draw_text(inner.x + pw, ry, label_budget, &item.label, fg, bg, flags);
         if hint_len > 0 && inner.cols > hint_len + 2 {
@@ -1551,11 +1581,13 @@ fn draw_session_switcher(
         theme.overlay_bg,
         cell_flags::BOLD,
     );
+    let query_budget = inner.cols.saturating_sub(prompt_w + 1) as usize;
+    let visible_query = tail_for_width(&switcher.query, query_budget);
     let query_w = canvas.draw_text(
         inner.x + prompt_w,
         inner.y,
         inner.cols.saturating_sub(prompt_w),
-        &switcher.query,
+        &visible_query,
         theme.overlay_fg,
         theme.overlay_bg,
         0,
@@ -1598,7 +1630,7 @@ fn draw_session_switcher(
         ));
     }
 
-    let scroll_start = if switcher.selected >= list_rows {
+    let scroll_start = if list_rows > 0 && switcher.selected >= list_rows {
         switcher.selected + 1 - list_rows
     } else {
         0
@@ -1642,7 +1674,7 @@ fn draw_session_switcher(
         );
         let prefix = if selected { "▸ " } else { "  " };
         let pw = canvas.draw_text(inner.x, ry, inner.cols, prefix, prefix_fg, bg, flags);
-        let meta_w = meta.chars().count() as u16;
+        let meta_w = display_width(meta) as u16;
         canvas.draw_text(
             inner.x + pw,
             ry,
@@ -1727,19 +1759,7 @@ fn draw_rename_modal(
         cell_flags::BOLD,
     );
     let input_budget = inner.cols.saturating_sub(prompt_w + 1) as usize;
-    let visible_input = if input.chars().count() > input_budget && input_budget > 1 {
-        let tail: String = input
-            .chars()
-            .rev()
-            .take(input_budget - 1)
-            .collect::<String>()
-            .chars()
-            .rev()
-            .collect();
-        format!("…{tail}")
-    } else {
-        input.to_string()
-    };
+    let visible_input = tail_for_width(input, input_budget);
     let input_w = canvas.draw_text(
         inner.x + prompt_w,
         inner.y,
@@ -1839,21 +1859,12 @@ fn draw_cwd_modal(
         cell_flags::BOLD,
     );
     let input_budget = inner.cols.saturating_sub(prompt_w + 1) as usize;
-    let input_len = cwd_state.input.chars().count();
-    let (visible_input, show_ghost) = if input_len > input_budget && input_budget > 1 {
-        let tail: String = cwd_state
-            .input
-            .chars()
-            .rev()
-            .take(input_budget - 1)
-            .collect::<String>()
-            .chars()
-            .rev()
-            .collect();
-        (format!("…{tail}"), false)
-    } else {
-        (cwd_state.input.clone(), true)
-    };
+    let (visible_input, show_ghost) =
+        if display_width(&cwd_state.input) > input_budget && input_budget > 1 {
+            (tail_for_width(&cwd_state.input, input_budget), false)
+        } else {
+            (cwd_state.input.clone(), true)
+        };
     let input_w = canvas.draw_text(
         inner.x + prompt_w,
         inner.y,
@@ -1910,7 +1921,7 @@ fn draw_cwd_modal(
         );
     } else {
         let focus_idx = cwd_state.selected.unwrap_or(0);
-        let scroll_start = if focus_idx >= list_rows {
+        let scroll_start = if list_rows > 0 && focus_idx >= list_rows {
             focus_idx + 1 - list_rows
         } else {
             0
@@ -1970,7 +1981,7 @@ fn draw_cwd_modal(
                     _ => "session".to_string(),
                 },
             };
-            let meta_w = meta.chars().count() as u16;
+            let meta_w = display_width(&meta) as u16;
             let path_budget = inner.cols.saturating_sub(pw + meta_w + 3);
             let display_path = truncate_status_label(&item.path, path_budget as usize);
             canvas.draw_text(
@@ -2043,12 +2054,14 @@ enum PanelRow {
     Field(usize, ConfigField),
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_config_panel(
     canvas: &mut Canvas,
     work: Rect,
     panel: &ConfigPanelState,
     theme: &ResolvedTheme,
     border_chars: BorderChars,
+    leader_label: &str,
     cursor_out: &mut CursorState,
     hitboxes: &mut ConfigPanelHitboxes,
 ) {
@@ -2108,11 +2121,13 @@ fn draw_config_panel(
             theme.overlay_bg,
             cell_flags::BOLD,
         );
+        let wizard_keys_hint =
+            format!("{leader_label} opens Command Palette · Alt+Shift+, reopens Config");
         canvas.draw_text(
             inner.x + 1,
             inner.y + 1,
             inner.cols.saturating_sub(2),
-            "Ctrl+Space opens Command Palette · Alt+Shift+, reopens Config",
+            &wizard_keys_hint,
             theme.status_muted,
             theme.overlay_bg,
             0,
@@ -2221,8 +2236,10 @@ fn draw_config_panel(
                 let is_editing = is_sel && panel.editing_text.is_some();
                 let formatted = panel.format_value(*field);
                 let bool_is_on = field.is_bool() && formatted.starts_with('●');
+                let max_val_cols = (inner.cols / 2) as usize;
                 let value_text = if let Some(buf) = panel.editing_text.as_ref().filter(|_| is_sel) {
-                    format!(" {buf} ")
+                    let vis_buf = tail_for_width(buf, max_val_cols.saturating_sub(2));
+                    format!(" {vis_buf} ")
                 } else if field.is_bool() || field.is_text() {
                     formatted
                 } else if is_sel {
@@ -2253,7 +2270,7 @@ fn draw_config_panel(
                     (theme.overlay_fg, row_bg, 0)
                 };
 
-                let val_w = value_text.chars().count().min((inner.cols / 2) as usize) as u16;
+                let val_w = display_width(&value_text).min((inner.cols / 2) as usize) as u16;
                 let label_budget = inner.cols.saturating_sub(pw + val_w + 3);
                 canvas.draw_text(
                     inner.x + pw,
@@ -2635,27 +2652,35 @@ fn draw_update_prompt(
             );
             row += 1;
 
-            // Wrap error text across available lines cleanly.
+            // Wrap error text across available lines by display width, respecting newlines.
             let max_w = content_w.max(1) as usize;
-            let mut remaining = message.as_str();
-            while !remaining.is_empty() && row < div_y {
-                let take = remaining
-                    .char_indices()
-                    .nth(max_w)
-                    .map(|(i, _)| i)
-                    .unwrap_or(remaining.len());
-                let chunk = &remaining[..take];
-                canvas.draw_text(
-                    pad_x,
-                    row,
-                    content_w,
-                    chunk,
-                    theme.overlay_fg,
-                    theme.overlay_bg,
-                    0,
-                );
-                remaining = &remaining[take..];
-                row += 1;
+            'wrap_err: for raw_line in message.lines() {
+                let mut remaining = raw_line;
+                if remaining.is_empty() {
+                    if row >= div_y {
+                        break 'wrap_err;
+                    }
+                    row += 1;
+                    continue;
+                }
+                while !remaining.is_empty() && row < div_y {
+                    let take = take_prefix_bytes_for_width(remaining, max_w);
+                    let chunk = &remaining[..take];
+                    canvas.draw_text(
+                        pad_x,
+                        row,
+                        content_w,
+                        chunk,
+                        theme.overlay_fg,
+                        theme.overlay_bg,
+                        0,
+                    );
+                    remaining = &remaining[take..];
+                    row += 1;
+                }
+                if row >= div_y {
+                    break 'wrap_err;
+                }
             }
 
             draw_horizontal_divider(canvas, inner.x, div_y, inner.cols, theme);
@@ -2740,70 +2765,344 @@ fn draw_modal_buttons(
     }
 }
 
-fn condense_changelog_item(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
+fn condense_changelog_item(s: &str, max_cols: usize) -> String {
+    if display_width(s) <= max_cols {
         return s.to_string();
     }
-    if max_chars <= 3 {
-        return truncate_str(s, max_chars);
+    if max_cols <= 3 {
+        return truncate_str(s, max_cols);
     }
     // If a release bullet has a "Headline: long explanation" shape and only a tiny stub of the
     // explanation would fit, show the clean headline without a dangling fragment.
     if let Some((head, _rest)) = s.split_once(": ") {
-        let head_len = head.chars().count();
-        if head_len >= 12 && head_len <= max_chars && max_chars.saturating_sub(head_len + 2) < 14 {
+        let head_w = display_width(head);
+        if head_w >= 12 && head_w <= max_cols && max_cols.saturating_sub(head_w + 2) < 14 {
             return head.to_string();
         }
     }
     // Prefer truncating on a clean word boundary rather than slicing mid-word.
-    let limit = max_chars - 1;
-    let prefix: String = s.chars().take(limit).collect();
+    let limit = max_cols - 1;
+    let take_bytes = take_prefix_bytes_for_width(s, limit);
+    let prefix = &s[..take_bytes];
     let trimmed = match prefix.rfind(' ') {
-        Some(idx) if idx >= limit / 2 => &prefix[..idx],
-        _ => prefix.as_str(),
+        Some(idx) if display_width(&prefix[..idx]) >= limit / 2 => &prefix[..idx],
+        _ => prefix,
     };
     let clean = trimmed.trim_end_matches(|c: char| {
         c.is_whitespace() || matches!(c, ',' | ':' | ';' | '-' | '(' | '/')
     });
     if clean.is_empty() {
-        truncate_str(s, max_chars)
+        truncate_str(s, max_cols)
     } else {
         format!("{clean}…")
     }
 }
 
-/// Truncate a status bar label only when it exceeds available width; for paths (or titles
-/// containing paths), preserve the trailing directory segments so the current folder stays visible.
-fn truncate_status_label(s: &str, max_chars: usize) -> String {
-    let total = s.chars().count();
-    if total <= max_chars {
+fn take_prefix_bytes_for_width(s: &str, max_cols: usize) -> usize {
+    let mut width = 0usize;
+    let mut end = 0usize;
+    for (idx, ch) in s.char_indices() {
+        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if width + w > max_cols {
+            if end == 0 {
+                // Always advance at least one character to guarantee progress.
+                return idx + ch.len_utf8();
+            }
+            break;
+        }
+        width += w;
+        end = idx + ch.len_utf8();
+    }
+    end
+}
+
+fn display_width(s: &str) -> usize {
+    s.chars()
+        .map(|c| UnicodeWidthChar::width(c).unwrap_or(0))
+        .sum()
+}
+
+fn tail_for_width(s: &str, max_cols: usize) -> String {
+    if max_cols == 0 {
+        return String::new();
+    }
+    if display_width(s) <= max_cols {
         return s.to_string();
     }
-    if max_chars <= 1 {
+    if max_cols == 1 {
+        return "…".to_string();
+    }
+    let budget = max_cols - 1;
+    let mut width = 0usize;
+    let mut rev_chars = Vec::new();
+    for ch in s.chars().rev() {
+        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if width + w > budget {
+            break;
+        }
+        width += w;
+        rev_chars.push(ch);
+    }
+    rev_chars.reverse();
+    let mut out = String::with_capacity(s.len().min(max_cols * 4));
+    out.push('…');
+    for ch in rev_chars {
+        out.push(ch);
+    }
+    out
+}
+
+/// Truncate a status bar label only when it exceeds available width; for paths (or titles
+/// containing paths), preserve the trailing directory segments so the current folder stays visible.
+fn truncate_status_label(s: &str, max_cols: usize) -> String {
+    if max_cols == 0 {
+        return String::new();
+    }
+    if display_width(s) <= max_cols {
+        return s.to_string();
+    }
+    if max_cols == 1 {
         return "…".to_string();
     }
     if s.contains('/') {
-        let tail: String = s
-            .chars()
-            .rev()
-            .take(max_chars - 1)
-            .collect::<String>()
-            .chars()
-            .rev()
-            .collect();
-        return format!("…{tail}");
+        return tail_for_width(s, max_cols);
     }
-    truncate_str(s, max_chars)
+    truncate_str(s, max_cols)
 }
 
-fn truncate_str(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
+fn truncate_str(s: &str, max_cols: usize) -> String {
+    if max_cols == 0 {
+        return String::new();
+    }
+    if display_width(s) <= max_cols {
         return s.to_string();
     }
-    if max_chars <= 1 {
+    if max_cols == 1 {
         return "…".to_string();
     }
-    let mut out: String = s.chars().take(max_chars - 1).collect();
+    let budget = max_cols - 1;
+    let mut width = 0usize;
+    let mut out = String::new();
+    for ch in s.chars() {
+        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if width + w > budget {
+            break;
+        }
+        width += w;
+        out.push(ch);
+    }
     out.push('…');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_no_orphaned_wide_cells(cells: &[Cell], cols: u16, rows: u16) {
+        let cols_u = cols as usize;
+        for y in 0..(rows as usize) {
+            for x in 0..cols_u {
+                let c = cells[y * cols_u + x];
+                if (c.flags & cell_flags::WIDE_CHAR) != 0 {
+                    assert!(
+                        x + 1 < cols_u,
+                        "orphaned WIDE_CHAR {:?} at right edge ({x},{y})",
+                        c.ch
+                    );
+                    assert_ne!(
+                        cells[y * cols_u + x + 1].flags & cell_flags::WIDE_CHAR_SPACER,
+                        0,
+                        "WIDE_CHAR {:?} at ({x},{y}) missing trailing spacer",
+                        c.ch
+                    );
+                }
+                if (c.flags & cell_flags::WIDE_CHAR_SPACER) != 0 {
+                    assert!(x > 0, "orphaned WIDE_CHAR_SPACER at col 0 row {y}");
+                    assert_ne!(
+                        cells[y * cols_u + x - 1].flags & cell_flags::WIDE_CHAR,
+                        0,
+                        "WIDE_CHAR_SPACER at ({x},{y}) missing leading WIDE_CHAR"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn blit_pane_cells_clips_right_edge_wide_chars_and_status_bar_handles_cjk() {
+        let config = Config::default();
+        // Build a 6-col snapshot whose wide glyph sits at cols 4..6, plus an orphaned spacer at col 0.
+        let mut snap_cells = vec![Cell::default(); 6 * 2];
+        snap_cells[0] = Cell {
+            ch: ' ',
+            flags: cell_flags::WIDE_CHAR_SPACER,
+            ..Cell::default()
+        };
+        snap_cells[4] = Cell {
+            ch: '中',
+            flags: cell_flags::WIDE_CHAR,
+            ..Cell::default()
+        };
+        snap_cells[5] = Cell {
+            ch: ' ',
+            flags: cell_flags::WIDE_CHAR_SPACER,
+            ..Cell::default()
+        };
+
+        let pane = PaneRenderInput {
+            id: 1,
+            // Target pane is narrower (5 cols), so col 4 ('中') loses its spacer at col 5!
+            rect: Rect {
+                x: 0,
+                y: 1,
+                cols: 5,
+                rows: 2,
+            },
+            is_active: true,
+            is_floating: false,
+            is_zoomed: false,
+            has_bell: false,
+            exited: false,
+            label: "中文路径/项目".into(),
+            snapshot: TerminalSnapshot {
+                cols: 6,
+                rows: 2,
+                cells: snap_cells,
+                hyperlinks: Vec::new(),
+                cursor: CursorState::default(),
+                scroll_offset: 0,
+                history_lines: 0,
+            },
+            copy_state: None,
+            mouse_selection: None,
+            hovered_link_spans: None,
+        };
+
+        let tabs = vec![TabBarItem {
+            index: 0,
+            name: "开发🔥".into(),
+            active: true,
+            has_bell: false,
+            pane_count: 1,
+        }];
+
+        let frame = compose_frame(ComposeContext {
+            screen_size: Size { cols: 24, rows: 4 },
+            config: &config,
+            session_name: "工作🚀",
+            tabs: &tabs,
+            tiled_panes: vec![pane],
+            dividers: Vec::new(),
+            floating_pane: None,
+            dragging_float: false,
+            pane_drop_preview: None,
+            mode: &ClientMode::Normal,
+            toast: Some("已复制 🎉 很长的提示信息"),
+            hovered_url: None,
+            active_title: None,
+            active_pane_label: Some("~/中文/目录".into()),
+            mouse_tracking: true,
+            is_recording: false,
+        });
+
+        assert_no_orphaned_wide_cells(&frame.cells, frame.cols, frame.rows);
+        // Col 4 on pane row 0 (screen row 1) must have been blanked instead of leaving '中'.
+        assert_eq!(frame.cells[24 + 4].ch, ' ');
+        assert_eq!(frame.cells[24 + 4].flags & cell_flags::WIDE_CHAR, 0);
+        // Col 0 on pane row 0 must have had its orphaned spacer blanked.
+        assert_eq!(frame.cells[24].flags & cell_flags::WIDE_CHAR_SPACER, 0);
+    }
+
+    #[test]
+    fn truncation_and_changelog_condense_respect_display_width_and_zero_budget() {
+        assert_eq!(truncate_str("hello", 0), "");
+        assert_eq!(tail_for_width("hello", 0), "");
+        assert_eq!(truncate_status_label("/a/b", 0), "");
+        assert_eq!(truncate_str("hello", 1), "…");
+
+        let cjk = "修复中文渲染问题: 非常长的说明文字在这里继续";
+        let condensed = condense_changelog_item(cjk, 18);
+        assert!(
+            display_width(&condensed) <= 18,
+            "condensed width {} exceeded 18: {condensed:?}",
+            display_width(&condensed)
+        );
+    }
+
+    #[test]
+    fn copy_mode_search_prompt_tail_scrolls_long_queries_in_frameless_and_boxed_panes() {
+        let long_query = "abcdefghijklmnopqrstuvwxyz_end";
+        let cm = CopyModeState {
+            cursor_col: 0,
+            cursor_row: 0,
+            anchor: None,
+            search_input: Some(long_query.to_string()),
+            last_search: None,
+        };
+        let row_text = |frame: &ComposedFrame, y: u16| -> String {
+            let start = (y as usize) * (frame.cols as usize);
+            frame.cells[start..start + (frame.cols as usize)]
+                .iter()
+                .map(|c| c.ch)
+                .collect()
+        };
+
+        for pane_frames in [PaneFrames::Dividers, PaneFrames::Boxes] {
+            let mut config = Config::default();
+            config.general.pane_frames = pane_frames;
+            config.general.status_bar = StatusBarPosition::Hidden;
+            let pane = PaneRenderInput {
+                id: 1,
+                rect: Rect {
+                    x: 0,
+                    y: 0,
+                    cols: 16,
+                    rows: 4,
+                },
+                is_active: true,
+                is_floating: false,
+                is_zoomed: false,
+                has_bell: false,
+                exited: false,
+                label: "sh".into(),
+                snapshot: TerminalSnapshot {
+                    cols: 16,
+                    rows: 4,
+                    cells: vec![Cell::default(); 16 * 4],
+                    hyperlinks: Vec::new(),
+                    cursor: CursorState::default(),
+                    scroll_offset: 0,
+                    history_lines: 0,
+                },
+                copy_state: Some(&cm),
+                mouse_selection: None,
+                hovered_link_spans: None,
+            };
+            let frame = compose_frame(ComposeContext {
+                screen_size: Size { cols: 16, rows: 4 },
+                config: &config,
+                session_name: "main",
+                tabs: &[],
+                tiled_panes: vec![pane],
+                dividers: Vec::new(),
+                floating_pane: None,
+                dragging_float: false,
+                pane_drop_preview: None,
+                mode: &ClientMode::CopyMode(cm.clone()),
+                toast: None,
+                hovered_url: None,
+                active_title: None,
+                active_pane_label: None,
+                mouse_tracking: true,
+                is_recording: false,
+            });
+            let bottom = row_text(&frame, 3);
+            assert!(
+                bottom.contains("/…") && bottom.contains("_end"),
+                "pane_frames={pane_frames:?} should tail-scroll search prompt, got {bottom:?}"
+            );
+            assert_no_orphaned_wide_cells(&frame.cells, frame.cols, frame.rows);
+        }
+    }
 }

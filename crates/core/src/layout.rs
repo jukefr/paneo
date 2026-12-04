@@ -559,6 +559,9 @@ pub fn positioned_float_rect(
     height_pct: u16,
     offset: (i16, i16),
 ) -> Rect {
+    if workspace.cols == 0 || workspace.rows == 0 {
+        return workspace;
+    }
     let max_cols = workspace.cols.saturating_sub(2).max(workspace.cols.min(4)).max(1);
     let min_cols = 12u16.min(max_cols);
     let cols = ((workspace.cols as u32 * width_pct as u32) / 100)
@@ -671,5 +674,9 @@ mod tests {
                 assert!(h2.y + h2.rows <= rows);
             }
         }
+        // Zero-sized workspace returns zero-sized rect without overflowing bounds.
+        let empty = positioned_float_rect(Rect { x: 0, y: 0, cols: 0, rows: 0 }, 80, 78, (0, 0));
+        assert_eq!(empty.cols, 0);
+        assert_eq!(empty.rows, 0);
     }
 }

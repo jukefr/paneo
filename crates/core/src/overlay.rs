@@ -440,7 +440,6 @@ impl ConfigPanelState {
         let current = match self.current_field() {
             ConfigField::Shell => self.draft.general.shell.clone(),
             ConfigField::LeaderKey => self.draft.keys.leader.clone(),
-            ConfigField::LeaderOpensPalette => bool_badge(self.draft.keys.leader_opens_palette),
             ConfigField::PassthroughLock => self.draft.keys.passthrough_lock.clone(),
             _ => return,
         };
@@ -579,6 +578,9 @@ impl ConfigPanelState {
                     KeyPreset::LeaderOnly => {
                         self.draft.keys.direct_chords = false;
                         self.draft.keys.leader_opens_palette = false;
+                        if self.draft.keys.leader == "ctrl+b" {
+                            self.draft.keys.leader = "ctrl+space".to_string();
+                        }
                     }
                     KeyPreset::Tmux => {
                         self.draft.keys.direct_chords = false;
