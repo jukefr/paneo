@@ -1511,13 +1511,19 @@ fn flush_renders(
         let Some(tx) = client_senders.get(&cid) else {
             continue;
         };
+        if state.client_has_sync_update(cid) {
+            // Defer painting while a visible pane is mid-DEC 2026 synchronized update so TUIs
+            // like agy/Neovim never tear across partial PTY chunks.
+            state.mark_dirty();
+            continue;
+        }
         if tx.capacity() == 0 {
             // Client outbound queue is full: keep `prev_cells` intact so we never drop a delta
             // frame and leave stale or duplicated rows on screen, and retry on the next tick.
             state.mark_dirty();
             continue;
         }
-        if let Some(frame) = state.render_client(cid) {
+        if let Some(frame) = state.render_client_if_changed(cid) {
             if let Some(rec) = recorder.as_mut()
                 && state.client_session_id(cid) == Some(rec.session_id)
             {

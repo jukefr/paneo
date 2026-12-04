@@ -191,9 +191,32 @@ impl Canvas {
     }
 
     fn set(&mut self, x: u16, y: u16, cell: Cell) {
-        if x < self.cols && y < self.rows {
-            self.cells[(y as usize) * (self.cols as usize) + (x as usize)] = cell;
+        if x >= self.cols || y >= self.rows {
+            return;
         }
+        let idx = (y as usize) * (self.cols as usize) + (x as usize);
+        let old = self.cells[idx];
+        // Clean up the companion half whenever an overlay, pill, or border partially overwrites
+        // an existing wide glyph so orphaned WIDE_CHAR / WIDE_CHAR_SPACER cells never reach the renderer.
+        if (old.flags & cell_flags::WIDE_CHAR) != 0
+            && (cell.flags & cell_flags::WIDE_CHAR) == 0
+            && x + 1 < self.cols
+        {
+            let right = &mut self.cells[idx + 1];
+            if (right.flags & cell_flags::WIDE_CHAR_SPACER) != 0 {
+                *right = Cell::blank(right.fg, right.bg);
+            }
+        }
+        if (old.flags & cell_flags::WIDE_CHAR_SPACER) != 0
+            && (cell.flags & cell_flags::WIDE_CHAR_SPACER) == 0
+            && x > 0
+        {
+            let left = &mut self.cells[idx - 1];
+            if (left.flags & cell_flags::WIDE_CHAR) != 0 {
+                *left = Cell::blank(left.fg, left.bg);
+            }
+        }
+        self.cells[idx] = cell;
     }
 
     fn get_mut(&mut self, x: u16, y: u16) -> Option<&mut Cell> {
@@ -233,7 +256,7 @@ impl Canvas {
             if w == 0 {
                 continue;
             }
-            if dx + w > max_cols || x + dx >= self.cols {
+            if dx + w > max_cols || x + dx + w > self.cols {
                 break;
             }
             let mut cflags = flags;

@@ -9,9 +9,9 @@ use std::time::{Duration, Instant};
 
 use paneo_config::{Config, ConfigFile, PaneFrames};
 use paneo_protocol::{
-    Action, Cell, ClientId, Direction, DirtyRow, KeyCode, KeyEvent, MouseButton, MouseEvent,
-    MouseEventKind, PaneId, PassthroughEvent, Rect, RenderFrame, SessionId, SessionSummary, Size,
-    SplitAxis, TabId,
+    Action, Cell, ClientId, CursorState, Direction, DirtyRow, KeyCode, KeyEvent, MouseButton,
+    MouseEvent, MouseEventKind, PaneId, PassthroughEvent, Rect, RenderFrame, SessionId,
+    SessionSummary, Size, SplitAxis, TabId,
 };
 use paneo_vt::{
     AlacrittyBackend, TerminalBackend, VtEvent, encode_key_to_pty, encode_mouse_to_pty,
@@ -262,6 +262,9 @@ pub struct ClientView {
     prev_size: Size,
     prev_cells: Vec<Cell>,
     prev_hyperlinks: Vec<String>,
+    last_sent_cursor: Option<CursorState>,
+    last_sent_title: Option<String>,
+    last_sent_mouse_tracking: Option<bool>,
     tab_hitboxes: Vec<TabHitbox>,
     session_hitbox: Option<Rect>,
     config_hitboxes: ConfigPanelHitboxes,
@@ -1139,6 +1142,9 @@ impl PaneoState {
                 prev_size: Size::default(),
                 prev_cells: Vec::new(),
                 prev_hyperlinks: Vec::new(),
+                last_sent_cursor: None,
+                last_sent_title: None,
+                last_sent_mouse_tracking: None,
                 tab_hitboxes: Vec::new(),
                 session_hitbox: None,
                 config_hitboxes: ConfigPanelHitboxes::default(),
@@ -1180,6 +1186,8 @@ impl PaneoState {
         client.size = size;
         client.prev_cells.clear();
         client.prev_hyperlinks.clear();
+        client.last_sent_cursor = None;
+        client.last_sent_mouse_tracking = None;
         let session_id = client.session_id;
         let tab_idx = client.active_tab;
         self.dirty = true;
@@ -1191,8 +1199,40 @@ impl PaneoState {
         if let Some(client) = self.clients.get_mut(&client_id) {
             client.prev_cells.clear();
             client.prev_hyperlinks.clear();
+            client.last_sent_cursor = None;
+            client.last_sent_mouse_tracking = None;
             self.dirty = true;
         }
+    }
+
+    /// True if any pane currently visible to `client_id` is inside a DEC 2026 synchronized update.
+    pub fn client_has_sync_update(&self, client_id: ClientId) -> bool {
+        let Some(client) = self.clients.get(&client_id) else {
+            return false;
+        };
+        let Some(session) = self.sessions.get(&client.session_id) else {
+            return false;
+        };
+        let active_tab_idx = client.active_tab.min(session.tabs.len().saturating_sub(1));
+        let Some(tab) = session.tabs.get(active_tab_idx) else {
+            return false;
+        };
+        if tab.floating_visible
+            && let Some(fp) = tab.floating_pane
+            && self.panes.get(&fp).is_some_and(|p| p.backend.is_sync_updating())
+        {
+            return true;
+        }
+        if let Some(zpid) = tab.zoomed_pane {
+            return self
+                .panes
+                .get(&zpid)
+                .is_some_and(|p| p.backend.is_sync_updating());
+        }
+        tab.layout
+            .pane_ids()
+            .into_iter()
+            .any(|pid| self.panes.get(&pid).is_some_and(|p| p.backend.is_sync_updating()))
     }
 
     pub fn feed_pty_output(&mut self, pane_id: PaneId, bytes: &[u8]) -> Vec<CoreEffect> {
@@ -3468,6 +3508,25 @@ impl PaneoState {
             title: composed.title,
             mouse_tracking: composed.mouse_tracking,
         })
+    }
+
+    /// Render a frame only when visual state, cursor, title, or mouse tracking actually changed,
+    /// avoiding redundant empty IPC frames to idle clients on other sessions.
+    pub fn render_client_if_changed(&mut self, client_id: ClientId) -> Option<RenderFrame> {
+        let frame = self.render_client(client_id)?;
+        let client = self.clients.get_mut(&client_id)?;
+        let unchanged = !frame.full
+            && frame.dirty_rows.is_empty()
+            && client.last_sent_cursor == Some(frame.cursor)
+            && client.last_sent_title == frame.title
+            && client.last_sent_mouse_tracking == Some(frame.mouse_tracking);
+        if unchanged {
+            return None;
+        }
+        client.last_sent_cursor = Some(frame.cursor);
+        client.last_sent_title = frame.title.clone();
+        client.last_sent_mouse_tracking = Some(frame.mouse_tracking);
+        Some(frame)
     }
 
     pub fn open_config_wizard(&mut self, client_id: ClientId) {
@@ -7109,5 +7168,60 @@ mod tests {
                 .contains(&"https://paneo.dev/docs".to_string()),
             "OSC 8 passthrough should remain enabled even when open_links = false"
         );
+    }
+
+    #[test]
+    fn sync_update_defers_client_and_noop_frames_and_wide_char_overlays_stay_clean() {
+        let mut state = PaneoState::new(Config::default());
+        let size = Size { cols: 40, rows: 10 };
+        let (cid, sid, _, _) = state
+            .attach_client(Some("sync".into()), true, size, Some("/tmp".into()))
+            .unwrap();
+        let p1 = state.sessions[&sid].tabs[0].active_pane;
+
+        // Initial render succeeds; repeated no-op render is suppressed by render_client_if_changed.
+        let first = state.render_client_if_changed(cid).expect("initial frame");
+        assert!(first.full);
+        assert!(state.render_client_if_changed(cid).is_none());
+
+        // Invalidation forces a full resync frame.
+        state.invalidate_client_frame(cid);
+        let resync = state
+            .render_client_if_changed(cid)
+            .expect("full resync after invalidation");
+        assert!(resync.full);
+
+        // DEC 2026 sync update flag propagates to client_has_sync_update.
+        let _ = state.feed_pty_output(p1, b"\x1b[?2026h\xE2\x9C\x85\xE2\x9C\x85\xE2\x9C\x85");
+        assert!(state.client_has_sync_update(cid));
+        let _ = state.feed_pty_output(p1, b"\x1b[?2026l");
+        assert!(!state.client_has_sync_update(cid));
+
+        // Opening an overlay over wide characters never leaves orphaned WIDE_CHAR / WIDE_CHAR_SPACER cells.
+        let _ = state.execute_action(cid, Action::ToggleCommandPalette);
+        let frame = state.render_client(cid).expect("palette frame");
+        for row in &frame.dirty_rows {
+            for (x, cell) in row.cells.iter().enumerate() {
+                if (cell.flags & paneo_protocol::cell_flags::WIDE_CHAR) != 0 {
+                    assert!(
+                        x + 1 < row.cells.len()
+                            && (row.cells[x + 1].flags
+                                & paneo_protocol::cell_flags::WIDE_CHAR_SPACER)
+                                != 0,
+                        "orphaned WIDE_CHAR at ({x}, {})",
+                        row.y
+                    );
+                }
+                if (cell.flags & paneo_protocol::cell_flags::WIDE_CHAR_SPACER) != 0 {
+                    assert!(
+                        x > 0
+                            && (row.cells[x - 1].flags & paneo_protocol::cell_flags::WIDE_CHAR)
+                                != 0,
+                        "orphaned WIDE_CHAR_SPACER at ({x}, {})",
+                        row.y
+                    );
+                }
+            }
+        }
     }
 }

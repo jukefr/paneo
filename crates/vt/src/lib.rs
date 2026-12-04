@@ -3,6 +3,7 @@ pub mod osc;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
@@ -43,6 +44,7 @@ pub struct TerminalModes {
     pub kitty_disambiguate: bool,
     pub kitty_report_all: bool,
     pub modify_other_keys: u8,
+    pub sync_update: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,6 +88,10 @@ pub trait TerminalBackend: Send {
     /// Export scrollback + visible screen with SGR styling and cursor position
     /// as an ANSI byte stream that reproduces the terminal state after hot-reload.
     fn export_ansi_replay(&self) -> Vec<u8>;
+    /// True while the inner application is inside a DEC 2026 synchronized update (`\x1b[?2026h`).
+    fn is_sync_updating(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -146,6 +152,7 @@ enum MokState {
 enum MokEvent {
     Set(u8),
     Query,
+    SyncUpdate(bool),
 }
 
 impl ModifyOtherKeysScanner {
@@ -177,25 +184,30 @@ impl ModifyOtherKeysScanner {
                 }
                 MokState::CsiBody { prefix } => {
                     if b.is_ascii_digit() || b == b';' {
-                        if self.buf.len() < 16 {
+                        if self.buf.len() < 32 {
                             self.buf.push(b);
                         } else {
                             self.state = MokState::Ground;
                         }
                     } else {
-                        if b == b'm'
-                            && let Ok(params) = std::str::from_utf8(&self.buf)
-                        {
-                            if prefix == b'>' {
-                                if params == "4" || params == "4;0" {
-                                    events.push(MokEvent::Set(0));
-                                } else if let Some(rest) = params.strip_prefix("4;")
-                                    && let Ok(level) = rest.parse::<u8>()
-                                {
-                                    events.push(MokEvent::Set(level.min(2)));
+                        if let Ok(params) = std::str::from_utf8(&self.buf) {
+                            if b == b'm' {
+                                if prefix == b'>' {
+                                    if params == "4" || params == "4;0" {
+                                        events.push(MokEvent::Set(0));
+                                    } else if let Some(rest) = params.strip_prefix("4;")
+                                        && let Ok(level) = rest.parse::<u8>()
+                                    {
+                                        events.push(MokEvent::Set(level.min(2)));
+                                    }
+                                } else if prefix == b'?' && params == "4" {
+                                    events.push(MokEvent::Query);
                                 }
-                            } else if prefix == b'?' && params == "4" {
-                                events.push(MokEvent::Query);
+                            } else if prefix == b'?'
+                                && (b == b'h' || b == b'l')
+                                && params.split(';').any(|p| p == "2026")
+                            {
+                                events.push(MokEvent::SyncUpdate(b == b'h'));
                             }
                         }
                         self.state = if b == 0x1b {
@@ -211,6 +223,9 @@ impl ModifyOtherKeysScanner {
     }
 }
 
+/// Cap DEC 2026 render deferral so a crashed app that never sends `\x1b[?2026l` can never freeze display.
+const MAX_SYNC_UPDATE_HOLD: Duration = Duration::from_millis(150);
+
 pub struct AlacrittyBackend {
     term: Term<EventCollector>,
     processor: Processor,
@@ -218,6 +233,7 @@ pub struct AlacrittyBackend {
     osc_scanner: OscScanner,
     mok_scanner: ModifyOtherKeysScanner,
     modify_other_keys: u8,
+    sync_update_since: Option<Instant>,
     cols: u16,
     rows: u16,
     title: Option<String>,
@@ -252,6 +268,7 @@ impl AlacrittyBackend {
             osc_scanner: OscScanner::default(),
             mok_scanner: ModifyOtherKeysScanner::default(),
             modify_other_keys: 0,
+            sync_update_since: None,
             cols,
             rows,
             title: None,
@@ -306,6 +323,9 @@ impl TerminalBackend for AlacrittyBackend {
                 MokEvent::Query => {
                     let reply = format!("\x1b[>4;{}m", self.modify_other_keys);
                     out.push(VtEvent::PtyWrite(reply.into_bytes()));
+                }
+                MokEvent::SyncUpdate(active) => {
+                    self.sync_update_since = if active { Some(Instant::now()) } else { None };
                 }
             }
         }
@@ -501,6 +521,7 @@ impl TerminalBackend for AlacrittyBackend {
             kitty_disambiguate: m.contains(TermMode::DISAMBIGUATE_ESC_CODES),
             kitty_report_all: m.contains(TermMode::REPORT_ALL_KEYS_AS_ESC),
             modify_other_keys: self.modify_other_keys,
+            sync_update: self.is_sync_updating(),
         }
     }
 
@@ -661,9 +682,11 @@ impl TerminalBackend for AlacrittyBackend {
             out.push_str("\x1b[?1049h");
         } else if replay_history > 0 {
             // 1. Replay primary-screen scrollback lines (text + colors) into history.
+            // Disable autowrap per line so exact-width rows do not double-wrap before `\r\n`.
             for line_idx in min_line..0 {
+                out.push_str("\x1b[?7l");
                 append_styled_line(&mut out, grid, line_idx, cols);
-                out.push_str("\x1b[0m\r\n");
+                out.push_str("\x1b[0m\x1b[?7h\r\n");
             }
             // Push the last scrollback line up into history by writing `rows` blank lines,
             // then home and paint the exact visible screen.
@@ -724,6 +747,11 @@ impl TerminalBackend for AlacrittyBackend {
         }
 
         out.into_bytes()
+    }
+
+    fn is_sync_updating(&self) -> bool {
+        self.sync_update_since
+            .is_some_and(|started| started.elapsed() < MAX_SYNC_UPDATE_HOLD)
     }
 }
 
@@ -834,7 +862,7 @@ fn append_styled_line(
             cur_bg = cell.bg;
             cur_flags = sflags;
         }
-        out.push(if cell.ch == '\0' { ' ' } else { cell.ch });
+        out.push(if cell.ch.is_control() { ' ' } else { cell.ch });
     }
     if cur_hyperlink.is_some() {
         out.push_str("\x1b]8;;\x07");
@@ -1212,8 +1240,13 @@ fn convert_cell(cell: &alacritty_terminal::term::cell::Cell) -> Cell {
         flags |= cell_flags::WIDE_CHAR_SPACER;
     }
 
+    // `alacritty_terminal::put_tab` stores literal `'\t'` in `cell.c` (advancing the grid cursor
+    // to the next tab stop). Replace control characters with `' '` here so differential renderers
+    // and hot-reload replay never emit raw tab/control bytes that shift cursor columns on screen.
+    let ch = if cell.c.is_control() { ' ' } else { cell.c };
+
     Cell {
-        ch: cell.c,
+        ch,
         fg: convert_color(cell.fg),
         bg: convert_color(cell.bg),
         underline_color: cell.underline_color().map(convert_color),
@@ -1411,5 +1444,36 @@ mod tests {
         restored.feed(&replay);
         assert!(restored.modes().kitty_disambiguate);
         assert_eq!(restored.modes().modify_other_keys, 2);
+    }
+
+    #[test]
+    fn tab_cells_are_sanitized_in_snapshot_and_replay_and_sync_update_tracked() {
+        let mut vt = AlacrittyBackend::new(Size { cols: 30, rows: 6 }, 200);
+        vt.feed(b"a\tb\r\n");
+
+        let snap = vt.snapshot();
+        assert!(
+            snap.cells.iter().all(|c| !c.ch.is_control()),
+            "snapshot cells must never contain raw tab or control characters"
+        );
+        assert_eq!(snap.cells[0].ch, 'a');
+        assert_eq!(snap.cells[1].ch, ' ');
+        assert_eq!(snap.cells[8].ch, 'b');
+
+        // Replay must not emit raw tabs and must restore `'b'` at exact column 8.
+        let replay = vt.export_ansi_replay();
+        assert!(!replay.contains(&b'\t'));
+        let mut restored = AlacrittyBackend::new(Size { cols: 30, rows: 6 }, 200);
+        restored.feed(&replay);
+        assert_eq!(restored.snapshot().cells[8].ch, 'b');
+
+        // DEC 2026 synchronized output tracking (including split chunks & compound DECSET).
+        assert!(!vt.is_sync_updating());
+        vt.feed(b"\x1b[?25;2026hhello");
+        assert!(vt.is_sync_updating());
+        assert!(vt.modes().sync_update);
+        vt.feed(b" world\x1b[?2026l");
+        assert!(!vt.is_sync_updating());
+        assert!(!vt.modes().sync_update);
     }
 }

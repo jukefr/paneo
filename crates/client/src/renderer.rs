@@ -70,33 +70,93 @@ impl AnsiRenderer {
         let mut cur_hyperlink: Option<&str> = None;
 
         let cols = frame.cols as usize;
+        let mut paint = vec![false; cols];
         for dirty_row in &frame.dirty_rows {
             let y = dirty_row.y;
             if y >= frame.rows {
                 continue;
             }
             let row_offset = (y as usize) * cols;
-            let mut cursor_x: Option<u16> = None;
+            let row_len = dirty_row.cells.len().min(cols);
+            paint[..row_len].fill(false);
 
-            for (x_idx, cell) in dirty_row.cells.iter().enumerate() {
-                if x_idx >= cols {
-                    break;
-                }
-                let x = x_idx as u16;
+            for (x_idx, cell) in dirty_row.cells.iter().take(row_len).enumerate() {
                 let idx = row_offset + x_idx;
                 let cell_uri = resolve_hyperlink(&frame.hyperlinks, cell.hyperlink);
-                let prev_uri = resolve_hyperlink(&self.prev_hyperlinks, self.prev_cells[idx].hyperlink);
-                let changed = frame.full
+                let prev_uri =
+                    resolve_hyperlink(&self.prev_hyperlinks, self.prev_cells[idx].hyperlink);
+                paint[x_idx] = frame.full
                     || size_changed
                     || self.prev_cells[idx] != *cell
                     || cell_uri != prev_uri;
-                if !changed {
+            }
+
+            // Propagate dirty flags across wide-glyph pairs so neither half can ever linger
+            // as a stale phantom character on the outer terminal.
+            for x_idx in 0..row_len {
+                let idx = row_offset + x_idx;
+                let cell = dirty_row.cells[x_idx];
+                let prev = self.prev_cells[idx];
+
+                if (cell.flags & cell_flags::WIDE_CHAR) != 0
+                    && x_idx + 1 < row_len
+                    && (paint[x_idx + 1]
+                        || (self.prev_cells[idx + 1].flags & cell_flags::WIDE_CHAR_SPACER) == 0)
+                {
+                    paint[x_idx] = true;
+                }
+                if (prev.flags & cell_flags::WIDE_CHAR) != 0
+                    && paint[x_idx]
+                    && (cell.flags & cell_flags::WIDE_CHAR) == 0
+                    && x_idx + 1 < row_len
+                {
+                    paint[x_idx + 1] = true;
+                }
+            }
+
+            let mut cursor_x: Option<u16> = None;
+
+            for (x_idx, &cell) in dirty_row.cells.iter().take(row_len).enumerate() {
+                let x = x_idx as u16;
+                let idx = row_offset + x_idx;
+                if !paint[x_idx] {
                     continue;
                 }
-                self.prev_cells[idx] = *cell;
+                self.prev_cells[idx] = cell;
 
-                if (cell.flags & cell_flags::WIDE_CHAR_SPACER) != 0 {
+                let is_valid_spacer = (cell.flags & cell_flags::WIDE_CHAR_SPACER) != 0
+                    && x_idx > 0
+                    && (dirty_row.cells[x_idx - 1].flags & cell_flags::WIDE_CHAR) != 0;
+                if is_valid_spacer {
                     continue;
+                }
+
+                let cell_uri = resolve_hyperlink(&frame.hyperlinks, cell.hyperlink);
+
+                // Before painting a wide glyph at `x`, explicitly clear `x + 1` if it previously
+                // held visible content so width disagreements on outer terminals cannot leave a
+                // phantom character at `x + 1`.
+                if (cell.flags & cell_flags::WIDE_CHAR) != 0 && x_idx + 1 < row_len {
+                    let prev_right = self.prev_cells[idx + 1];
+                    let right_needs_clear = (prev_right.flags & cell_flags::WIDE_CHAR_SPACER) == 0
+                        && (prev_right.ch != ' '
+                            || prev_right.bg != cell.bg
+                            || prev_right.hyperlink != 0);
+                    if right_needs_clear {
+                        if cur_hyperlink.is_some() {
+                            self.buf.extend_from_slice(b"\x1b]8;;\x07");
+                            cur_hyperlink = None;
+                        }
+                        let _ = write!(self.buf, "\x1b[{};{}H", y + 1, x + 2);
+                        emit_sgr(&mut self.buf, cell.fg, cell.bg, None, 0);
+                        cur_fg = cell.fg;
+                        cur_bg = cell.bg;
+                        cur_ul = None;
+                        cur_flags = 0;
+                        style_initialized = true;
+                        self.buf.push(b' ');
+                        cursor_x = None;
+                    }
                 }
 
                 if cursor_x != Some(x) {
@@ -224,7 +284,11 @@ impl AnsiRenderer {
                 out.write_all(b"\x07")?;
             }
             PassthroughEvent::Title(t) => {
-                write!(out, "\x1b]0;{t}\x07")?;
+                let sanitized: String = t
+                    .chars()
+                    .filter(|&c| c != '\x07' && c != '\x1b' && !c.is_control())
+                    .collect();
+                write!(out, "\x1b]0;{sanitized}\x07")?;
             }
             PassthroughEvent::Cwd(dir) => {
                 if self.last_cwd.as_deref() != Some(dir.as_str()) {
@@ -583,5 +647,107 @@ mod tests {
             .unwrap();
         let s2 = String::from_utf8(out2).unwrap();
         assert!(s2.contains("\x1b]8;;https://paneo.dev\x07"));
+    }
+
+    #[test]
+    fn renderer_prevents_wide_char_phantom_characters_on_partial_overwrite_and_width_mismatch() {
+        let mut r = AnsiRenderer::new();
+        let make = |cells: Vec<Cell>, full: bool| RenderFrame {
+            cols: 4,
+            rows: 1,
+            full,
+            dirty_rows: vec![DirtyRow { y: 0, cells }],
+            hyperlinks: Vec::new(),
+            cursor: CursorState {
+                x: 0,
+                y: 0,
+                shape: CursorShape::Block,
+                visible: true,
+            },
+            title: None,
+            mouse_tracking: true,
+        };
+
+        // Frame 1: plain ASCII "abcd".
+        let mut out = Vec::new();
+        r.render(
+            &mut out,
+            &make(
+                vec![
+                    Cell { ch: 'a', ..Cell::default() },
+                    Cell { ch: 'b', ..Cell::default() },
+                    Cell { ch: 'c', ..Cell::default() },
+                    Cell { ch: 'd', ..Cell::default() },
+                ],
+                true,
+            ),
+        )
+        .unwrap();
+
+        // Frame 2: wide char at col 0..2 replacing "ab". Col 1 must be explicitly cleared
+        // with a space before painting the wide char so width-1 terminals cannot leave 'b'.
+        out.clear();
+        let wide = Cell {
+            ch: '✅',
+            flags: cell_flags::WIDE_CHAR,
+            ..Cell::default()
+        };
+        let spacer = Cell {
+            ch: ' ',
+            flags: cell_flags::WIDE_CHAR_SPACER,
+            ..Cell::default()
+        };
+        r.render(
+            &mut out,
+            &make(
+                vec![
+                    wide,
+                    spacer,
+                    Cell { ch: 'c', ..Cell::default() },
+                    Cell { ch: 'd', ..Cell::default() },
+                ],
+                false,
+            ),
+        )
+        .unwrap();
+        let s2 = String::from_utf8(out.clone()).unwrap();
+        let clear_pos = s2.find("\x1b[1;2H").expect("must clear col 1 before wide char");
+        let wide_pos = s2.find("✅").expect("must emit wide char");
+        assert!(clear_pos < wide_pos);
+
+        // Frame 3: col 1 temporarily overwritten by 'Z' while col 0 stays `wide`.
+        out.clear();
+        r.render(
+            &mut out,
+            &make(
+                vec![
+                    wide,
+                    Cell { ch: 'Z', ..Cell::default() },
+                    Cell { ch: 'c', ..Cell::default() },
+                    Cell { ch: 'd', ..Cell::default() },
+                ],
+                false,
+            ),
+        )
+        .unwrap();
+
+        // Frame 4: col 1 reverts to spacer. Renderer must repaint col 0 AND clear 'Z' at col 1.
+        out.clear();
+        r.render(
+            &mut out,
+            &make(
+                vec![
+                    wide,
+                    spacer,
+                    Cell { ch: 'c', ..Cell::default() },
+                    Cell { ch: 'd', ..Cell::default() },
+                ],
+                false,
+            ),
+        )
+        .unwrap();
+        let s4 = String::from_utf8(out).unwrap();
+        assert!(s4.contains("\x1b[1;2H"), "must clear old 'Z' at col 1: {s4:?}");
+        assert!(s4.contains("✅"), "must repaint wide char at col 0: {s4:?}");
     }
 }
