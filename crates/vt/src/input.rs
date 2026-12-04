@@ -153,9 +153,23 @@ pub fn encode_key_to_pty(key: &KeyEvent, modes: TerminalModes) -> Vec<u8> {
 
 pub fn encode_paste_to_pty(text: &str, modes: TerminalModes) -> Vec<u8> {
     if modes.bracketed_paste {
-        let mut out = Vec::with_capacity(text.len() + 12);
+        // Strip bracketed-paste delimiters repeatedly until fixed point so nested sequences
+        // like `\x1b[20\x1b[201~1~` cannot reassemble into a breakout delimiter.
+        let mut safe = text.to_string();
+        loop {
+            let next = safe
+                .replace("\x1b[200~", "")
+                .replace("\x1b[201~", "")
+                .replace("\u{9b}200~", "")
+                .replace("\u{9b}201~", "");
+            if next.len() == safe.len() {
+                break;
+            }
+            safe = next;
+        }
+        let mut out = Vec::with_capacity(safe.len() + 12);
         out.extend_from_slice(b"\x1b[200~");
-        out.extend_from_slice(text.as_bytes());
+        out.extend_from_slice(safe.as_bytes());
         out.extend_from_slice(b"\x1b[201~");
         out
     } else {

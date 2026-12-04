@@ -74,6 +74,9 @@ impl OscScanner {
                     } else if b == b']' {
                         self.buf.clear();
                         self.state = ScanState::OscBody;
+                    } else if b == 0x1b {
+                        self.buf.clear();
+                        self.state = ScanState::Escape;
                     } else {
                         self.buf.clear();
                         self.state = ScanState::Ground;
@@ -110,7 +113,16 @@ fn parse_osc7_cwd(uri: &str) -> Option<String> {
     let rest = uri.strip_prefix("file://")?;
     let path_start = rest.find('/')?;
     let encoded_path = &rest[path_start..];
-    Some(percent_decode(encoded_path))
+    let decoded = percent_decode(encoded_path);
+    if decoded.contains('\0') {
+        return None;
+    }
+    let sanitized: String = decoded.chars().filter(|c| !c.is_control()).collect();
+    if sanitized.is_empty() {
+        None
+    } else {
+        Some(sanitized)
+    }
 }
 
 fn percent_decode(s: &str) -> String {
@@ -138,5 +150,26 @@ fn hex_val(b: u8) -> Option<u8> {
         b'a'..=b'f' => Some(b - b'a' + 10),
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_osc7_cwd_decodes_sanitizes_controls_and_rejects_nul() {
+        assert_eq!(
+            parse_osc7_cwd("file://host/home/user/my%20dir"),
+            Some("/home/user/my dir".to_string())
+        );
+        assert_eq!(
+            parse_osc7_cwd("file://localhost/tmp/a%1bb%07c%0ad%0de%7ff"),
+            Some("/tmp/abcdef".to_string())
+        );
+        assert_eq!(parse_osc7_cwd("file://host/tmp/evil%00path"), None);
+        assert_eq!(parse_osc7_cwd("file://host/tmp/evil\0path"), None);
+        assert_eq!(parse_osc7_cwd("http://host/tmp"), None);
+        assert_eq!(parse_osc7_cwd("file://host-without-slash"), None);
     }
 }

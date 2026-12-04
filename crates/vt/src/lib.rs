@@ -6,14 +6,16 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{Event, EventListener};
-use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::grid::{Dimensions, GridCell, Scroll};
 use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::term::cell::Flags as AlacFlags;
 use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
 use alacritty_terminal::vte::ansi::{
-    Color as AnsiColor, CursorShape as AnsiCursorShape, NamedColor, Processor,
+    self, Color as AnsiColor, CursorShape as AnsiCursorShape, Handler, NamedColor,
+    NamedPrivateMode, PrivateMode, Processor,
 };
 use paneo_protocol::{Cell, Color, CursorShape, CursorState, Size, cell_flags};
+use unicode_width::UnicodeWidthChar;
 
 pub use input::{encode_key_to_pty, encode_mouse_to_pty, encode_paste_to_pty};
 use osc::{OscEvent, OscScanner};
@@ -54,6 +56,14 @@ pub struct LinkMatch {
     pub spans: Vec<(u16, u16, u16)>,
 }
 
+/// A single visible character on a terminal grid row along with its exact rendered column range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GridCharSpan {
+    pub ch: char,
+    pub col_start: u16,
+    pub col_end: u16,
+}
+
 #[derive(Debug, Clone)]
 pub struct TerminalSnapshot {
     pub cols: u16,
@@ -80,6 +90,8 @@ pub trait TerminalBackend: Send {
     fn last_command_output(&self) -> Option<&str>;
     fn prompt_history_lines(&self) -> &[i64];
     fn line_text(&self, grid_line: i32) -> String;
+    /// Return trimmed grid-exact character spans `(ch, col_start, col_end_exclusive)` for `grid_line`.
+    fn line_char_spans(&self, grid_line: i32) -> Vec<GridCharSpan>;
     fn all_lines_text(&self) -> Vec<String>;
     /// Detect a clickable OSC 8 hyperlink or plain-text URL at viewport `(col, row)`.
     fn link_at(&self, col: u16, row: u16) -> Option<LinkMatch>;
@@ -153,6 +165,7 @@ enum MokEvent {
     Set(u8),
     Query,
     SyncUpdate(bool),
+    Reset,
 }
 
 impl ModifyOtherKeysScanner {
@@ -168,6 +181,9 @@ impl ModifyOtherKeysScanner {
                 MokState::Esc => {
                     if b == b'[' {
                         self.state = MokState::CsiStart;
+                    } else if b == b'c' {
+                        events.push(MokEvent::Reset);
+                        self.state = MokState::Ground;
                     } else if b != 0x1b {
                         self.state = MokState::Ground;
                     }
@@ -225,6 +241,468 @@ impl ModifyOtherKeysScanner {
 
 /// Cap DEC 2026 render deferral so a crashed app that never sends `\x1b[?2026l` can never freeze display.
 const MAX_SYNC_UPDATE_HOLD: Duration = Duration::from_millis(150);
+const MAX_CAPTURED_CMD_LINES: usize = 8192;
+const MAX_CAPTURED_CMD_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+struct CmdCaptureState {
+    /// Grid line where command output started; shifts upward (`-1`) on each primary-screen scroll.
+    begin_line: i32,
+    /// Lines belonging to this command that were evicted off the top of scrollback before `OSC 133;D`.
+    evicted_lines: Vec<String>,
+    evicted_bytes: usize,
+}
+
+struct ScrollTracker {
+    cols: u16,
+    max_scrollback: usize,
+    scroll_region: (i32, i32),
+    total_scrolled: u64,
+    cmd_capture: Option<CmdCaptureState>,
+}
+
+impl ScrollTracker {
+    fn new(cols: u16, rows: u16, max_scrollback: usize) -> Self {
+        Self {
+            cols,
+            max_scrollback,
+            scroll_region: (0, rows as i32),
+            total_scrolled: 0,
+            cmd_capture: None,
+        }
+    }
+
+    fn on_will_scroll_up(
+        &mut self,
+        term: &Term<EventCollector>,
+        positions: usize,
+        region_end: i32,
+    ) {
+        if positions == 0 || term.mode().contains(TermMode::ALT_SCREEN) {
+            return;
+        }
+        self.total_scrolled = self.total_scrolled.saturating_add(positions as u64);
+        let Some(cap) = self.cmd_capture.as_mut() else {
+            return;
+        };
+        let grid = term.grid();
+        let cur_hist = grid.history_size();
+        let evicted_count = cur_hist
+            .saturating_add(positions)
+            .saturating_sub(self.max_scrollback);
+        let min_existing = -(cur_hist as i32);
+        let limit = region_end.min(term.screen_lines() as i32);
+        for i in 0..evicted_count {
+            let line_idx = min_existing + i as i32;
+            if line_idx >= cap.begin_line
+                && line_idx < limit
+                && cap.evicted_lines.len() < MAX_CAPTURED_CMD_LINES
+                && cap.evicted_bytes < MAX_CAPTURED_CMD_BYTES
+            {
+                let text = extract_grid_line_text(grid, self.cols, line_idx);
+                cap.evicted_bytes += text.len() + 1;
+                cap.evicted_lines.push(text);
+            }
+        }
+        if cap.begin_line < limit {
+            cap.begin_line = cap.begin_line.saturating_sub(positions as i32);
+        }
+    }
+
+    fn on_will_clear_history(&mut self, term: &Term<EventCollector>) {
+        if term.mode().contains(TermMode::ALT_SCREEN) {
+            return;
+        }
+        let Some(cap) = self.cmd_capture.as_mut() else {
+            return;
+        };
+        let grid = term.grid();
+        let cur_hist = grid.history_size();
+        if cur_hist == 0 || cap.begin_line >= 0 {
+            return;
+        }
+        let start = cap.begin_line.max(-(cur_hist as i32));
+        for line_idx in start..0 {
+            if cap.evicted_lines.len() < MAX_CAPTURED_CMD_LINES
+                && cap.evicted_bytes < MAX_CAPTURED_CMD_BYTES
+            {
+                let text = extract_grid_line_text(grid, self.cols, line_idx);
+                cap.evicted_bytes += text.len() + 1;
+                cap.evicted_lines.push(text);
+            }
+        }
+        cap.begin_line = 0;
+    }
+}
+
+struct ScrollTrackingHandler<'a> {
+    term: &'a mut Term<EventCollector>,
+    tracker: &'a mut ScrollTracker,
+}
+
+impl Handler for ScrollTrackingHandler<'_> {
+    fn input(&mut self, c: char) {
+        if let Some(w) = UnicodeWidthChar::width(c)
+            && w > 0
+            && !self.term.mode().contains(TermMode::ALT_SCREEN)
+            && self.term.mode().contains(TermMode::LINE_WRAP)
+            && self.tracker.scroll_region.0 == 0
+        {
+            let cur = self.term.grid().cursor.point;
+            let needs_wrap = self.term.grid().cursor.input_needs_wrap;
+            let cols = self.term.columns();
+            let will_wrap = needs_wrap || (w == 2 && cur.column.0 + 1 >= cols);
+            if will_wrap && cur.line.0 + 1 == self.tracker.scroll_region.1 {
+                let region_end = self.tracker.scroll_region.1;
+                self.tracker.on_will_scroll_up(self.term, 1, region_end);
+            }
+        }
+        Handler::input(self.term, c);
+    }
+
+    fn decaln(&mut self) {
+        Handler::decaln(self.term);
+    }
+
+    fn goto(&mut self, line: i32, col: usize) {
+        Handler::goto(self.term, line, col);
+    }
+
+    fn goto_line(&mut self, line: i32) {
+        Handler::goto_line(self.term, line);
+    }
+
+    fn goto_col(&mut self, col: usize) {
+        Handler::goto_col(self.term, col);
+    }
+
+    fn insert_blank(&mut self, count: usize) {
+        Handler::insert_blank(self.term, count);
+    }
+
+    fn move_up(&mut self, lines: usize) {
+        Handler::move_up(self.term, lines);
+    }
+
+    fn move_down(&mut self, lines: usize) {
+        Handler::move_down(self.term, lines);
+    }
+
+    fn move_forward(&mut self, cols: usize) {
+        Handler::move_forward(self.term, cols);
+    }
+
+    fn move_backward(&mut self, cols: usize) {
+        Handler::move_backward(self.term, cols);
+    }
+
+    fn identify_terminal(&mut self, intermediate: Option<char>) {
+        Handler::identify_terminal(self.term, intermediate);
+    }
+
+    fn report_keyboard_mode(&mut self) {
+        Handler::report_keyboard_mode(self.term);
+    }
+
+    fn push_keyboard_mode(&mut self, mode: ansi::KeyboardModes) {
+        Handler::push_keyboard_mode(self.term, mode);
+    }
+
+    fn pop_keyboard_modes(&mut self, to_pop: u16) {
+        Handler::pop_keyboard_modes(self.term, to_pop);
+    }
+
+    fn set_keyboard_mode(
+        &mut self,
+        mode: ansi::KeyboardModes,
+        apply: ansi::KeyboardModesApplyBehavior,
+    ) {
+        Handler::set_keyboard_mode(self.term, mode, apply);
+    }
+
+    fn device_status(&mut self, arg: usize) {
+        Handler::device_status(self.term, arg);
+    }
+
+    fn move_down_and_cr(&mut self, lines: usize) {
+        Handler::move_down_and_cr(self.term, lines);
+    }
+
+    fn move_up_and_cr(&mut self, lines: usize) {
+        Handler::move_up_and_cr(self.term, lines);
+    }
+
+    fn put_tab(&mut self, count: u16) {
+        Handler::put_tab(self.term, count);
+    }
+
+    fn backspace(&mut self) {
+        Handler::backspace(self.term);
+    }
+
+    fn carriage_return(&mut self) {
+        Handler::carriage_return(self.term);
+    }
+
+    fn linefeed(&mut self) {
+        if !self.term.mode().contains(TermMode::ALT_SCREEN)
+            && self.tracker.scroll_region.0 == 0
+            && self.term.grid().cursor.point.line.0 + 1 == self.tracker.scroll_region.1
+        {
+            let region_end = self.tracker.scroll_region.1;
+            self.tracker.on_will_scroll_up(self.term, 1, region_end);
+        }
+        Handler::linefeed(self.term);
+    }
+
+    fn bell(&mut self) {
+        Handler::bell(self.term);
+    }
+
+    fn substitute(&mut self) {
+        Handler::substitute(self.term);
+    }
+
+    fn newline(&mut self) {
+        if !self.term.mode().contains(TermMode::ALT_SCREEN)
+            && self.tracker.scroll_region.0 == 0
+            && self.term.grid().cursor.point.line.0 + 1 == self.tracker.scroll_region.1
+        {
+            let region_end = self.tracker.scroll_region.1;
+            self.tracker.on_will_scroll_up(self.term, 1, region_end);
+        }
+        Handler::newline(self.term);
+    }
+
+    fn set_horizontal_tabstop(&mut self) {
+        Handler::set_horizontal_tabstop(self.term);
+    }
+
+    fn scroll_up(&mut self, lines: usize) {
+        if !self.term.mode().contains(TermMode::ALT_SCREEN) && self.tracker.scroll_region.0 == 0 {
+            let region_end = self.tracker.scroll_region.1;
+            let region_len = (region_end - self.tracker.scroll_region.0).max(0) as usize;
+            let actual = lines.min(region_len);
+            if actual > 0 {
+                self.tracker
+                    .on_will_scroll_up(self.term, actual, region_end);
+            }
+        }
+        Handler::scroll_up(self.term, lines);
+    }
+
+    fn scroll_down(&mut self, lines: usize) {
+        Handler::scroll_down(self.term, lines);
+    }
+
+    fn insert_blank_lines(&mut self, lines: usize) {
+        Handler::insert_blank_lines(self.term, lines);
+    }
+
+    fn delete_lines(&mut self, lines: usize) {
+        let origin = self.term.grid().cursor.point.line.0;
+        if !self.term.mode().contains(TermMode::ALT_SCREEN)
+            && origin == 0
+            && self.tracker.scroll_region.0 == 0
+            && origin < self.tracker.scroll_region.1
+        {
+            let max_del = (self.term.screen_lines().saturating_sub(origin as usize)).min(
+                (self.tracker.scroll_region.1 - self.tracker.scroll_region.0).max(0) as usize,
+            );
+            let actual = lines.min(max_del);
+            if actual > 0 {
+                let region_end = self.tracker.scroll_region.1;
+                self.tracker
+                    .on_will_scroll_up(self.term, actual, region_end);
+            }
+        }
+        Handler::delete_lines(self.term, lines);
+    }
+
+    fn erase_chars(&mut self, count: usize) {
+        Handler::erase_chars(self.term, count);
+    }
+
+    fn delete_chars(&mut self, count: usize) {
+        Handler::delete_chars(self.term, count);
+    }
+
+    fn move_backward_tabs(&mut self, count: u16) {
+        Handler::move_backward_tabs(self.term, count);
+    }
+
+    fn move_forward_tabs(&mut self, count: u16) {
+        Handler::move_forward_tabs(self.term, count);
+    }
+
+    fn save_cursor_position(&mut self) {
+        Handler::save_cursor_position(self.term);
+    }
+
+    fn restore_cursor_position(&mut self) {
+        Handler::restore_cursor_position(self.term);
+    }
+
+    fn clear_line(&mut self, mode: ansi::LineClearMode) {
+        Handler::clear_line(self.term, mode);
+    }
+
+    fn set_color(&mut self, index: usize, color: ansi::Rgb) {
+        Handler::set_color(self.term, index, color);
+    }
+
+    fn dynamic_color_sequence(&mut self, prefix: String, index: usize, terminator: &str) {
+        Handler::dynamic_color_sequence(self.term, prefix, index, terminator);
+    }
+
+    fn reset_color(&mut self, index: usize) {
+        Handler::reset_color(self.term, index);
+    }
+
+    fn clipboard_store(&mut self, clipboard: u8, base64: &[u8]) {
+        Handler::clipboard_store(self.term, clipboard, base64);
+    }
+
+    fn clipboard_load(&mut self, clipboard: u8, terminator: &str) {
+        Handler::clipboard_load(self.term, clipboard, terminator);
+    }
+
+    fn clear_screen(&mut self, mode: ansi::ClearMode) {
+        match mode {
+            ansi::ClearMode::All if !self.term.mode().contains(TermMode::ALT_SCREEN) => {
+                let grid = self.term.grid();
+                let mut last_non_empty: i32 = -1;
+                let cols = self.term.columns();
+                for l in (0..self.term.screen_lines() as i32).rev() {
+                    if (0..cols).any(|c| !grid[Point::new(Line(l), Column(c))].is_empty()) {
+                        last_non_empty = l;
+                        break;
+                    }
+                }
+                let positions = (last_non_empty + 1) as usize;
+                if positions > 0 {
+                    let screen_lines = self.term.screen_lines() as i32;
+                    self.tracker
+                        .on_will_scroll_up(self.term, positions, screen_lines);
+                }
+            }
+            ansi::ClearMode::Saved => {
+                self.tracker.on_will_clear_history(self.term);
+            }
+            _ => {}
+        }
+        Handler::clear_screen(self.term, mode);
+    }
+
+    fn clear_tabs(&mut self, mode: ansi::TabulationClearMode) {
+        Handler::clear_tabs(self.term, mode);
+    }
+
+    fn reset_state(&mut self) {
+        self.tracker.scroll_region = (0, self.term.screen_lines() as i32);
+        self.tracker.cmd_capture = None;
+        Handler::reset_state(self.term);
+    }
+
+    fn reverse_index(&mut self) {
+        Handler::reverse_index(self.term);
+    }
+
+    fn set_hyperlink(&mut self, hyperlink: Option<ansi::Hyperlink>) {
+        Handler::set_hyperlink(self.term, hyperlink);
+    }
+
+    fn terminal_attribute(&mut self, attr: ansi::Attr) {
+        Handler::terminal_attribute(self.term, attr);
+    }
+
+    fn set_private_mode(&mut self, mode: PrivateMode) {
+        if matches!(mode, PrivateMode::Named(NamedPrivateMode::ColumnMode)) {
+            self.tracker.scroll_region = (0, self.term.screen_lines() as i32);
+            self.tracker.cmd_capture = None;
+        }
+        Handler::set_private_mode(self.term, mode);
+    }
+
+    fn unset_private_mode(&mut self, mode: PrivateMode) {
+        if matches!(mode, PrivateMode::Named(NamedPrivateMode::ColumnMode)) {
+            self.tracker.scroll_region = (0, self.term.screen_lines() as i32);
+            self.tracker.cmd_capture = None;
+        }
+        Handler::unset_private_mode(self.term, mode);
+    }
+
+    fn report_private_mode(&mut self, mode: PrivateMode) {
+        Handler::report_private_mode(self.term, mode);
+    }
+
+    fn set_mode(&mut self, mode: ansi::Mode) {
+        Handler::set_mode(self.term, mode);
+    }
+
+    fn unset_mode(&mut self, mode: ansi::Mode) {
+        Handler::unset_mode(self.term, mode);
+    }
+
+    fn report_mode(&mut self, mode: ansi::Mode) {
+        Handler::report_mode(self.term, mode);
+    }
+
+    fn set_scrolling_region(&mut self, top: usize, bottom: Option<usize>) {
+        let screen_lines = self.term.screen_lines();
+        let b = bottom.unwrap_or(screen_lines);
+        if top < b {
+            let start = top.saturating_sub(1).min(screen_lines) as i32;
+            let end = b.min(screen_lines) as i32;
+            self.tracker.scroll_region = (start, end);
+        }
+        Handler::set_scrolling_region(self.term, top, bottom);
+    }
+
+    fn set_keypad_application_mode(&mut self) {
+        Handler::set_keypad_application_mode(self.term);
+    }
+
+    fn unset_keypad_application_mode(&mut self) {
+        Handler::unset_keypad_application_mode(self.term);
+    }
+
+    fn configure_charset(&mut self, index: ansi::CharsetIndex, charset: ansi::StandardCharset) {
+        Handler::configure_charset(self.term, index, charset);
+    }
+
+    fn set_active_charset(&mut self, index: ansi::CharsetIndex) {
+        Handler::set_active_charset(self.term, index);
+    }
+
+    fn set_cursor_style(&mut self, style: Option<ansi::CursorStyle>) {
+        Handler::set_cursor_style(self.term, style);
+    }
+
+    fn set_cursor_shape(&mut self, shape: AnsiCursorShape) {
+        Handler::set_cursor_shape(self.term, shape);
+    }
+
+    fn set_title(&mut self, title: Option<String>) {
+        Handler::set_title(self.term, title);
+    }
+
+    fn push_title(&mut self) {
+        Handler::push_title(self.term);
+    }
+
+    fn pop_title(&mut self) {
+        Handler::pop_title(self.term);
+    }
+
+    fn text_area_size_pixels(&mut self) {
+        Handler::text_area_size_pixels(self.term);
+    }
+
+    fn text_area_size_chars(&mut self) {
+        Handler::text_area_size_chars(self.term);
+    }
+}
 
 pub struct AlacrittyBackend {
     term: Term<EventCollector>,
@@ -232,6 +710,7 @@ pub struct AlacrittyBackend {
     events: EventCollector,
     osc_scanner: OscScanner,
     mok_scanner: ModifyOtherKeysScanner,
+    scroll_tracker: ScrollTracker,
     modify_other_keys: u8,
     sync_update_since: Option<Instant>,
     cols: u16,
@@ -240,10 +719,7 @@ pub struct AlacrittyBackend {
     cwd: Option<String>,
     /// Monotonic line counter tracking shell prompts (OSC 133;A) & output starts (OSC 133;C).
     prompt_lines: Vec<i64>,
-    active_output_capture: Option<Vec<String>>,
     last_command_output: Option<String>,
-    last_cmd_start_history: Option<usize>,
-    last_cmd_start_cursor_line: Option<i32>,
 }
 
 impl AlacrittyBackend {
@@ -267,6 +743,7 @@ impl AlacrittyBackend {
             events,
             osc_scanner: OscScanner::default(),
             mok_scanner: ModifyOtherKeysScanner::default(),
+            scroll_tracker: ScrollTracker::new(cols, rows, scrollback_lines),
             modify_other_keys: 0,
             sync_update_since: None,
             cols,
@@ -274,32 +751,29 @@ impl AlacrittyBackend {
             title: None,
             cwd: None,
             prompt_lines: Vec::new(),
-            active_output_capture: None,
             last_command_output: None,
-            last_cmd_start_history: None,
-            last_cmd_start_cursor_line: None,
         }
     }
 
     fn capture_output_since_start(&self) -> Option<String> {
-        let start_hist = self.last_cmd_start_history?;
-        let start_cursor = self.last_cmd_start_cursor_line?;
+        if self.term.mode().contains(TermMode::ALT_SCREEN) {
+            return None;
+        }
+        let cap = self.scroll_tracker.cmd_capture.as_ref()?;
         let grid = self.term.grid();
         let cur_hist = grid.history_size();
-        let cur_line = grid.cursor.point.line.0;
-
-        let hist_delta = cur_hist.saturating_sub(start_hist) as i32;
-        let begin_line = start_cursor - hist_delta;
-        let end_line = cur_line;
-        if end_line < begin_line {
+        let end_line = grid.cursor.point.line.0;
+        if end_line < cap.begin_line && cap.evicted_lines.is_empty() {
             return None;
         }
 
         let min_line = -(cur_hist as i32);
-        let clamped_begin = begin_line.max(min_line);
-        let mut lines = Vec::new();
-        for l in clamped_begin..=end_line {
-            lines.push(self.line_text(l));
+        let clamped_begin = cap.begin_line.max(min_line);
+        let mut lines = cap.evicted_lines.clone();
+        if clamped_begin <= end_line {
+            for l in clamped_begin..=end_line {
+                lines.push(self.line_text(l));
+            }
         }
         while lines.last().is_some_and(|s| s.is_empty()) {
             lines.pop();
@@ -327,13 +801,21 @@ impl TerminalBackend for AlacrittyBackend {
                 MokEvent::SyncUpdate(active) => {
                     self.sync_update_since = if active { Some(Instant::now()) } else { None };
                 }
+                MokEvent::Reset => {
+                    self.modify_other_keys = 0;
+                    self.sync_update_since = None;
+                }
             }
         }
         let mut cursor = 0usize;
 
         for (offset, osc) in osc_events {
             if offset > cursor {
-                self.processor.advance(&mut self.term, &bytes[cursor..offset]);
+                let mut handler = ScrollTrackingHandler {
+                    term: &mut self.term,
+                    tracker: &mut self.scroll_tracker,
+                };
+                self.processor.advance(&mut handler, &bytes[cursor..offset]);
                 cursor = offset;
             }
             match osc {
@@ -344,8 +826,10 @@ impl TerminalBackend for AlacrittyBackend {
                     }
                 }
                 OscEvent::PromptStart => {
+                    self.scroll_tracker.cmd_capture = None;
                     let grid = self.term.grid();
-                    let abs_line = grid.history_size() as i64 + grid.cursor.point.line.0 as i64;
+                    let abs_line =
+                        self.scroll_tracker.total_scrolled as i64 + grid.cursor.point.line.0 as i64;
                     if self.prompt_lines.last().copied() != Some(abs_line) {
                         self.prompt_lines.push(abs_line);
                         if self.prompt_lines.len() > 512 {
@@ -354,23 +838,29 @@ impl TerminalBackend for AlacrittyBackend {
                     }
                 }
                 OscEvent::CommandOutputStart => {
-                    let grid = self.term.grid();
-                    self.last_cmd_start_history = Some(grid.history_size());
-                    self.last_cmd_start_cursor_line = Some(grid.cursor.point.line.0);
-                    self.active_output_capture = Some(Vec::new());
+                    let cur_line = self.term.grid().cursor.point.line.0;
+                    self.scroll_tracker.cmd_capture = Some(CmdCaptureState {
+                        begin_line: cur_line,
+                        evicted_lines: Vec::new(),
+                        evicted_bytes: 0,
+                    });
                 }
                 OscEvent::CommandFinished(exit_code) => {
                     if let Some(captured) = self.capture_output_since_start() {
                         self.last_command_output = Some(captured);
                     }
-                    self.active_output_capture = None;
+                    self.scroll_tracker.cmd_capture = None;
                     out.push(VtEvent::CommandFinished { exit_code });
                 }
             }
         }
 
         if cursor < bytes.len() {
-            self.processor.advance(&mut self.term, &bytes[cursor..]);
+            let mut handler = ScrollTrackingHandler {
+                term: &mut self.term,
+                tracker: &mut self.scroll_tracker,
+            };
+            self.processor.advance(&mut handler, &bytes[cursor..]);
         }
 
         for ev in self.events.drain() {
@@ -416,6 +906,39 @@ impl TerminalBackend for AlacrittyBackend {
         if cols == self.cols && rows == self.rows {
             return;
         }
+        let is_alt = self.term.mode().contains(TermMode::ALT_SCREEN);
+        let old_cols = self.cols;
+        let old_rows = self.rows;
+        let old_hist = self.term.grid().history_size();
+        let old_cursor_line = self.term.grid().cursor.point.line.0;
+
+        // Mirror `Grid::shrink_lines` / `Grid::grow_lines` so lines scrolled off a saturated
+        // scrollback buffer during a mid-command resize are captured before `term.resize` evicts them.
+        let mut expected_hist_after_row_resize = old_hist;
+        if !is_alt {
+            if rows < old_rows {
+                let required_scrolling =
+                    (old_cursor_line.max(0) as usize + 1).saturating_sub(rows as usize);
+                if required_scrolling > 0 {
+                    self.scroll_tracker.on_will_scroll_up(
+                        &self.term,
+                        required_scrolling,
+                        old_rows as i32,
+                    );
+                    expected_hist_after_row_resize = old_hist
+                        .saturating_add(required_scrolling)
+                        .min(self.scroll_tracker.max_scrollback);
+                }
+            } else if rows > old_rows {
+                let lines_added = (rows - old_rows) as usize;
+                let from_history = old_hist.min(lines_added);
+                if let Some(cap) = self.scroll_tracker.cmd_capture.as_mut() {
+                    cap.begin_line = cap.begin_line.saturating_add(from_history as i32);
+                }
+                expected_hist_after_row_resize = old_hist - from_history;
+            }
+        }
+
         self.cols = cols;
         self.rows = rows;
         let dims = TermDimensions {
@@ -423,6 +946,17 @@ impl TerminalBackend for AlacrittyBackend {
             rows: rows as usize,
         };
         self.term.resize(dims);
+        self.scroll_tracker.cols = cols;
+        self.scroll_tracker.scroll_region = (0, rows as i32);
+
+        if !is_alt
+            && cols != old_cols
+            && let Some(cap) = self.scroll_tracker.cmd_capture.as_mut()
+        {
+            let new_hist = self.term.grid().history_size();
+            let extra_hist_diff = new_hist as i32 - expected_hist_after_row_resize as i32;
+            cap.begin_line = cap.begin_line.saturating_sub(extra_hist_diff);
+        }
     }
 
     fn size(&self) -> Size {
@@ -564,17 +1098,17 @@ impl TerminalBackend for AlacrittyBackend {
         if grid_line < min_line || grid_line > max_line {
             return String::new();
         }
-        let mut s = String::with_capacity(self.cols as usize);
-        for c in 0..(self.cols as usize) {
-            let cell = &grid[Point::new(Line(grid_line), Column(c))];
-            if cell.flags.contains(AlacFlags::WIDE_CHAR_SPACER)
-                || cell.flags.contains(AlacFlags::LEADING_WIDE_CHAR_SPACER)
-            {
-                continue;
-            }
-            s.push(cell.c);
+        extract_grid_line_text(grid, self.cols, grid_line)
+    }
+
+    fn line_char_spans(&self, grid_line: i32) -> Vec<GridCharSpan> {
+        let grid = self.term.grid();
+        let min_line = -(grid.history_size() as i32);
+        let max_line = (self.rows as i32) - 1;
+        if grid_line < min_line || grid_line > max_line {
+            return Vec::new();
         }
-        s.trim_end().to_string()
+        extract_grid_line_spans(grid, self.cols, grid_line)
     }
 
     fn all_lines_text(&self) -> Vec<String> {
@@ -688,9 +1222,9 @@ impl TerminalBackend for AlacrittyBackend {
                 append_styled_line(&mut out, grid, line_idx, cols);
                 out.push_str("\x1b[0m\x1b[?7h\r\n");
             }
-            // Push the last scrollback line up into history by writing `rows` blank lines,
-            // then home and paint the exact visible screen.
-            for _ in 0..self.rows {
+            // Push the last scrollback line up into history by writing `rows - 1` blank lines
+            // (the final scrollback line already ended with `\r\n`), then home and paint the visible screen.
+            for _ in 0..self.rows.saturating_sub(1) {
                 out.push_str("\r\n");
             }
         }
@@ -704,11 +1238,16 @@ impl TerminalBackend for AlacrittyBackend {
             out.push_str("\x1b[0m");
         }
 
-        // 3. Restore cursor position.
+        // 3. Restore cursor position and cursor shape (DECSCUSR).
         let cur = grid.cursor.point;
         let cur_row = cur.line.0.clamp(0, max_line) + 1;
         let cur_col = (cur.column.0.min(cols.saturating_sub(1))) + 1;
         let _ = write!(out, "\x1b[{cur_row};{cur_col}H");
+        match self.term.cursor_style().shape {
+            AnsiCursorShape::Underline => out.push_str("\x1b[4 q"),
+            AnsiCursorShape::Beam => out.push_str("\x1b[6 q"),
+            AnsiCursorShape::Block | AnsiCursorShape::HollowBlock | AnsiCursorShape::Hidden => {}
+        }
 
         // 4. Restore active DEC private terminal modes (mouse, paste, wrap, cursor, focus).
         if mode.contains(TermMode::LINE_WRAP) {
@@ -755,6 +1294,48 @@ impl TerminalBackend for AlacrittyBackend {
     }
 }
 
+fn extract_grid_line_spans(
+    grid: &alacritty_terminal::grid::Grid<alacritty_terminal::term::cell::Cell>,
+    cols: u16,
+    grid_line: i32,
+) -> Vec<GridCharSpan> {
+    let mut spans = Vec::with_capacity(cols as usize);
+    for c in 0..cols {
+        let cell = &grid[Point::new(Line(grid_line), Column(c as usize))];
+        if cell.flags.contains(AlacFlags::WIDE_CHAR_SPACER)
+            || cell.flags.contains(AlacFlags::LEADING_WIDE_CHAR_SPACER)
+        {
+            continue;
+        }
+        let ch = if cell.c.is_control() { ' ' } else { cell.c };
+        let w = if cell.flags.contains(AlacFlags::WIDE_CHAR) {
+            2
+        } else {
+            1
+        };
+        spans.push(GridCharSpan {
+            ch,
+            col_start: c,
+            col_end: c.saturating_add(w).min(cols),
+        });
+    }
+    while spans.last().is_some_and(|s| s.ch.is_whitespace()) {
+        spans.pop();
+    }
+    spans
+}
+
+fn extract_grid_line_text(
+    grid: &alacritty_terminal::grid::Grid<alacritty_terminal::term::cell::Cell>,
+    cols: u16,
+    grid_line: i32,
+) -> String {
+    extract_grid_line_spans(grid, cols, grid_line)
+        .into_iter()
+        .map(|s| s.ch)
+        .collect()
+}
+
 fn kitty_flags_from_mode(mode: TermMode) -> u8 {
     let mut flags = 0u8;
     if mode.contains(TermMode::DISAMBIGUATE_ESC_CODES) {
@@ -788,7 +1369,12 @@ fn append_styled_line(
     for c in (0..cols).rev() {
         let cell = &grid[Point::new(Line(line_idx), Column(c))];
         let conv = convert_cell(cell);
-        if conv.ch != ' ' || conv.bg != Color::Default || conv.flags != 0 {
+        if conv.ch != ' '
+            || conv.bg != Color::Default
+            || conv.flags != 0
+            || conv.underline_color.is_some()
+            || cell.hyperlink().is_some()
+        {
             last_non_empty = c + 1;
             break;
         }
@@ -796,6 +1382,7 @@ fn append_styled_line(
 
     let mut cur_fg = Color::Default;
     let mut cur_bg = Color::Default;
+    let mut cur_ul: Option<Color> = None;
     let mut cur_flags = 0u16;
     let mut cur_hyperlink: Option<String> = None;
 
@@ -819,7 +1406,11 @@ fn append_styled_line(
             cur_hyperlink = next_hl;
         }
         let sflags = cell.flags & !(cell_flags::WIDE_CHAR | cell_flags::WIDE_CHAR_SPACER);
-        if cell.fg != cur_fg || cell.bg != cur_bg || sflags != cur_flags {
+        if cell.fg != cur_fg
+            || cell.bg != cur_bg
+            || cell.underline_color != cur_ul
+            || sflags != cur_flags
+        {
             out.push_str("\x1b[0");
             if (sflags & cell_flags::BOLD) != 0 {
                 out.push_str(";1");
@@ -830,11 +1421,18 @@ fn append_styled_line(
             if (sflags & cell_flags::ITALIC) != 0 {
                 out.push_str(";3");
             }
-            if (sflags & cell_flags::UNDERLINE) != 0 {
+            if (sflags & cell_flags::UNDERCURL) != 0 {
+                out.push_str(";4:3");
+            } else if (sflags & cell_flags::DOUBLE_UNDERLINE) != 0 {
+                out.push_str(";4:2");
+            } else if (sflags & cell_flags::UNDERLINE) != 0 {
                 out.push_str(";4");
             }
             if (sflags & cell_flags::INVERSE) != 0 {
                 out.push_str(";7");
+            }
+            if (sflags & cell_flags::HIDDEN) != 0 {
+                out.push_str(";8");
             }
             if (sflags & cell_flags::STRIKETHROUGH) != 0 {
                 out.push_str(";9");
@@ -857,9 +1455,21 @@ fn append_styled_line(
                     let _ = write!(out, ";48;2;{r};{g};{b}");
                 }
             }
+            if let Some(ul) = cell.underline_color {
+                match ul {
+                    Color::Default => {}
+                    Color::Indexed(i) => {
+                        let _ = write!(out, ";58;5;{i}");
+                    }
+                    Color::Rgb(r, g, b) => {
+                        let _ = write!(out, ";58;2;{r};{g};{b}");
+                    }
+                }
+            }
             out.push('m');
             cur_fg = cell.fg;
             cur_bg = cell.bg;
+            cur_ul = cell.underline_color;
             cur_flags = sflags;
         }
         out.push(if cell.ch.is_control() { ' ' } else { cell.ch });
@@ -907,8 +1517,8 @@ fn collect_osc8_spans(
     anchor_col: u16,
     target_uri: &str,
 ) -> Vec<(u16, u16, u16)> {
-    let min_vis_line = -display_offset;
-    let max_vis_line = (rows as i32) - 1 - display_offset;
+    let min_vis_line = (-display_offset).max(-(grid.history_size() as i32));
+    let max_vis_line = ((rows as i32) - 1 - display_offset).min((rows as i32) - 1);
     let matches_cell = |line: i32, c: u16| -> bool {
         grid[Point::new(Line(line), Column(c as usize))]
             .hyperlink()
@@ -1025,7 +1635,7 @@ fn detect_plain_url(
             } else {
                 1
             };
-            chars.push(if cell.c == '\0' { ' ' } else { cell.c });
+            chars.push(if cell.c.is_control() { ' ' } else { cell.c });
             cells.push((l, c, width));
         }
     }
@@ -1137,7 +1747,7 @@ fn find_plain_urls(chars: &[char]) -> Vec<(usize, usize, String)> {
         if end > i {
             let raw: String = chars[i..end].iter().collect();
             let normalized = if is_www {
-                if raw[4..].contains('.') {
+                if raw.get(4..).is_some_and(|rest| rest.contains('.')) {
                     format!("https://{raw}")
                 } else {
                     String::new()
@@ -1475,5 +2085,229 @@ mod tests {
         vt.feed(b" world\x1b[?2026l");
         assert!(!vt.is_sync_updating());
         assert!(!vt.modes().sync_update);
+        assert!(!vt.line_text(0).contains('\t'));
+    }
+
+    #[test]
+    fn bare_www_dot_never_panics_and_scrollback_replay_is_exact() {
+        let mut vt = AlacrittyBackend::new(Size { cols: 30, rows: 5 }, 200);
+        vt.feed(b"See www. and www.. here\r\n");
+        assert!(vt.link_at(5, 0).is_none());
+        assert!(vt.first_link_on_row(0).is_none());
+
+        // Push 12 lines through a 5-row viewport -> exact history_lines after replay (no blank line).
+        let mut vt2 = AlacrittyBackend::new(Size { cols: 24, rows: 5 }, 200);
+        for i in 0..12 {
+            vt2.feed(format!("line-{i:02}\r\n").as_bytes());
+        }
+        let orig_hist = vt2.history_lines();
+        assert!(orig_hist > 0);
+        let replay = vt2.export_ansi_replay();
+        let mut restored = AlacrittyBackend::new(Size { cols: 24, rows: 5 }, 200);
+        restored.feed(&replay);
+        assert_eq!(restored.history_lines(), orig_hist);
+        assert_eq!(restored.line_text(-1), vt2.line_text(-1));
+        assert_eq!(restored.line_text(0), vt2.line_text(0));
+
+        // Bracketed paste strips nested/reassembled and C1 breakout delimiters too.
+        let modes = TerminalModes {
+            bracketed_paste: true,
+            ..TerminalModes::default()
+        };
+        let encoded = encode_paste_to_pty("safe\x1b[201~evil\x1b[200~text", modes);
+        assert_eq!(encoded, b"\x1b[200~safeeviltext\x1b[201~");
+        let nested = encode_paste_to_pty("a\x1b[20\x1b[201~1~b\x1b[20\x1b[200~1~c\u{9b}201~d", modes);
+        assert_eq!(nested, b"\x1b[200~abcd\x1b[201~");
+
+        // RIS (`ESC c`) resets modifyOtherKeys and sync_update.
+        let mut vt3 = AlacrittyBackend::new(Size { cols: 20, rows: 4 }, 100);
+        vt3.feed(b"\x1b[>4;2m\x1b[?2026h");
+        assert_eq!(vt3.modes().modify_other_keys, 2);
+        assert!(vt3.is_sync_updating());
+        vt3.feed(b"\x1bc");
+        assert_eq!(vt3.modes().modify_other_keys, 0);
+        assert!(!vt3.is_sync_updating());
+    }
+
+    #[test]
+    fn export_ansi_replay_handles_edges_styles_wide_chars_cursor_shape_and_trailing_links() {
+        // Edge case 1: replay_history == 1 on rows == 5 AND rows == 1.
+        for rows in [1u16, 5u16] {
+            let mut vt = AlacrittyBackend::new(Size { cols: 20, rows }, 100);
+            for i in 0..=rows {
+                vt.feed(format!("r{i}\r\n").as_bytes());
+            }
+            let orig_hist = vt.history_lines();
+            assert!(orig_hist >= 1);
+            let replay = vt.export_ansi_replay();
+            let mut restored = AlacrittyBackend::new(Size { cols: 20, rows }, 100);
+            restored.feed(&replay);
+            assert_eq!(restored.history_lines(), orig_hist, "rows={rows}");
+            assert_eq!(restored.line_text(-1), vt.line_text(-1), "rows={rows}");
+            assert_eq!(restored.line_text(0), vt.line_text(0), "rows={rows}");
+        }
+
+        // Edge case 2: DOUBLE_UNDERLINE, UNDERCURL, HIDDEN, underline_color, Beam cursor,
+        // wide char at right edge, and OSC 8 link on trailing spaces.
+        let mut vt = AlacrittyBackend::new(Size { cols: 12, rows: 4 }, 100);
+        vt.feed(
+            concat!(
+                "\x1b[4:2;58;2;255;10;20mD\x1b[0m",
+                "\x1b[4:3;58;5;196mU\x1b[0m",
+                "\x1b[8mH\x1b[0m",
+                "ab\x1b]8;;https://example.com/sp\x07  \x1b]8;;\x07\r\n",
+                "0123456789中\x1b[6 q"
+            )
+            .as_bytes(),
+        );
+        let replay = vt.export_ansi_replay();
+        let mut restored = AlacrittyBackend::new(Size { cols: 12, rows: 4 }, 100);
+        restored.feed(&replay);
+        let snap = restored.snapshot();
+
+        assert_ne!(snap.cells[0].flags & cell_flags::DOUBLE_UNDERLINE, 0);
+        assert_eq!(snap.cells[0].underline_color, Some(Color::Rgb(255, 10, 20)));
+        assert_ne!(snap.cells[1].flags & cell_flags::UNDERCURL, 0);
+        assert_eq!(snap.cells[1].underline_color, Some(Color::Indexed(196)));
+        assert_ne!(snap.cells[2].flags & cell_flags::HIDDEN, 0);
+        assert_eq!(snap.cursor.shape, CursorShape::Beam);
+
+        // Trailing space OSC 8 hyperlink survived replay.
+        let link = restored.link_at(5, 0).expect("trailing space OSC 8 link");
+        assert_eq!(link.url, "https://example.com/sp");
+
+        // Wide char '中' on row 1 cols 10..12 survived replay cleanly.
+        let row1 = 12usize;
+        assert_eq!(snap.cells[row1 + 10].ch, '中');
+        assert_ne!(snap.cells[row1 + 10].flags & cell_flags::WIDE_CHAR, 0);
+        assert_ne!(snap.cells[row1 + 11].flags & cell_flags::WIDE_CHAR_SPACER, 0);
+    }
+
+    #[test]
+    fn osc133_captures_output_accurately_when_scrollback_is_saturated() {
+        // Small 4-row screen with tiny 4-line scrollback: saturate scrollback completely first.
+        let mut vt = AlacrittyBackend::new(Size { cols: 24, rows: 4 }, 4);
+        for i in 0..12 {
+            vt.feed(format!("old-{i}\r\n").as_bytes());
+        }
+        assert_eq!(vt.history_lines(), 4);
+
+        // 1) Command output fits within grid+scrollback while scrollback is already saturated.
+        vt.feed(b"\x1b]133;C\x07cmd-a\r\ncmd-b\r\ncmd-c\r\n\x1b]133;D;0\x07");
+        assert_eq!(vt.last_command_output(), Some("cmd-a\ncmd-b\ncmd-c"));
+
+        // 2) Command output exceeds rows + scrollback_lines (lines evicted off top mid-command).
+        let mut payload = String::from("\x1b]133;C\x07");
+        let mut expected = Vec::new();
+        for i in 1..=10 {
+            payload.push_str(&format!("out-{i:02}\r\n"));
+            expected.push(format!("out-{i:02}"));
+        }
+        payload.push_str("\x1b]133;D;0\x07");
+        vt.feed(payload.as_bytes());
+        assert_eq!(vt.last_command_output(), Some(expected.join("\n").as_str()));
+
+        // 3) Soft-wrapped long line scrolling while scrollback is saturated.
+        vt.feed(b"\x1b]133;C\x07012345678901234567890123wrap-tail\r\n\x1b]133;D;0\x07");
+        assert_eq!(
+            vt.last_command_output(),
+            Some("012345678901234567890123\nwrap-tail")
+        );
+
+        // 4) Even with 0 scrollback lines, multi-line command output is captured completely.
+        let mut vt0 = AlacrittyBackend::new(Size { cols: 20, rows: 3 }, 0);
+        for i in 0..5 {
+            vt0.feed(format!("pre-{i}\r\n").as_bytes());
+        }
+        vt0.feed(b"\x1b]133;C\x07l1\r\nl2\r\nl3\r\nl4\r\nl5\r\n\x1b]133;D;0\x07");
+        assert_eq!(vt0.last_command_output(), Some("l1\nl2\nl3\nl4\nl5"));
+    }
+
+    #[test]
+    fn osc133_handles_clear_screen_clear_scrollback_decstbm_alt_screen_and_resize_on_saturated_buffer()
+    {
+        // Helper to saturate a 4-row, 4-scrollback VT.
+        let saturated_vt = || {
+            let mut vt = AlacrittyBackend::new(Size { cols: 24, rows: 4 }, 4);
+            for i in 0..10 {
+                vt.feed(format!("old-{i}\r\n").as_bytes());
+            }
+            assert_eq!(vt.history_lines(), 4);
+            vt
+        };
+
+        // 1) CSI 2J (clear viewport) + CSI 3J (clear scrollback) mid-command on saturated buffer.
+        let mut vt = saturated_vt();
+        vt.feed(
+            b"\x1b]133;C\x07before-clear\r\n\x1b[2J\x1b[Hmid-line\r\n\x1b[3Jafter-3j\r\n\x1b]133;D;0\x07",
+        );
+        assert_eq!(
+            vt.last_command_output(),
+            Some("before-clear\nmid-line\nafter-3j")
+        );
+
+        // 2) Alt-screen TUI command (`\x1b[?1049h ... \x1b[?1049l`) does not pollute primary capture.
+        let mut vt_alt = saturated_vt();
+        vt_alt.feed(
+            b"\x1b]133;C\x07pre-tui\r\n\x1b[?1049htui-1\r\ntui-2\r\ntui-3\r\ntui-4\r\ntui-5\r\n\x1b[?1049lpost-tui\r\n\x1b]133;D;0\x07",
+        );
+        assert_eq!(vt_alt.last_command_output(), Some("pre-tui\npost-tui"));
+
+        // 3) Custom DECSTBM region (`CSI 2;4r` rotates within rows 1..4 without polluting history;
+        //    `CSI 1;2r` preserves fixed bottom rows).
+        let mut vt_reg = saturated_vt();
+        vt_reg.feed(b"\x1b[2;4r\x1b[2;1H\x1b]133;C\x07r1\r\nr2\r\nr3\r\nr4\r\n\x1b]133;D;0\x07");
+        assert_eq!(vt_reg.last_command_output(), Some("r3\nr4"));
+
+        // Fixed bottom row below `CSI 1;2r`: command starting at row 3 (1-based row 4) must not shift
+        // when top region scrolls.
+        let mut vt_fixed = saturated_vt();
+        vt_fixed.feed(b"\x1b[1;2r\x1b[4;1H\x1b]133;C\x07footer-text\x1b[1;1H\x1b[1S\x1b[4;12H\x1b]133;D;0\x07");
+        assert_eq!(vt_fixed.last_command_output(), Some("footer-text"));
+
+        // 4) Mid-command row shrink + grow on saturated scrollback captures every line without loss.
+        let mut vt_rsz = saturated_vt();
+        vt_rsz.feed(b"\x1b]133;C\x07m1\r\nm2\r\nm3\r\nm4\r\nm5\r\nm6\r\n");
+        vt_rsz.resize(Size { cols: 24, rows: 2 });
+        vt_rsz.feed(b"m7\r\nm8\r\n");
+        vt_rsz.resize(Size { cols: 24, rows: 5 });
+        vt_rsz.feed(b"m9\r\n\x1b]133;D;0\x07");
+        assert_eq!(
+            vt_rsz.last_command_output(),
+            Some("m1\nm2\nm3\nm4\nm5\nm6\nm7\nm8\nm9")
+        );
+    }
+
+    #[test]
+    fn line_char_spans_matches_exact_grid_columns_for_wide_and_wrapped_chars() {
+        let mut vt = AlacrittyBackend::new(Size { cols: 10, rows: 3 }, 10);
+        // Row 0: "a" (col 0..1), "中" (col 1..3), " " (col 3..4), "ok" (col 4..6)
+        vt.feed("a中 ok\r\n".as_bytes());
+        let spans = vt.line_char_spans(0);
+        assert_eq!(
+            spans,
+            vec![
+                GridCharSpan { ch: 'a', col_start: 0, col_end: 1 },
+                GridCharSpan { ch: '中', col_start: 1, col_end: 3 },
+                GridCharSpan { ch: ' ', col_start: 3, col_end: 4 },
+                GridCharSpan { ch: 'o', col_start: 4, col_end: 5 },
+                GridCharSpan { ch: 'k', col_start: 5, col_end: 6 },
+            ]
+        );
+        assert_eq!(vt.line_text(0), "a中 ok");
+
+        // Row 1: 9 ASCII chars + wide char '字' wraps to row 2 with LEADING_WIDE_CHAR_SPACER at col 9.
+        vt.feed("123456789字x".as_bytes());
+        let row1_spans = vt.line_char_spans(1);
+        assert_eq!(row1_spans.len(), 9);
+        assert_eq!(row1_spans[8], GridCharSpan { ch: '9', col_start: 8, col_end: 9 });
+        let row2_spans = vt.line_char_spans(2);
+        assert_eq!(
+            row2_spans,
+            vec![
+                GridCharSpan { ch: '字', col_start: 0, col_end: 2 },
+                GridCharSpan { ch: 'x', col_start: 2, col_end: 3 },
+            ]
+        );
     }
 }
