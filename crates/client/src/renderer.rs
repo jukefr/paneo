@@ -114,9 +114,14 @@ impl AnsiRenderer {
                 }
             }
 
+            let mut non_default_end = row_len;
+            while non_default_end > 0 && dirty_row.cells[non_default_end - 1] == Cell::default() {
+                non_default_end -= 1;
+            }
+
             let mut cursor_x: Option<u16> = None;
 
-            for (x_idx, &cell) in dirty_row.cells.iter().take(row_len).enumerate() {
+            for (x_idx, &cell) in dirty_row.cells.iter().take(non_default_end).enumerate() {
                 let x = x_idx as u16;
                 let idx = row_offset + x_idx;
                 if !paint[x_idx] {
@@ -220,6 +225,46 @@ impl AnsiRenderer {
             if cur_hyperlink.is_some() {
                 self.buf.extend_from_slice(b"\x1b]8;;\x07");
                 cur_hyperlink = None;
+            }
+
+            // Erase any newly-cleared default blank suffix with EL (`\x1b[K`) instead of writing
+            // explicit space glyphs so outer terminal selections (Shift+Drag) stay whitespace-free.
+            if non_default_end < row_len {
+                let mut first_dirty_blank = None;
+                for (x_idx, &cell) in dirty_row
+                    .cells
+                    .iter()
+                    .enumerate()
+                    .take(row_len)
+                    .skip(non_default_end)
+                {
+                    self.prev_cells[row_offset + x_idx] = cell;
+                    if first_dirty_blank.is_none() && paint[x_idx] {
+                        first_dirty_blank = Some(x_idx as u16);
+                    }
+                }
+                if !frame.full
+                    && !size_changed
+                    && let Some(clear_x) = first_dirty_blank
+                {
+                    if cursor_x != Some(clear_x) {
+                        let _ = write!(self.buf, "\x1b[{};{}H", y + 1, clear_x + 1);
+                    }
+                    if !style_initialized
+                        || cur_fg != Color::Default
+                        || cur_bg != Color::Default
+                        || cur_ul.is_some()
+                        || cur_flags != 0
+                    {
+                        self.buf.extend_from_slice(b"\x1b[0m");
+                        cur_fg = Color::Default;
+                        cur_bg = Color::Default;
+                        cur_ul = None;
+                        cur_flags = 0;
+                        style_initialized = true;
+                    }
+                    self.buf.extend_from_slice(b"\x1b[K");
+                }
             }
         }
 
@@ -749,5 +794,63 @@ mod tests {
         let s4 = String::from_utf8(out).unwrap();
         assert!(s4.contains("\x1b[1;2H"), "must clear old 'Z' at col 1: {s4:?}");
         assert!(s4.contains("✅"), "must repaint wide char at col 0: {s4:?}");
+    }
+
+    #[test]
+    fn renderer_uses_el_for_trailing_default_blanks_instead_of_explicit_spaces() {
+        let mut r = AnsiRenderer::new();
+        let make = |cells: Vec<Cell>, full: bool| RenderFrame {
+            cols: 5,
+            rows: 1,
+            full,
+            dirty_rows: vec![DirtyRow { y: 0, cells }],
+            hyperlinks: Vec::new(),
+            cursor: CursorState {
+                x: 0,
+                y: 0,
+                shape: CursorShape::Block,
+                visible: true,
+            },
+            title: None,
+            mouse_tracking: true,
+        };
+
+        let mut out = Vec::new();
+        r.render(
+            &mut out,
+            &make(
+                vec![
+                    Cell { ch: 'h', ..Cell::default() },
+                    Cell { ch: 'i', ..Cell::default() },
+                    Cell { ch: '!', ..Cell::default() },
+                    Cell::default(),
+                    Cell::default(),
+                ],
+                true,
+            ),
+        )
+        .unwrap();
+        let s1 = String::from_utf8(out.clone()).unwrap();
+        assert!(s1.contains("hi!"));
+        assert!(!s1.contains("hi!  "), "full frame should not paint explicit trailing spaces");
+
+        // Shorten line from "hi!" to "h": cols 1..5 cleared with EL (`\x1b[K`).
+        out.clear();
+        r.render(
+            &mut out,
+            &make(
+                vec![
+                    Cell { ch: 'h', ..Cell::default() },
+                    Cell::default(),
+                    Cell::default(),
+                    Cell::default(),
+                    Cell::default(),
+                ],
+                false,
+            ),
+        )
+        .unwrap();
+        let s2 = String::from_utf8(out).unwrap();
+        assert!(s2.contains("\x1b[K"), "delta clear should emit EL: {s2:?}");
     }
 }

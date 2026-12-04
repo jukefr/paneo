@@ -1277,7 +1277,9 @@ impl PaneoState {
                 }
                 VtEvent::ClipboardCopy(text) => {
                     if let Some(cid) = target_client {
-                        let b64 = base64_encode(text.as_bytes());
+                        let formatted =
+                            format_copied_text(text, self.config.general.trim_copied_whitespace);
+                        let b64 = base64_encode(formatted.as_bytes());
                         effects.push(CoreEffect::Passthrough {
                             client_id: cid,
                             event: PassthroughEvent::Osc52Clipboard {
@@ -5690,6 +5692,32 @@ mod tests {
                 event: PassthroughEvent::Osc52Clipboard { data_base64, .. },
                 ..
             } if data_base64 == &base64_encode(b"   first line")
+        )));
+
+        // OSC 52 copies emitted by inner apps (like agy with mouse capture enabled) also respect
+        // `trim_copied_whitespace`.
+        let raw_osc52 = base64_encode(b"  indented line 1  \n    indented line 2  ");
+        let osc52_seq = format!("\x1b]52;c;{raw_osc52}\x07");
+
+        // With trim_copied_whitespace = false, indentation is preserved.
+        let eff_osc_untrimmed = state.feed_pty_output(pid, osc52_seq.as_bytes());
+        assert!(eff_osc_untrimmed.iter().any(|e| matches!(
+            e,
+            CoreEffect::Passthrough {
+                event: PassthroughEvent::Osc52Clipboard { data_base64, .. },
+                ..
+            } if data_base64 == &base64_encode(b"  indented line 1  \n    indented line 2  ")
+        )));
+
+        // Re-enable trim_copied_whitespace = true: leading & trailing spaces per line are trimmed.
+        state.update_config(Config::default());
+        let eff_osc_trimmed = state.feed_pty_output(pid, osc52_seq.as_bytes());
+        assert!(eff_osc_trimmed.iter().any(|e| matches!(
+            e,
+            CoreEffect::Passthrough {
+                event: PassthroughEvent::Osc52Clipboard { data_base64, .. },
+                ..
+            } if data_base64 == &base64_encode(b"indented line 1\nindented line 2")
         )));
     }
 
