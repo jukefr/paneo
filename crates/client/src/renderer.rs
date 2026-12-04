@@ -146,6 +146,7 @@ impl AnsiRenderer {
                     let right_needs_clear = (prev_right.flags & cell_flags::WIDE_CHAR_SPACER) == 0
                         && (prev_right.ch != ' '
                             || prev_right.bg != cell.bg
+                            || prev_right.flags != 0
                             || prev_right.hyperlink != 0);
                     if right_needs_clear {
                         if cur_hyperlink.is_some() {
@@ -320,8 +321,17 @@ impl AnsiRenderer {
                 selection,
                 data_base64,
             } => {
-                write!(out, "\x1b]52;{selection};{data_base64}\x07")?;
-                if let Some(decoded) = base64_decode(data_base64) {
+                let safe_sel: String = selection
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .collect();
+                let safe_b64: String = data_base64
+                    .chars()
+                    .filter(|&c| !c.is_control() && c != '\x07' && c != '\x1b')
+                    .collect();
+                let sel = if safe_sel.is_empty() { "c" } else { &safe_sel };
+                write!(out, "\x1b]52;{sel};{safe_b64}\x07")?;
+                if let Some(decoded) = base64_decode(&safe_b64) {
                     copy_to_local_clipboard(decoded);
                 }
             }
@@ -375,11 +385,52 @@ fn is_safe_open_url(url: &str) -> bool {
         || lower.starts_with("mailto:")
 }
 
+fn run_open_candidates(candidates: &[(&str, &[&str])], target: &str) -> Option<usize> {
+    use std::process::{Command, Stdio};
+
+    for (idx, &(bin, prefix_args)) in candidates.iter().enumerate() {
+        if let Ok(mut child) = Command::new(bin)
+            .args(prefix_args)
+            .arg(target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            && child.wait().is_ok_and(|s| s.success())
+        {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn run_clipboard_candidates(candidates: &[(&str, &[&str])], bytes: &[u8]) -> Option<usize> {
+    use std::process::{Command, Stdio};
+
+    for (idx, &(bin, args)) in candidates.iter().enumerate() {
+        if let Ok(mut child) = Command::new(bin)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            let write_ok = if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(bytes).is_ok()
+            } else {
+                false
+            };
+            if child.wait().is_ok_and(|s| s.success()) && write_ok {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
 /// Open a validated URL using the attached client's desktop environment (`xdg-open`, fallback
 /// `gio open`) on a detached background thread so browser output never touches the terminal.
 fn open_url_in_browser(url: String) {
-    use std::process::{Command, Stdio};
-
     let trimmed = url.trim().to_string();
     if !is_safe_open_url(&trimmed) {
         return;
@@ -393,27 +444,13 @@ fn open_url_in_browser(url: String) {
 
     std::thread::spawn(move || {
         let candidates: [(&str, &[&str]); 2] = [("xdg-open", &[]), ("gio", &["open"])];
-        for (bin, prefix_args) in candidates {
-            if let Ok(mut child) = Command::new(bin)
-                .args(prefix_args)
-                .arg(&trimmed)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            {
-                let _ = child.wait();
-                break;
-            }
-        }
+        let _ = run_open_candidates(&candidates, &trimmed);
     });
 }
 
 /// Best-effort local clipboard sync (Wayland `wl-copy` or X11 `xclip`/`xsel`)
 /// running off the render thread so OSC 52 works over SSH and local paste works everywhere.
 fn copy_to_local_clipboard(bytes: Vec<u8>) {
-    use std::process::{Command, Stdio};
-
     let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
     let has_x11 = std::env::var_os("DISPLAY").is_some();
     if !has_wayland && !has_x11 {
@@ -434,28 +471,19 @@ fn copy_to_local_clipboard(bytes: Vec<u8>) {
             ]
         };
 
-        for (bin, args) in candidates {
-            if let Ok(mut child) = Command::new(bin)
-                .args(args)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            {
-                if let Some(mut stdin) = child.stdin.take() {
-                    let _ = stdin.write_all(&bytes);
-                }
-                let _ = child.wait();
-                break;
-            }
-        }
+        let _ = run_clipboard_candidates(&candidates, &bytes);
     });
 }
 
 fn local_hostname() -> String {
     std::fs::read_to_string("/proc/sys/kernel/hostname")
         .ok()
-        .map(|s| s.trim().to_string())
+        .map(|s| {
+            s.trim()
+                .chars()
+                .filter(|&c| !c.is_control() && c != '\x07' && c != '\x1b')
+                .collect::<String>()
+        })
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "localhost".to_string())
 }
@@ -852,5 +880,101 @@ mod tests {
         .unwrap();
         let s2 = String::from_utf8(out).unwrap();
         assert!(s2.contains("\x1b[K"), "delta clear should emit EL: {s2:?}");
+    }
+
+    #[test]
+    fn renderer_clears_styled_space_under_wide_char_and_sanitizes_osc52() {
+        let mut r = AnsiRenderer::new();
+        let make = |cells: Vec<Cell>, full: bool| RenderFrame {
+            cols: 2,
+            rows: 1,
+            full,
+            dirty_rows: vec![DirtyRow { y: 0, cells }],
+            hyperlinks: Vec::new(),
+            cursor: CursorState::default(),
+            title: None,
+            mouse_tracking: true,
+        };
+
+        let mut out = Vec::new();
+        r.render(
+            &mut out,
+            &make(
+                vec![
+                    Cell::default(),
+                    Cell {
+                        ch: ' ',
+                        flags: cell_flags::INVERSE,
+                        ..Cell::default()
+                    },
+                ],
+                true,
+            ),
+        )
+        .unwrap();
+
+        out.clear();
+        r.render(
+            &mut out,
+            &make(
+                vec![
+                    Cell {
+                        ch: '✅',
+                        flags: cell_flags::WIDE_CHAR,
+                        ..Cell::default()
+                    },
+                    Cell {
+                        ch: ' ',
+                        flags: cell_flags::WIDE_CHAR_SPACER,
+                        ..Cell::default()
+                    },
+                ],
+                false,
+            ),
+        )
+        .unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(
+            s.contains("\x1b[1;2H"),
+            "must explicitly clear styled INVERSE space at col 1 before painting wide char: {s:?}"
+        );
+
+        let mut osc_out = Vec::new();
+        r.emit_passthrough(
+            &mut osc_out,
+            &PassthroughEvent::Osc52Clipboard {
+                selection: "c;\x07evil".into(),
+                data_base64: "aGVs\x1b\x07bG8=".into(),
+            },
+        )
+        .unwrap();
+        let osc = String::from_utf8(osc_out).unwrap();
+        assert_eq!(osc, "\x1b]52;cevil;aGVsbG8=\x07");
+    }
+
+    #[test]
+    fn open_and_clipboard_helpers_fall_back_when_first_candidate_exits_nonzero() {
+        let open_candidates: [(&str, &[&str]); 3] = [
+            ("/bin/sh", &["-c", "exit 1"]),
+            ("/bin/sh", &["-c", "exit 0"]),
+            ("/bin/sh", &["-c", "exit 1"]),
+        ];
+        assert_eq!(
+            run_open_candidates(&open_candidates, "https://example.com"),
+            Some(1)
+        );
+
+        let all_fail: [(&str, &[&str]); 2] = [
+            ("/bin/sh", &["-c", "exit 1"]),
+            ("paneo-nonexistent-helper-binary-xyz", &[]),
+        ];
+        assert!(run_open_candidates(&all_fail, "https://example.com").is_none());
+
+        let clip_candidates: [(&str, &[&str]); 3] = [
+            ("/bin/sh", &["-c", "cat >/dev/null; exit 1"]),
+            ("/bin/sh", &["-c", "cat >/dev/null; exit 0"]),
+            ("/bin/sh", &["-c", "exit 1"]),
+        ];
+        assert_eq!(run_clipboard_candidates(&clip_candidates, b"hello"), Some(1));
     }
 }

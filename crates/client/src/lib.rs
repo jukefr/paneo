@@ -34,18 +34,35 @@ struct TerminalGuard {
     mouse_enabled: bool,
 }
 
+fn enter_terminal_modes<W: Write>(out: &mut W) -> io::Result<()> {
+    if let Err(e) = execute!(
+        out,
+        EnterAlternateScreen,
+        EnableBracketedPaste,
+        EnableFocusChange,
+        EnableMouseCapture
+    ) {
+        let _ = execute!(
+            out,
+            DisableMouseCapture,
+            DisableFocusChange,
+            DisableBracketedPaste,
+            LeaveAlternateScreen
+        );
+        let _ = out.flush();
+        return Err(e);
+    }
+    Ok(())
+}
+
 impl TerminalGuard {
     fn enter() -> Result<Self> {
         enable_raw_mode().context("failed to enable terminal raw mode")?;
         let mut stdout = io::stdout();
-        execute!(
-            stdout,
-            EnterAlternateScreen,
-            EnableBracketedPaste,
-            EnableFocusChange,
-            EnableMouseCapture
-        )
-        .context("failed to initialize alternate screen")?;
+        if let Err(e) = enter_terminal_modes(&mut stdout) {
+            let _ = disable_raw_mode();
+            return Err(e).context("failed to initialize alternate screen");
+        }
 
         let term = std::env::var("TERM").unwrap_or_default();
         let allow_kitty = !matches!(term.as_str(), "" | "dumb" | "linux" | "vt100");
@@ -99,12 +116,64 @@ impl Drop for TerminalGuard {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub enum AttachOutcome {
     Detached(Option<String>),
     Reexec {
         binary_path: String,
         session_name: String,
     },
+}
+
+/// After a `write_frame` error (e.g. EPIPE during daemon hot-reload or clean detach),
+/// briefly drain `server_rx` so an in-flight `ServerReloading` / `Detached` / `Error`
+/// frame still in the kernel socket buffer is not missed when `reader_task` is aborted.
+async fn recover_outcome_after_write_err(
+    server_rx: &mut mpsc::Receiver<std::result::Result<ServerMessage, String>>,
+) -> (AttachOutcome, bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(120);
+    loop {
+        let item = match server_rx.try_recv() {
+            Ok(v) => Some(v),
+            Err(mpsc::error::TryRecvError::Disconnected) => None,
+            Err(mpsc::error::TryRecvError::Empty) => {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                match tokio::time::timeout(remaining, server_rx.recv()).await {
+                    Ok(v) => v,
+                    Err(_) => break,
+                }
+            }
+        };
+        match item {
+            Some(Ok(ServerMessage::ServerReloading {
+                binary_path,
+                session_name,
+            })) => {
+                return (
+                    AttachOutcome::Reexec {
+                        binary_path,
+                        session_name,
+                    },
+                    false,
+                );
+            }
+            Some(Ok(ServerMessage::Detached { reason })) => {
+                return (AttachOutcome::Detached(Some(reason)), false);
+            }
+            Some(Ok(ServerMessage::Error { message })) => {
+                return (AttachOutcome::Detached(Some(format!("error: {message}"))), false);
+            }
+            Some(Ok(_)) => {}
+            Some(Err(_)) | None => break,
+        }
+    }
+    (
+        AttachOutcome::Detached(Some("disconnected from daemon".to_string())),
+        true,
+    )
 }
 
 pub async fn run_attach(
@@ -148,6 +217,8 @@ pub async fn run_attach(
         other => bail!("unexpected handshake response: {other:?}"),
     };
 
+    let mut term_guard = TerminalGuard::enter()?;
+
     // Spawn a dedicated reader task so `read_frame` is never cancelled mid-frame by `tokio::select!`.
     // Cancelling `read_exact` inside `select!` corrupts the length-prefixed framing stream.
     let (server_tx, mut server_rx) = mpsc::channel::<std::result::Result<ServerMessage, String>>(128);
@@ -173,16 +244,15 @@ pub async fn run_attach(
         }
     });
 
-    let mut term_guard = TerminalGuard::enter()?;
     let stop_flag = Arc::new(AtomicBool::new(false));
     let (input_tx, mut input_rx) = mpsc::channel::<ClientMessage>(256);
 
     // Spawn blocking terminal input thread using poll so shutdown is clean and responsive.
     let stop_input = Arc::clone(&stop_flag);
-    let input_thread = std::thread::Builder::new()
+    let input_thread = match std::thread::Builder::new()
         .name("paneo-input".to_string())
         .spawn(move || {
-            while !stop_input.load(Ordering::Relaxed) {
+            while !stop_input.load(Ordering::Acquire) {
                 match crossterm::event::poll(Duration::from_millis(50)) {
                     Ok(true) => match crossterm::event::read() {
                         Ok(ev) => {
@@ -198,7 +268,14 @@ pub async fn run_attach(
                     Err(_) => break,
                 }
             }
-        })?;
+        }) {
+        Ok(handle) => handle,
+        Err(e) => {
+            reader_task.abort();
+            drop(term_guard);
+            return Err(e.into());
+        }
+    };
 
     let mut renderer = AnsiRenderer::new();
     let mut stdout = io::stdout();
@@ -225,6 +302,7 @@ pub async fn run_attach(
 
     let mut last_known_session = initial_session_name;
     let mut unexpected_disconnect = false;
+    let mut loop_err: Option<anyhow::Error> = None;
 
     loop {
         tokio::select! {
@@ -254,6 +332,8 @@ pub async fn run_attach(
                                     .await
                                     .is_err()
                                 {
+                                    (outcome, unexpected_disconnect) =
+                                        recover_outcome_after_write_err(&mut server_rx).await;
                                     break;
                                 }
                             }
@@ -261,10 +341,16 @@ pub async fn run_attach(
                                 continue;
                             }
                         }
-                        renderer.render(&mut stdout, &frame)?;
+                        if let Err(e) = renderer.render(&mut stdout, &frame) {
+                            loop_err = Some(e.into());
+                            break;
+                        }
                     }
                     Some(Ok(ServerMessage::Passthrough(ev))) => {
-                        renderer.emit_passthrough(&mut stdout, &ev)?;
+                        if let Err(e) = renderer.emit_passthrough(&mut stdout, &ev) {
+                            loop_err = Some(e.into());
+                            break;
+                        }
                     }
                     Some(Ok(ServerMessage::Detached { reason })) => {
                         outcome = AttachOutcome::Detached(Some(reason));
@@ -303,6 +389,8 @@ pub async fn run_attach(
                     last_sent_size = sz;
                 }
                 if write_frame(&mut writer, &msg).await.is_err() {
+                    (outcome, unexpected_disconnect) =
+                        recover_outcome_after_write_err(&mut server_rx).await;
                     break;
                 }
             }
@@ -317,6 +405,8 @@ pub async fn run_attach(
                     if cur != last_sent_size && cur.cols > 0 && cur.rows > 0 {
                         last_sent_size = cur;
                         if write_frame(&mut writer, &ClientMessage::Resize(cur)).await.is_err() {
+                            (outcome, unexpected_disconnect) =
+                                recover_outcome_after_write_err(&mut server_rx).await;
                             break;
                         }
                     }
@@ -328,6 +418,8 @@ pub async fn run_attach(
                     if cur != last_sent_size && cur.cols > 0 && cur.rows > 0 {
                         last_sent_size = cur;
                         if write_frame(&mut writer, &ClientMessage::Resize(cur)).await.is_err() {
+                            (outcome, unexpected_disconnect) =
+                                recover_outcome_after_write_err(&mut server_rx).await;
                             break;
                         }
                     }
@@ -337,25 +429,35 @@ pub async fn run_attach(
     }
 
     reader_task.abort();
-    stop_flag.store(true, Ordering::Relaxed);
-    drop(term_guard);
+    stop_flag.store(true, Ordering::Release);
+    // Drop `input_rx` BEFORE joining `input_thread` so a full input channel can never deadlock
+    // `input_tx.blocking_send(...)` on detach, disconnect, or hot-reload. Join `input_thread`
+    // BEFORE `drop(term_guard)` so stdin is no longer polled when cooked mode is restored.
+    drop(input_rx);
     let _ = input_thread.join();
+    drop(term_guard);
+
+    if let Some(err) = loop_err {
+        return Err(err);
+    }
 
     // If the socket closed unexpectedly right as the daemon hot-reloaded (racing ServerReloading),
-    // verify whether the daemon is immediately reachable and seamlessly re-exec back into our session.
+    // poll briefly for the reloaded daemon to answer ping and seamlessly re-exec back into our session.
     if unexpected_disconnect {
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        if rpc_call(socket_path, "server.ping", serde_json::json!({}))
-            .await
-            .is_ok()
-            && let Ok(exe) = std::env::current_exe()
-        {
-            let s = exe.to_string_lossy();
-            let bin = s.strip_suffix(" (deleted)").unwrap_or(&s).to_string();
-            return Ok(AttachOutcome::Reexec {
-                binary_path: bin,
-                session_name: last_known_session,
-            });
+        for _ in 0..6 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if rpc_call(socket_path, "server.ping", serde_json::json!({}))
+                .await
+                .is_ok()
+                && let Ok(exe) = std::env::current_exe()
+            {
+                let s = exe.to_string_lossy();
+                let bin = s.strip_suffix(" (deleted)").unwrap_or(&s).to_string();
+                return Ok(AttachOutcome::Reexec {
+                    binary_path: bin,
+                    session_name: last_known_session,
+                });
+            }
         }
     }
 
@@ -384,4 +486,147 @@ pub async fn rpc_call(
         bail!("{}", err.message);
     }
     Ok(resp.result.unwrap_or(serde_json::Value::Null))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn write_error_recovers_in_flight_server_reloading_over_unix_socket() {
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+        let (mut c_reader, mut c_writer) = client_stream.into_split();
+        let (s_reader, mut s_writer) = server_stream.into_split();
+
+        let (server_tx, mut server_rx) =
+            mpsc::channel::<std::result::Result<ServerMessage, String>>(16);
+        let reader_task = tokio::spawn(async move {
+            loop {
+                match read_frame::<_, ServerMessage>(&mut c_reader).await {
+                    Ok(msg) => {
+                        let is_terminal = matches!(
+                            msg,
+                            ServerMessage::Detached { .. }
+                                | ServerMessage::ServerReloading { .. }
+                                | ServerMessage::Error { .. }
+                        );
+                        if server_tx.send(Ok(msg)).await.is_err() || is_terminal {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = server_tx.send(Err(e.to_string())).await;
+                        break;
+                    }
+                }
+            }
+        });
+
+        // Simulate daemon closing its read half right before sending ServerReloading (so a
+        // concurrent client write hits EPIPE/broken pipe while ServerReloading arrives 15ms later).
+        drop(s_reader);
+        let server_send = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            write_frame(
+                &mut s_writer,
+                &ServerMessage::ServerReloading {
+                    binary_path: "/opt/paneo/new-paneo".to_string(),
+                    session_name: "work".to_string(),
+                },
+            )
+            .await
+            .unwrap();
+        });
+
+        // Trigger write failure (or simulated write failure) and run recovery.
+        let _ = write_frame(&mut c_writer, &ClientMessage::Ping).await;
+        let (outcome, unexpected) = recover_outcome_after_write_err(&mut server_rx).await;
+        assert!(!unexpected);
+        assert_eq!(
+            outcome,
+            AttachOutcome::Reexec {
+                binary_path: "/opt/paneo/new-paneo".to_string(),
+                session_name: "work".to_string(),
+            }
+        );
+
+        server_send.await.unwrap();
+        reader_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn write_error_flags_unexpected_disconnect_when_peer_drops_silently() {
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+        let (mut c_reader, _c_writer) = client_stream.into_split();
+        drop(server_stream);
+
+        let (server_tx, mut server_rx) =
+            mpsc::channel::<std::result::Result<ServerMessage, String>>(16);
+        let reader_task = tokio::spawn(async move {
+            if let Err(e) = read_frame::<_, ServerMessage>(&mut c_reader).await {
+                let _ = server_tx.send(Err(e.to_string())).await;
+            }
+        });
+
+        let (outcome, unexpected) = recover_outcome_after_write_err(&mut server_rx).await;
+        assert!(unexpected);
+        assert_eq!(
+            outcome,
+            AttachOutcome::Detached(Some("disconnected from daemon".to_string()))
+        );
+        reader_task.await.unwrap();
+    }
+
+    #[test]
+    fn enter_terminal_modes_rolls_back_all_modes_on_midway_write_failure() {
+        struct FailOnceWriter {
+            fail_on_write: usize,
+            writes: usize,
+            buf: Vec<u8>,
+        }
+
+        impl Write for FailOnceWriter {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.writes += 1;
+                if self.writes == self.fail_on_write {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "injected mid-init failure",
+                    ));
+                }
+                self.buf.extend_from_slice(data);
+                Ok(data.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // Fail on the 3rd write (mid-way after entering alt screen & enabling bracketed paste).
+        let mut w = FailOnceWriter {
+            fail_on_write: 3,
+            writes: 0,
+            buf: Vec::new(),
+        };
+        assert!(enter_terminal_modes(&mut w).is_err());
+        let written = String::from_utf8_lossy(&w.buf);
+        // Must have emitted rollback disables for mouse, focus change, bracketed paste, and alt screen.
+        assert!(
+            written.contains("\x1b[?1000l"),
+            "missing DisableMouseCapture rollback in {written:?}"
+        );
+        assert!(
+            written.contains("\x1b[?1004l"),
+            "missing DisableFocusChange rollback in {written:?}"
+        );
+        assert!(
+            written.contains("\x1b[?2004l"),
+            "missing DisableBracketedPaste rollback in {written:?}"
+        );
+        assert!(
+            written.contains("\x1b[?1049l"),
+            "missing LeaveAlternateScreen rollback in {written:?}"
+        );
+    }
 }
