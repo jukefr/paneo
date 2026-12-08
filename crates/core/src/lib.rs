@@ -1257,15 +1257,35 @@ impl PaneoState {
         }
     }
 
+    /// Resolve which session and tab should be visually rendered for `client_id`.
+    /// When the Session Switcher is open on another live session, returns that session's active
+    /// tab with `previewing_session = true` so the workspace renders a live background preview
+    /// without mutating the client's attached session or resizing background PTYs.
+    fn visible_session_and_tab(&self, client_id: ClientId) -> Option<(SessionId, usize, bool)> {
+        let client = self.clients.get(&client_id)?;
+        if let ClientMode::SessionSwitcher(ref switcher) = client.mode
+            && let Some(preview_sid) = switcher.selected_session_id()
+            && preview_sid != client.session_id
+            && let Some(preview_session) = self.sessions.get(&preview_sid)
+        {
+            let preview_tab = preview_session
+                .active_tab
+                .min(preview_session.tabs.len().saturating_sub(1));
+            return Some((preview_sid, preview_tab, true));
+        }
+        let session = self.sessions.get(&client.session_id)?;
+        let active_tab = client.active_tab.min(session.tabs.len().saturating_sub(1));
+        Some((client.session_id, active_tab, false))
+    }
+
     /// True if any pane currently visible to `client_id` is inside a DEC 2026 synchronized update.
     pub fn client_has_sync_update(&self, client_id: ClientId) -> bool {
-        let Some(client) = self.clients.get(&client_id) else {
+        let Some((session_id, active_tab_idx, _)) = self.visible_session_and_tab(client_id) else {
             return false;
         };
-        let Some(session) = self.sessions.get(&client.session_id) else {
+        let Some(session) = self.sessions.get(&session_id) else {
             return false;
         };
-        let active_tab_idx = client.active_tab.min(session.tabs.len().saturating_sub(1));
         let Some(tab) = session.tabs.get(active_tab_idx) else {
             return false;
         };
@@ -1809,6 +1829,7 @@ impl PaneoState {
             ClientMode::SessionSwitcher(s) => {
                 s.query.push_str(&single_line);
                 s.selected = 0;
+                s.scroll_offset = 0;
                 s.clamp_selection();
                 self.dirty = true;
                 Vec::new()
@@ -3172,7 +3193,7 @@ impl PaneoState {
                 self.dirty = true;
             }
             Action::ToggleSessionSwitcher => {
-                let switcher = SwitcherState::new(self.list_sessions());
+                let switcher = SwitcherState::new(self.list_sessions(), session_id);
                 if let Some(c) = self.clients.get_mut(&client_id) {
                     c.mode = if matches!(c.mode, ClientMode::SessionSwitcher(_)) {
                         ClientMode::Normal
@@ -3440,15 +3461,16 @@ impl PaneoState {
     }
 
     pub fn render_client(&mut self, client_id: ClientId) -> Option<RenderFrame> {
+        let (render_session_id, active_tab_idx, previewing_session) =
+            self.visible_session_and_tab(client_id)?;
         let client = self.clients.get(&client_id)?;
-        let session_id = client.session_id;
-        let tab_idx = client.active_tab;
+        let attached_session_id = client.session_id;
+        let attached_tab_idx = client.active_tab;
         let screen_size = client.size;
         let mode = client.mode.clone();
         let toast = client.toast.clone();
 
-        let session = self.sessions.get(&session_id)?;
-        let active_tab_idx = tab_idx.min(session.tabs.len().saturating_sub(1));
+        let session = self.sessions.get(&render_session_id)?;
         let tab = session.tabs.get(active_tab_idx)?;
 
         let work = workspace_rect(screen_size, self.config.general.status_bar);
@@ -3466,15 +3488,23 @@ impl PaneoState {
             ClientMode::CopyMode(cm) => Some(cm),
             _ => None,
         };
-        let active_mouse_sel = client.selection.as_ref().and_then(|s| {
-            if s.start == s.end && !s.multi_click {
-                None
-            } else {
-                Some((s.pane_id, (s.start, s.end)))
-            }
-        });
+        let active_mouse_sel = if previewing_session {
+            None
+        } else {
+            client.selection.as_ref().and_then(|s| {
+                if s.start == s.end && !s.multi_click {
+                    None
+                } else {
+                    Some((s.pane_id, (s.start, s.end)))
+                }
+            })
+        };
 
-        let hovered_link = client.hovered_link.as_ref();
+        let hovered_link = if previewing_session {
+            None
+        } else {
+            client.hovered_link.as_ref()
+        };
         let focused_id = tab.focused_pane();
         let mut tiled_panes = Vec::with_capacity(tiled_rects.len());
         for (pid, rect) in tiled_rects {
@@ -3537,35 +3567,40 @@ impl PaneoState {
             None
         };
 
-        let dragging_float = matches!(client.drag, Some(DragState::MoveFloat { moved: true, .. }));
-        let (pane_drop_preview, drag_hint) = match client.drag {
-            Some(DragState::MovePane {
-                source_pane,
-                cursor_col,
-                cursor_row,
-                moved: true,
-                ..
-            }) if tab.zoomed_pane.is_none() => {
-                let preview = compute_pane_drop_preview(
-                    work,
-                    gap,
-                    &tab.layout,
+        let dragging_float = !previewing_session
+            && matches!(client.drag, Some(DragState::MoveFloat { moved: true, .. }));
+        let (pane_drop_preview, drag_hint) = if previewing_session {
+            (None, None)
+        } else {
+            match client.drag {
+                Some(DragState::MovePane {
                     source_pane,
                     cursor_col,
                     cursor_row,
-                );
-                let hint = if preview.is_some() {
-                    Some("Release to drop · Esc cancel".to_string())
-                } else {
-                    Some("Drag onto another pane to swap or dock · Esc cancel".to_string())
-                };
-                (preview, hint)
+                    moved: true,
+                    ..
+                }) if tab.zoomed_pane.is_none() => {
+                    let preview = compute_pane_drop_preview(
+                        work,
+                        gap,
+                        &tab.layout,
+                        source_pane,
+                        cursor_col,
+                        cursor_row,
+                    );
+                    let hint = if preview.is_some() {
+                        Some("Release to drop · Esc cancel".to_string())
+                    } else {
+                        Some("Drag onto another pane to swap or dock · Esc cancel".to_string())
+                    };
+                    (preview, hint)
+                }
+                Some(DragState::MoveFloat { moved: true, .. }) => (
+                    None,
+                    Some("Moving floating pane · release to place · Esc cancel".to_string()),
+                ),
+                _ => (None, None),
             }
-            Some(DragState::MoveFloat { moved: true, .. }) => (
-                None,
-                Some("Moving floating pane · release to place · Esc cancel".to_string()),
-            ),
-            _ => (None, None),
         };
         let effective_toast = drag_hint.or(toast);
         let hovered_url = hovered_link.map(|h| h.url.clone());
@@ -3590,9 +3625,18 @@ impl PaneoState {
             .collect();
 
         let active_pane_label = self.panes.get(&focused_id).map(Pane::display_label);
-        let active_title = active_pane_label
-            .as_ref()
-            .map(|lbl| format!("paneo · {} — {}", session.name, lbl));
+        let active_title = if previewing_session {
+            self.sessions.get(&attached_session_id).and_then(|s| {
+                let idx = attached_tab_idx.min(s.tabs.len().saturating_sub(1));
+                let pid = s.tabs.get(idx)?.focused_pane();
+                let lbl = self.panes.get(&pid)?.display_label();
+                Some(format!("paneo · {} — {}", s.name, lbl))
+            })
+        } else {
+            active_pane_label
+                .as_ref()
+                .map(|lbl| format!("paneo · {} — {}", session.name, lbl))
+        };
 
         let mouse_tracking = self.config.general.mouse;
 
@@ -3607,19 +3651,24 @@ impl PaneoState {
             dragging_float,
             pane_drop_preview,
             mode: &mode,
+            previewing_session,
             toast: effective_toast.as_deref(),
             hovered_url: hovered_url.as_deref(),
             active_title,
             active_pane_label,
             mouse_tracking,
-            is_recording: self.recording_session == Some(session_id),
+            is_recording: self.recording_session == Some(attached_session_id),
         });
 
         let client = self.clients.get_mut(&client_id)?;
+        let synced_scroll = composed.modal_hitboxes.scroll_offset;
         client.tab_hitboxes = composed.tab_hitboxes;
         client.session_hitbox = composed.session_hitbox;
         client.config_hitboxes = composed.config_hitboxes;
         client.modal_hitboxes = composed.modal_hitboxes;
+        if let ClientMode::SessionSwitcher(ref mut switcher) = client.mode {
+            switcher.scroll_offset = synced_scroll;
+        }
 
         let new_size = Size {
             cols: composed.cols,
@@ -4578,6 +4627,13 @@ impl PaneoState {
         mut switcher: SwitcherState,
         key: KeyEvent,
     ) -> Vec<CoreEffect> {
+        if self.config.keys.lookup_direct(&key) == Some(&Action::ToggleSessionSwitcher) {
+            if let Some(c) = self.clients.get_mut(&client_id) {
+                c.mode = ClientMode::Normal;
+            }
+            self.dirty = true;
+            return Vec::new();
+        }
         match key.code {
             KeyCode::Esc => {
                 if let Some(c) = self.clients.get_mut(&client_id) {
@@ -4596,6 +4652,7 @@ impl PaneoState {
             KeyCode::Char('u') if key.modifiers.ctrl => {
                 switcher.query.clear();
                 switcher.selected = 0;
+                switcher.scroll_offset = 0;
                 switcher.clamp_selection();
                 if let Some(c) = self.clients.get_mut(&client_id) {
                     c.mode = ClientMode::SessionSwitcher(switcher);
@@ -4603,8 +4660,15 @@ impl PaneoState {
                 self.dirty = true;
                 Vec::new()
             }
-            KeyCode::Up => {
-                switcher.selected = switcher.selected.saturating_sub(1);
+            KeyCode::Up | KeyCode::BackTab => {
+                let total = switcher.total_rows();
+                if total > 0 {
+                    switcher.selected = if switcher.selected == 0 {
+                        total - 1
+                    } else {
+                        switcher.selected - 1
+                    };
+                }
                 if let Some(c) = self.clients.get_mut(&client_id) {
                     c.mode = ClientMode::SessionSwitcher(switcher);
                 }
@@ -4612,17 +4676,24 @@ impl PaneoState {
                 Vec::new()
             }
             KeyCode::Char('p') if key.modifiers.ctrl => {
-                switcher.selected = switcher.selected.saturating_sub(1);
+                let total = switcher.total_rows();
+                if total > 0 {
+                    switcher.selected = if switcher.selected == 0 {
+                        total - 1
+                    } else {
+                        switcher.selected - 1
+                    };
+                }
                 if let Some(c) = self.clients.get_mut(&client_id) {
                     c.mode = ClientMode::SessionSwitcher(switcher);
                 }
                 self.dirty = true;
                 Vec::new()
             }
-            KeyCode::Down => {
+            KeyCode::Down | KeyCode::Tab => {
                 let total = switcher.total_rows();
                 if total > 0 {
-                    switcher.selected = (switcher.selected + 1).min(total - 1);
+                    switcher.selected = (switcher.selected + 1) % total;
                 }
                 if let Some(c) = self.clients.get_mut(&client_id) {
                     c.mode = ClientMode::SessionSwitcher(switcher);
@@ -4633,7 +4704,26 @@ impl PaneoState {
             KeyCode::Char('n') if key.modifiers.ctrl => {
                 let total = switcher.total_rows();
                 if total > 0 {
-                    switcher.selected = (switcher.selected + 1).min(total - 1);
+                    switcher.selected = (switcher.selected + 1) % total;
+                }
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.mode = ClientMode::SessionSwitcher(switcher);
+                }
+                self.dirty = true;
+                Vec::new()
+            }
+            KeyCode::Home => {
+                switcher.selected = 0;
+                if let Some(c) = self.clients.get_mut(&client_id) {
+                    c.mode = ClientMode::SessionSwitcher(switcher);
+                }
+                self.dirty = true;
+                Vec::new()
+            }
+            KeyCode::End => {
+                let total = switcher.total_rows();
+                if total > 0 {
+                    switcher.selected = total - 1;
                 }
                 if let Some(c) = self.clients.get_mut(&client_id) {
                     c.mode = ClientMode::SessionSwitcher(switcher);
@@ -4662,6 +4752,7 @@ impl PaneoState {
             }
             KeyCode::Backspace => {
                 switcher.query.pop();
+                switcher.scroll_offset = 0;
                 switcher.clamp_selection();
                 if let Some(c) = self.clients.get_mut(&client_id) {
                     c.mode = ClientMode::SessionSwitcher(switcher);
@@ -4677,6 +4768,7 @@ impl PaneoState {
                 };
                 switcher.query.push(c_out);
                 switcher.selected = 0;
+                switcher.scroll_offset = 0;
                 switcher.clamp_selection();
                 if let Some(c) = self.clients.get_mut(&client_id) {
                     c.mode = ClientMode::SessionSwitcher(switcher);
@@ -4761,6 +4853,20 @@ impl PaneoState {
             .map(|c| c.modal_hitboxes.clone())
             .unwrap_or_default();
         match ev.kind {
+            MouseEventKind::Moved => {
+                if let Some(hit) = hitboxes
+                    .rows
+                    .iter()
+                    .find(|r| ev.row == r.row && ev.col >= r.x_start && ev.col < r.x_end)
+                    && switcher.selected != hit.item_index
+                {
+                    switcher.selected = hit.item_index;
+                    if let Some(c) = self.clients.get_mut(&client_id) {
+                        c.mode = ClientMode::SessionSwitcher(switcher);
+                    }
+                    self.dirty = true;
+                }
+            }
             MouseEventKind::ScrollUp => {
                 switcher.selected = switcher.selected.saturating_sub(1);
                 if let Some(c) = self.clients.get_mut(&client_id) {
@@ -8483,5 +8589,251 @@ mod tests {
         let (new_sid, _) = restored.create_session(Some("fresh".into()), size, None);
         assert!(new_sid > max_sid);
         assert_eq!(restored.panes.len(), existing_panes + 1);
+    }
+
+    #[test]
+    fn session_switcher_previews_hovered_and_selected_session_in_background() {
+        use paneo_protocol::KeyModifiers;
+
+        let mut state = PaneoState::new(Config::default());
+        let size = Size { cols: 100, rows: 30 };
+
+        let (alpha_sid, _) = state.create_session(Some("alpha".into()), size, None);
+        let (beta_sid, _) = state.create_session(Some("beta".into()), size, None);
+        let (gamma_sid, _) = state.create_session(Some("gamma".into()), size, None);
+
+        state.sessions.get_mut(&alpha_sid).unwrap().tabs[0].name = "alpha-tab".into();
+        state.sessions.get_mut(&beta_sid).unwrap().tabs[0].name = "beta-tab".into();
+        state.sessions.get_mut(&gamma_sid).unwrap().tabs[0].name = "gamma-tab".into();
+
+        let alpha_pid = state.sessions[&alpha_sid].tabs[0].active_pane;
+        let beta_pid = state.sessions[&beta_sid].tabs[0].active_pane;
+        let gamma_pid = state.sessions[&gamma_sid].tabs[0].active_pane;
+
+        let _ = state.feed_pty_output(alpha_pid, b"ALPHA_BG_CONTENT");
+        let _ = state.feed_pty_output(beta_pid, b"BETA_BG_CONTENT");
+        let _ = state.feed_pty_output(gamma_pid, b"GAMMA_BG_CONTENT");
+
+        // Attach to the middle session ("beta").
+        let (cid, sid, _, _) = state
+            .attach_client(Some("beta".into()), false, size, None)
+            .unwrap();
+        assert_eq!(sid, beta_sid);
+        let _ = state.render_client(cid);
+
+        let full_screen_text = |st: &mut PaneoState| -> String {
+            let _ = st.render_client(cid).expect("frame");
+            let c = &st.clients[&cid];
+            let cols = c.prev_size.cols as usize;
+            let rows = c.prev_size.rows as usize;
+            (0..rows)
+                .map(|y| {
+                    c.prev_cells[y * cols..(y + 1) * cols]
+                        .iter()
+                        .map(|cell| cell.ch)
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        // 1. Opening the switcher pre-selects the current session ("beta") without jumping.
+        let _ = state.execute_action(cid, Action::ToggleSessionSwitcher);
+        match &state.clients[&cid].mode {
+            ClientMode::SessionSwitcher(s) => {
+                assert_eq!(s.selected, 1);
+                assert_eq!(s.selected_session_id(), Some(beta_sid));
+                assert!(!s.is_previewing_other());
+            }
+            other => panic!("expected SessionSwitcher, got {other:?}"),
+        }
+        let open_screen = full_screen_text(&mut state);
+        assert!(open_screen.contains("BETA_BG_CONTENT"));
+        assert!(open_screen.contains("beta-tab"));
+        assert!(open_screen.contains(" SESSIONS "));
+        assert!(!open_screen.contains(" PREVIEW "));
+        assert_eq!(state.clients[&cid].modal_hitboxes.rows.len(), 3);
+
+        // 2. Pressing Down selects "gamma" and previews it live in the background without switching or resizing.
+        let down_eff = state.handle_key(
+            cid,
+            KeyEvent {
+                code: KeyCode::Down,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert!(
+            down_eff.is_empty(),
+            "previewing must not emit ResizePty or other side effects: {down_eff:?}"
+        );
+        assert_eq!(state.clients[&cid].session_id, beta_sid);
+        let preview_gamma = full_screen_text(&mut state);
+        assert!(preview_gamma.contains("GAMMA_BG_CONTENT"));
+        assert!(preview_gamma.contains("gamma-tab"));
+        assert!(preview_gamma.contains(" PREVIEW "));
+        assert!(preview_gamma.contains("Sessions · live preview"));
+        assert!(!preview_gamma.contains("BETA_BG_CONTENT"));
+        // Outer terminal window title remains anchored to the attached session ("beta").
+        let title_frame = state.render_client(cid).expect("frame");
+        assert!(
+            title_frame
+                .title
+                .as_deref()
+                .is_some_and(|t| t.contains("beta")),
+            "expected outer title to stay on attached session, got {:?}",
+            title_frame.title
+        );
+
+        // 3. Mouse hover over row 0 ("alpha") immediately previews "alpha" in the background.
+        let row0 = state.clients[&cid].modal_hitboxes.rows[0];
+        let hover_eff = state.handle_mouse(
+            cid,
+            MouseEvent {
+                kind: MouseEventKind::Moved,
+                col: row0.x_start + 2,
+                row: row0.row,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert!(hover_eff.is_empty());
+        assert_eq!(state.clients[&cid].session_id, beta_sid);
+        let preview_alpha = full_screen_text(&mut state);
+        assert!(preview_alpha.contains("ALPHA_BG_CONTENT"));
+        assert!(preview_alpha.contains("alpha-tab"));
+
+        // Horizontal hover within the same row is a no-op (does not re-dirty).
+        let _ = state.take_dirty();
+        let _ = state.handle_mouse(
+            cid,
+            MouseEvent {
+                kind: MouseEventKind::Moved,
+                col: row0.x_start + 5,
+                row: row0.row,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert!(!state.take_dirty());
+
+        // Live PTY output arriving in the previewed session updates the background immediately,
+        // and DEC 2026 sync update tracking follows the previewed session's visible panes.
+        let _ = state.feed_pty_output(alpha_pid, b"\r\nALPHA_LIVE_LINE");
+        let live_alpha = full_screen_text(&mut state);
+        assert!(live_alpha.contains("ALPHA_LIVE_LINE"));
+
+        let _ = state.feed_pty_output(alpha_pid, b"\x1b[?2026h");
+        assert!(state.client_has_sync_update(cid));
+        let _ = state.feed_pty_output(alpha_pid, b"\x1b[?2026l");
+        assert!(!state.client_has_sync_update(cid));
+
+        // 4. Filtering to a brand-new session name selects "+ Create session" and falls back to attached session.
+        for ch in "delta".chars() {
+            let _ = state.handle_key(
+                cid,
+                KeyEvent {
+                    code: KeyCode::Char(ch),
+                    modifiers: KeyModifiers::NONE,
+                },
+            );
+        }
+        let create_screen = full_screen_text(&mut state);
+        assert!(create_screen.contains("+ Create session \"delta\""));
+        assert!(create_screen.contains("BETA_BG_CONTENT"));
+        assert!(create_screen.contains(" SESSIONS "));
+        assert!(!create_screen.contains(" PREVIEW "));
+
+        // 5. Pressing Esc cancels cleanly back to attached session ("beta").
+        let _ = state.handle_key(
+            cid,
+            KeyEvent {
+                code: KeyCode::Esc,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert!(matches!(state.clients[&cid].mode, ClientMode::Normal));
+        assert_eq!(state.clients[&cid].session_id, beta_sid);
+        let restored = full_screen_text(&mut state);
+        assert!(restored.contains("BETA_BG_CONTENT"));
+        assert!(restored.contains(" PANEO "));
+
+        // 6. Re-open, hover "gamma", and press Enter to confirm switch.
+        let _ = state.execute_action(cid, Action::ToggleSessionSwitcher);
+        let _ = state.render_client(cid);
+        let row2 = state.clients[&cid].modal_hitboxes.rows[2];
+        let _ = state.handle_mouse(
+            cid,
+            MouseEvent {
+                kind: MouseEventKind::Moved,
+                col: row2.x_start + 1,
+                row: row2.row,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        let _ = state.handle_key(
+            cid,
+            KeyEvent {
+                code: KeyCode::Enter,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert!(matches!(state.clients[&cid].mode, ClientMode::Normal));
+        assert_eq!(state.clients[&cid].session_id, gamma_sid);
+    }
+
+    #[test]
+    fn session_switcher_scroll_viewport_stays_sticky_on_mouse_hover() {
+        use paneo_protocol::KeyModifiers;
+
+        let mut state = PaneoState::new(Config::default());
+        let size = Size { cols: 100, rows: 30 };
+        for i in 0..14 {
+            let _ = state.create_session(Some(format!("sess-{i:02}")), size, None);
+        }
+        let (cid, _, _, _) = state
+            .attach_client(Some("sess-00".into()), false, size, None)
+            .unwrap();
+        let _ = state.execute_action(cid, Action::ToggleSessionSwitcher);
+        let _ = state.render_client(cid);
+
+        // Jump to the last item so the list scrolls down.
+        let _ = state.handle_key(
+            cid,
+            KeyEvent {
+                code: KeyCode::End,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        let _ = state.render_client(cid);
+        let scroll_after_end = match &state.clients[&cid].mode {
+            ClientMode::SessionSwitcher(s) => {
+                assert_eq!(s.selected, 13);
+                assert!(s.scroll_offset > 0, "expected scrolled list");
+                s.scroll_offset
+            }
+            other => panic!("expected SessionSwitcher, got {other:?}"),
+        };
+
+        // Hovering the top visible row inside the scrolled viewport must keep scroll_offset stable.
+        let top_visible = state.clients[&cid].modal_hitboxes.rows[0];
+        assert_eq!(top_visible.item_index, scroll_after_end);
+        let _ = state.handle_mouse(
+            cid,
+            MouseEvent {
+                kind: MouseEventKind::Moved,
+                col: top_visible.x_start + 1,
+                row: top_visible.row,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        let _ = state.render_client(cid);
+        match &state.clients[&cid].mode {
+            ClientMode::SessionSwitcher(s) => {
+                assert_eq!(s.selected, scroll_after_end);
+                assert_eq!(
+                    s.scroll_offset, scroll_after_end,
+                    "hovering a visible row must not jump the scroll viewport"
+                );
+            }
+            other => panic!("expected SessionSwitcher, got {other:?}"),
+        }
     }
 }

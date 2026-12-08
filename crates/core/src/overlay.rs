@@ -3,7 +3,7 @@ use nucleo_matcher::{Config as MatcherConfig, Matcher, Utf32Str};
 use paneo_config::{
     BorderStyle, ConfigFile, KeyBindings, KeyPreset, PaneFrames, StatusBarPosition, parse_key,
 };
-use paneo_protocol::{Action, Direction, SessionSummary};
+use paneo_protocol::{Action, Direction, SessionId, SessionSummary};
 
 #[derive(Debug, Clone)]
 pub struct PaletteItem {
@@ -165,16 +165,33 @@ impl PaletteState {
 pub struct SwitcherState {
     pub query: String,
     pub selected: usize,
+    pub scroll_offset: usize,
+    pub current_session_id: SessionId,
     pub sessions: Vec<SessionSummary>,
 }
 
 impl SwitcherState {
-    pub fn new(sessions: Vec<SessionSummary>) -> Self {
+    pub fn new(sessions: Vec<SessionSummary>, current_session_id: SessionId) -> Self {
+        let selected = sessions
+            .iter()
+            .position(|s| s.id == current_session_id)
+            .unwrap_or(0);
         Self {
             query: String::new(),
-            selected: 0,
+            selected,
+            scroll_offset: 0,
+            current_session_id,
             sessions,
         }
+    }
+
+    pub fn selected_session_id(&self) -> Option<SessionId> {
+        self.filtered().get(self.selected).map(|s| s.id)
+    }
+
+    pub fn is_previewing_other(&self) -> bool {
+        self.selected_session_id()
+            .is_some_and(|sid| sid != self.current_session_id)
     }
 
     pub fn filtered(&self) -> Vec<&SessionSummary> {

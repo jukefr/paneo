@@ -73,6 +73,7 @@ pub struct ModalRowHitbox {
 pub struct ModalListHitboxes {
     pub panel_rect: Option<Rect>,
     pub rows: Vec<ModalRowHitbox>,
+    pub scroll_offset: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +101,7 @@ pub struct ComposeContext<'a> {
     pub dragging_float: bool,
     pub pane_drop_preview: Option<PaneDropPreview>,
     pub mode: &'a ClientMode,
+    pub previewing_session: bool,
     pub toast: Option<&'a str>,
     pub hovered_url: Option<&'a str>,
     pub active_title: Option<String>,
@@ -420,6 +422,7 @@ pub fn compose_frame(ctx: ComposeContext<'_>) -> ComposedFrame {
             ctx.session_name,
             ctx.tabs,
             ctx.mode,
+            ctx.previewing_session,
             ctx.toast,
             ctx.hovered_url,
             ctx.active_pane_label.as_deref(),
@@ -456,6 +459,7 @@ pub fn compose_frame(ctx: ComposeContext<'_>) -> ComposedFrame {
                 &mut canvas,
                 work,
                 switcher,
+                ctx.previewing_session,
                 theme,
                 border_chars,
                 &mut cursor,
@@ -1006,6 +1010,7 @@ fn draw_status_bar(
     session_name: &str,
     tabs: &[TabBarItem],
     mode: &ClientMode,
+    previewing_session: bool,
     toast: Option<&str>,
     hovered_url: Option<&str>,
     active_pane_label: Option<&str>,
@@ -1030,20 +1035,21 @@ fn draw_status_bar(
     let mut x = 0u16;
 
     // Mode pill.
-    let mode_bg = match mode {
-        ClientMode::Normal => theme.accent,
-        ClientMode::Leader => theme.mode_leader,
-        ClientMode::CopyMode(_) => theme.mode_copy,
-        ClientMode::PassthroughLocked => theme.mode_locked,
+    let (mode_label, mode_bg) = match mode {
+        ClientMode::Normal => (mode.label(), theme.accent),
+        ClientMode::Leader => (mode.label(), theme.mode_leader),
+        ClientMode::CopyMode(_) => (mode.label(), theme.mode_copy),
+        ClientMode::PassthroughLocked => (mode.label(), theme.mode_locked),
+        ClientMode::SessionSwitcher(_) if previewing_session => ("PREVIEW", theme.mode_leader),
         ClientMode::CommandPalette(_)
         | ClientMode::SessionSwitcher(_)
         | ClientMode::RenameSession(_)
         | ClientMode::RenameTab(_)
         | ClientMode::SetCwd(_)
         | ClientMode::ConfigPanel(_)
-        | ClientMode::UpdatePrompt(_) => theme.accent,
+        | ClientMode::UpdatePrompt(_) => (mode.label(), theme.accent),
     };
-    let pill = format!(" {} ", mode.label());
+    let pill = format!(" {mode_label} ");
     x += canvas.draw_text(
         x,
         y,
@@ -1170,6 +1176,30 @@ fn draw_status_bar(
             ClientMode::CopyMode(_) => {
                 " ↑↓←→ move · Space select · Enter copy · o open link · / search · Esc exit "
                     .to_string()
+            }
+            ClientMode::SessionSwitcher(_) => {
+                let suffix = if previewing_session {
+                    " · preview · Enter switch · Esc back "
+                } else {
+                    " · ↑↓/hover preview · Esc close "
+                };
+                let suffix_w = display_width(suffix);
+                if let Some(label) = active_pane_label
+                    && avail_right > suffix_w + 5
+                {
+                    let label_budget = avail_right - suffix_w - 1;
+                    let shown = truncate_status_label(label, label_budget);
+                    format!(" {shown}{suffix}")
+                } else if previewing_session && avail_right >= 10 {
+                    let compact = " preview · Enter switch ";
+                    if display_width(compact) <= avail_right {
+                        compact.to_string()
+                    } else {
+                        " preview ".to_string()
+                    }
+                } else {
+                    String::new()
+                }
             }
             _ => {
                 let cmd_word = if leader_opens_palette {
@@ -1532,10 +1562,12 @@ fn draw_command_palette(
     };
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_session_switcher(
     canvas: &mut Canvas,
     work: Rect,
     switcher: &SwitcherState,
+    previewing_session: bool,
     theme: &ResolvedTheme,
     border_chars: BorderChars,
     cursor_out: &mut CursorState,
@@ -1544,8 +1576,11 @@ fn draw_session_switcher(
     if work.cols < 20 || work.rows < 7 {
         return;
     }
-    let card_cols = (work.cols * 6 / 10).clamp(34, 64).min(work.cols);
-    let card_rows = (work.rows * 6 / 10).clamp(8, 16).min(work.rows);
+    // Keep the card compact and stationary while filtering so as much of the live background
+    // session preview as possible remains visible around it.
+    let card_cols = (work.cols * 55 / 100).clamp(38, 60).min(work.cols);
+    let desired_list_rows = (switcher.sessions.len() + 1).clamp(3, 10) as u16;
+    let card_rows = (desired_list_rows + 6).min(work.rows);
     let x = work.x + work.cols.saturating_sub(card_cols) / 2;
     let y = work.y + work.rows.saturating_sub(card_rows) / 2;
     let rect = Rect {
@@ -1557,18 +1592,23 @@ fn draw_session_switcher(
     hitboxes.panel_rect = Some(rect);
 
     canvas.fill_rect(rect, theme.overlay_fg, theme.overlay_bg);
+    let title = if previewing_session {
+        " Sessions · live preview "
+    } else {
+        " Sessions "
+    };
     canvas.draw_box(
         rect,
         border_chars,
         theme.accent,
         theme.overlay_bg,
-        Some(" Sessions (Enter switch / type new name) "),
+        Some(title),
         theme.accent,
         true,
     );
 
     let inner = rect.inner(1);
-    if inner.rows < 3 || inner.cols < 8 {
+    if inner.rows < 5 || inner.cols < 8 {
         return;
     }
 
@@ -1581,17 +1621,30 @@ fn draw_session_switcher(
         theme.overlay_bg,
         cell_flags::BOLD,
     );
-    let query_budget = inner.cols.saturating_sub(prompt_w + 1) as usize;
-    let visible_query = tail_for_width(&switcher.query, query_budget);
-    let query_w = canvas.draw_text(
-        inner.x + prompt_w,
-        inner.y,
-        inner.cols.saturating_sub(prompt_w),
-        &visible_query,
-        theme.overlay_fg,
-        theme.overlay_bg,
-        0,
-    );
+    let query_w = if switcher.query.is_empty() {
+        canvas.draw_text(
+            inner.x + prompt_w,
+            inner.y,
+            inner.cols.saturating_sub(prompt_w),
+            "Filter or type new session...",
+            theme.status_muted,
+            theme.overlay_bg,
+            cell_flags::ITALIC,
+        );
+        0
+    } else {
+        let query_budget = inner.cols.saturating_sub(prompt_w + 1) as usize;
+        let visible_query = tail_for_width(&switcher.query, query_budget);
+        canvas.draw_text(
+            inner.x + prompt_w,
+            inner.y,
+            inner.cols.saturating_sub(prompt_w),
+            &visible_query,
+            theme.overlay_fg,
+            theme.overlay_bg,
+            0,
+        )
+    };
 
     for dx in 0..inner.cols {
         canvas.set(
@@ -1609,7 +1662,8 @@ fn draw_session_switcher(
     }
 
     let sessions = switcher.filtered();
-    let list_rows = inner.rows.saturating_sub(2) as usize;
+    // Reserve top 2 rows (search, divider) and bottom 2 rows (divider, footer).
+    let list_rows = inner.rows.saturating_sub(4) as usize;
     let has_create = !switcher.query.trim().is_empty()
         && !switcher
             .sessions
@@ -1619,7 +1673,15 @@ fn draw_session_switcher(
     let mut rows_to_draw: Vec<(String, String)> = sessions
         .iter()
         .map(|s| {
-            let meta = format!("{}t · {}p", s.tab_count, s.pane_count);
+            let meta = if s.id == switcher.current_session_id {
+                if inner.cols >= 38 {
+                    format!("current · {}t · {}p", s.tab_count, s.pane_count)
+                } else {
+                    format!("* {}t · {}p", s.tab_count, s.pane_count)
+                }
+            } else {
+                format!("{}t · {}p", s.tab_count, s.pane_count)
+            };
             (s.name.clone(), meta)
         })
         .collect();
@@ -1630,11 +1692,21 @@ fn draw_session_switcher(
         ));
     }
 
-    let scroll_start = if list_rows > 0 && switcher.selected >= list_rows {
-        switcher.selected + 1 - list_rows
+    // Keep scroll viewport sticky while hovering visible rows so the list never jumps under the pointer.
+    let total = rows_to_draw.len();
+    let max_scroll = total.saturating_sub(list_rows);
+    let scroll_start = if list_rows > 0 {
+        let mut s = switcher.scroll_offset.min(max_scroll);
+        if switcher.selected < s {
+            s = switcher.selected;
+        } else if switcher.selected >= s + list_rows {
+            s = switcher.selected + 1 - list_rows;
+        }
+        s.min(max_scroll)
     } else {
         0
     };
+    hitboxes.scroll_offset = scroll_start;
 
     for (row_offset, (label, meta)) in rows_to_draw
         .iter()
@@ -1695,6 +1767,31 @@ fn draw_session_switcher(
             x_end: inner.x + inner.cols,
         });
     }
+
+    let div_y = inner.y + inner.rows - 2;
+    for dx in 0..inner.cols {
+        canvas.set(
+            inner.x + dx,
+            div_y,
+            Cell {
+                ch: '─',
+                fg: theme.border_inactive,
+                bg: theme.overlay_bg,
+                underline_color: None,
+                flags: 0,
+                hyperlink: 0,
+            },
+        );
+    }
+    canvas.draw_text(
+        inner.x + 1,
+        inner.y + inner.rows - 1,
+        inner.cols.saturating_sub(2),
+        "↑↓/hover preview · Enter switch · Esc",
+        theme.status_muted,
+        theme.overlay_bg,
+        0,
+    );
 
     *cursor_out = CursorState {
         x: (inner.x + prompt_w + query_w).min(inner.x + inner.cols - 1),
@@ -2998,6 +3095,7 @@ mod tests {
             dragging_float: false,
             pane_drop_preview: None,
             mode: &ClientMode::Normal,
+            previewing_session: false,
             toast: Some("已复制 🎉 很长的提示信息"),
             hovered_url: None,
             active_title: None,
@@ -3090,6 +3188,7 @@ mod tests {
                 dragging_float: false,
                 pane_drop_preview: None,
                 mode: &ClientMode::CopyMode(cm.clone()),
+                previewing_session: false,
                 toast: None,
                 hovered_url: None,
                 active_title: None,
